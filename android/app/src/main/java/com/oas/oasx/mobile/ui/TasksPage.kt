@@ -7,11 +7,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
@@ -64,7 +66,9 @@ fun TasksPage(backend: String) {
     var argsTask by remember(script) { mutableStateOf<String?>(null) }
     var runningTask by remember(script) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) { I18n.ensureLoaded() }
+    // i18n 加载失败（首次启动时后端未配置等）会静默回退英文；
+    // 账号/配置就绪后再试一次
+    LaunchedEffect(script) { I18n.ensureLoaded() }
 
     LaunchedEffect(script, backend) {
         if (script == null) return@LaunchedEffect
@@ -192,7 +196,10 @@ fun TasksPage(backend: String) {
             else -> {
                 (menu ?: emptyMap()).forEach { (group, tasks) ->
                     item {
-                        OasSectionTitle(t(group), Modifier.padding(top = Spacing.sm))
+                        OasSectionTitle(
+                            t(group),
+                            Modifier.padding(top = Spacing.sm, bottom = Spacing.xs),
+                        )
                     }
                     items(tasks) { task ->
                         val isRunning = runningTask == task
@@ -201,13 +208,16 @@ fun TasksPage(backend: String) {
                                    else OasCardTone.Neutral,
                             modifier = Modifier.clickable { argsTask = task },
                         ) {
+                            // 卡片内留足呼吸感：md 内距 + 最小高度
                             Row(
-                                Modifier.fillMaxWidth(),
+                                Modifier.fillMaxWidth()
+                                    .padding(vertical = Spacing.sm)
+                                    .heightIn(min = 44.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
                                     t(task),
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    style = MaterialTheme.typography.bodyLarge,
                                     color = if (isRunning) contentColorFor(OasCardTone.Primary)
                                             else MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.weight(1f),
@@ -218,7 +228,15 @@ fun TasksPage(backend: String) {
                                         style = MaterialTheme.typography.labelSmall,
                                         color = contentColorFor(OasCardTone.Primary),
                                     )
+                                    Spacer(Modifier.size(Spacing.sm))
                                 }
+                                Icon(
+                                    Icons.AutoMirrored.Filled.ArrowForward,
+                                    contentDescription = null,
+                                    tint = if (isRunning) contentColorFor(OasCardTone.Primary)
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp),
+                                )
                             }
                         }
                     }
