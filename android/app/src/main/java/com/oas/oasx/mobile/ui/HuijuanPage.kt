@@ -73,6 +73,19 @@ fun HuijuanPage(onBack: () -> Unit) {
 
         error?.let { OasCaption(it) }
 
+        // 汇总卡：已投 / 剩余 / 总共拥有（口径与 WPF 仪表盘徽标一致）
+        val bb = board
+        if (bb != null && bb.success && HuijuanApi.isActive(bb)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                summaryCard("已投", fmt(bb.selfTotal),
+                    com.oas.oasx.mobile.ui.components.OasCardTone.Primary, Modifier.weight(1f))
+                summaryCard("剩余", fmt(bb.remainScore),
+                    com.oas.oasx.mobile.ui.components.OasCardTone.Tertiary, Modifier.weight(1f))
+                summaryCard("总拥有", fmt(bb.totalOwned),
+                    com.oas.oasx.mobile.ui.components.OasCardTone.Secondary, Modifier.weight(1f))
+            }
+        }
+
         val b = board
         when {
             loading && b == null -> OasStateBlock(loading = true, error = null)
@@ -118,5 +131,27 @@ fun HuijuanPage(onBack: () -> Unit) {
                 }
             }
         }
+    }
+}
+
+/// 汇总小卡：标签 + 大数值（容器色区分 已投/剩余/总拥有）
+@Composable
+private fun summaryCard(
+    label: String,
+    value: String,
+    tone: com.oas.oasx.mobile.ui.components.OasCardTone,
+    modifier: Modifier = Modifier,
+) {
+    com.oas.oasx.mobile.ui.components.OasCard(tone = tone, modifier = modifier) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelMedium,
+            color = com.oas.oasx.mobile.ui.components.captionColorFor(tone),
+        )
+        Text(
+            value,
+            style = MaterialTheme.typography.titleLarge,
+            color = com.oas.oasx.mobile.ui.components.contentColorFor(tone),
+        )
     }
 }
