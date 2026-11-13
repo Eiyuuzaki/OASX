@@ -30,14 +30,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
+import android.content.Context
+import androidx.compose.runtime.saveable.rememberSaveable
 import com.oas.oasx.mobile.data.AccountContext
 import com.oas.oasx.mobile.data.Prefs
 import com.oas.oasx.mobile.net.Api
 import com.oas.oasx.mobile.ui.AssetsPage
+import com.oas.oasx.mobile.ui.DevicePage
+import com.oas.oasx.mobile.ui.ErrorsPage
 import com.oas.oasx.mobile.ui.HomePage
+import com.oas.oasx.mobile.ui.HuijuanPage
+import com.oas.oasx.mobile.ui.LogsPage
+import com.oas.oasx.mobile.ui.MorePage
+import com.oas.oasx.mobile.ui.NotifyPage
 import com.oas.oasx.mobile.ui.RecordsPage
 import com.oas.oasx.mobile.ui.SettingsPage
 import com.oas.oasx.mobile.ui.TasksPage
+import com.oas.oasx.mobile.ui.ToolPage
+import com.oas.oasx.mobile.ui.TransferPage
 import com.oas.oasx.mobile.ui.theme.OasxTheme
 import kotlinx.coroutines.launch
 
@@ -104,6 +114,8 @@ fun OasxApp(
         Triple("设置", Icons.Filled.Settings, 4),
     )
     var tab by remember { mutableIntStateOf(0) }
+    // 二级页栈：MorePage 的工具页。BackKey 优先退二级页。
+    var tool by rememberSaveable { mutableStateOf<ToolPage?>(null) }
     val effectiveTab = if (Prefs.backend.isBlank()) 4 else tab
 
     Scaffold(
@@ -111,8 +123,11 @@ fun OasxApp(
             NavigationBar {
                 tabs.forEach { (label, icon, index) ->
                     NavigationBarItem(
-                        selected = effectiveTab == index,
-                        onClick = { tab = index },
+                        selected = effectiveTab == index && tool == null,
+                        onClick = {
+                            tool = null
+                            tab = index
+                        },
                         icon = { Icon(icon, contentDescription = label) },
                         label = { Text(label) },
                     )
@@ -121,17 +136,33 @@ fun OasxApp(
         },
     ) { pad ->
         androidx.compose.foundation.layout.Box(Modifier.fillMaxSize().padding(pad)) {
-            when (effectiveTab) {
-                0 -> HomePage(Prefs.backend)
-                1 -> AssetsPage(Prefs.backend)
-                2 -> TasksPage(Prefs.backend)
-                3 -> RecordsPage(Prefs.backend)
-                else -> SettingsPage(
-                    currentBackend = backend,
-                    onThemeChanged = onThemeChanged,
-                    onDynamicColorChanged = onDynamicColorChanged,
-                    onBackendSaved = onBackendSaved,
+            val context = androidx.compose.ui.platform.LocalContext.current
+            when (val t = tool) {
+                ToolPage.Huijuan -> HuijuanPage(onBack = { tool = null })
+                ToolPage.Errors -> ErrorsPage(onBack = { tool = null })
+                ToolPage.Logs -> LogsPage(backend = Prefs.backend)
+                ToolPage.Device -> DevicePage(onBack = { tool = null })
+                ToolPage.Notify -> NotifyPage(onBack = { tool = null })
+                ToolPage.Transfer -> TransferPage(
+                    onBack = { tool = null },
+                    context = context,
                 )
+                null -> when (effectiveTab) {
+                    0 -> HomePage(
+                        backend = Prefs.backend,
+                        onOpenTools = { tool = ToolPage.Huijuan },
+                        onOpenMore = { tool = null },
+                    )
+                    1 -> AssetsPage(Prefs.backend)
+                    2 -> TasksPage(Prefs.backend)
+                    3 -> RecordsPage(Prefs.backend)
+                    else -> SettingsPage(
+                        currentBackend = backend,
+                        onThemeChanged = onThemeChanged,
+                        onDynamicColorChanged = onDynamicColorChanged,
+                        onBackendSaved = onBackendSaved,
+                    )
+                }
             }
         }
     }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.HourglassEmpty
@@ -21,6 +22,7 @@ import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -56,10 +58,14 @@ import com.oas.oasx.mobile.ui.components.captionColorFor
 import com.oas.oasx.mobile.ui.components.contentColorFor
 import com.oas.oasx.mobile.ui.theme.Spacing
 
-/// 首页：账号 + 调度器 + 每日/活动 + 结界寄养。
+/// 首页：账号 + 调度器 + 每日/活动 + 结界寄养 + 工具入口。
 /// 使用 M3 彩色容器（primary/secondary/tertiary）与图标徽章建立视觉层次。
 @Composable
-fun HomePage(backend: String) {
+fun HomePage(
+    backend: String,
+    onOpenTools: () -> Unit = {},
+    onOpenMore: () -> Unit = {},
+) {
     val acct by AccountContext.state.collectAsStateWithLifecycle()
     val i18nMap by I18n.map.collectAsState()
     val t: (String) -> String = { key -> i18nMap[key] ?: key }
@@ -129,13 +135,18 @@ fun HomePage(backend: String) {
                 title = "首页",
                 subtitle = "OAS 自动化运行总览",
                 icon = Icons.Filled.AccountCircle,
-                action = if (acct.accounts.isNotEmpty()) {
-                    {
-                        TextButton(onClick = { showSwitcher = true }) {
-                            Text("切换", style = MaterialTheme.typography.labelLarge)
+                action = {
+                    Row {
+                        if (acct.accounts.isNotEmpty()) {
+                            TextButton(onClick = { showSwitcher = true }) {
+                                Text("切换", style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                        IconButton(onClick = onOpenTools) {
+                            Icon(Icons.Filled.Apps, contentDescription = "工具")
                         }
                     }
-                } else null,
+                },
             )
         }
 
