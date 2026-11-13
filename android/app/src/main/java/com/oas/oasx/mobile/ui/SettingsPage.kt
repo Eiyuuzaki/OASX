@@ -87,19 +87,19 @@ fun SettingsPage(
 
         // ── 后端连接 ──
         OasSectionTitle("后端连接")
-        OasCard(tone = OasCardTone.Primary) {
+        OasCard(tone = OasCardTone.NeutralHigh) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
                     Icons.Filled.Wifi,
                     contentDescription = null,
-                    tint = contentColorFor(OasCardTone.Primary),
+                    tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(20.dp),
                 )
                 Spacer(Modifier.size(Spacing.sm))
                 Text(
                     "OAS 后端地址",
                     style = MaterialTheme.typography.titleSmall,
-                    color = contentColorFor(OasCardTone.Primary),
+                    color = MaterialTheme.colorScheme.onSurface,
                 )
             }
             OutlinedTextField(
@@ -111,7 +111,20 @@ fun SettingsPage(
                 singleLine = true,
             )
             TextButton(onClick = {
-                val base = url.trim().trimEnd('/')
+                // 归一化：去首尾空白/不可见字符（手机输入法常带零宽字符），
+                // 缺 scheme 时自动补 http://；'invalid url host' 多是这类格式问题
+                val cleaned = url.trim()
+                    .replace("\u00A0", " ")
+                    .replace("\u200B", "")
+                    .replace("\u3000", "")
+                    .replace(" ", "")
+                    .trimEnd('/')
+                val base = if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
+                    cleaned
+                } else {
+                    "http://" + cleaned
+                }
+                url = base
                 status = "测试中…"
                 Thread {
                     try {
@@ -133,7 +146,7 @@ fun SettingsPage(
                 Text(
                     status,
                     style = MaterialTheme.typography.bodySmall,
-                    color = contentColorFor(OasCardTone.Primary),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
