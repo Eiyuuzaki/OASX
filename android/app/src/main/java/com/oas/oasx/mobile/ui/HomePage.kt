@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.HourglassEmpty
 import androidx.compose.material.icons.filled.Inbox
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material3.FilterChip
@@ -57,6 +58,7 @@ import com.oas.oasx.mobile.ui.components.OasStateBlock
 import com.oas.oasx.mobile.ui.components.captionColorFor
 import com.oas.oasx.mobile.ui.components.contentColorFor
 import com.oas.oasx.mobile.ui.theme.Spacing
+import kotlinx.coroutines.launch
 
 /// 首页：账号 + 调度器 + 每日/活动 + 结界寄养 + 工具入口。
 /// 使用 M3 彩色容器（primary/secondary/tertiary）与图标徽章建立视觉层次。
@@ -80,6 +82,20 @@ fun HomePage(
     var wsState by remember(acctKey) { mutableStateOf("") }
     var running by remember(acctKey) { mutableStateOf<String?>(null) }
     var queueCount by remember(acctKey) { mutableStateOf(0) }
+    // 调度器快捷启停（对齐 WPF 仪表盘的直达操作）
+    var schedBusy by remember(acctKey) { mutableStateOf(false) }
+    fun toggleScheduler() {
+        val script = account?.config ?: return
+        schedBusy = true
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            try {
+                val path = if (wsState.equals("running", true)) "/$script/stop" else "/$script/start"
+                Api.get(path)
+            } catch (_: Exception) { }
+            kotlinx.coroutines.delay(1500)
+            schedBusy = false
+        }
+    }
     LaunchedEffect(acctKey, backend) {
         val script = account?.config ?: run {
             wsState = ""
@@ -214,9 +230,10 @@ fun HomePage(
         }
 
         if (account != null) {
-            // 调度器状态：primary 容器 + 图标
+            // 调度器状态：primary 容器 + 图标 + 快捷启停
+            val schedRunning = wsState.equals("running", ignoreCase = true)
             item {
-                OasCard(tone = OasCardTone.Secondary) {
+                OasCard(tone = if (schedRunning) OasCardTone.Primary else OasCardTone.Secondary) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         OasIconBadge(
                             Icons.Filled.Dns,
@@ -228,13 +245,27 @@ fun HomePage(
                             Text(
                                 "调度器",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = captionColorFor(OasCardTone.Secondary),
+                                color = captionColorFor(if (schedRunning) OasCardTone.Primary else OasCardTone.Secondary),
                             )
                             Text(
                                 wsState.ifBlank { "未连接" },
                                 style = MaterialTheme.typography.titleMedium,
-                                color = contentColorFor(OasCardTone.Secondary),
+                                color = contentColorFor(if (schedRunning) OasCardTone.Primary else OasCardTone.Secondary),
                             )
+                        }
+                        // 快捷启停：running → 停止；否则 → 启动
+                        androidx.compose.material3.FilledTonalButton(
+                            enabled = !schedBusy && account != null,
+                            onClick = { toggleScheduler() },
+                        ) {
+                            Icon(
+                                if (schedRunning) Icons.Filled.Pause
+                                else Icons.Filled.PlayCircle,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.size(Spacing.xs))
+                            Text(if (schedRunning) "停止" else "启动")
                         }
                     }
                     running?.let {
