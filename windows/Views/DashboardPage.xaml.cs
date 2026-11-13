@@ -388,59 +388,65 @@ public partial class DashboardPage : UserControl
 
     /// <summary>绘卷积分徽标：仅当日采样含绘卷数据时显示（活动期标记）。
     /// 非活动期（最新采样非今日 / 无绘卷项）自动隐藏。</summary>
+    /// <remarks>
+    /// /huijuan 是游戏内存实时读：战斗/读条/游戏未开时读不到，后端刚启动时
+    /// 没有旧缓存还会同步读、容易超时。读不到不等于活动结束——直接隐藏会让
+    /// 徽标「闪没」，30s 后下个 tick 才恢复。这里给 10 分钟宽限：宽限期内
+    /// 沿用上次成功棋盘的展示（数值冻结但不消失），超时才真正隐藏。
+    /// </remarks>
+    private static readonly TimeSpan ScrollGracePeriod = TimeSpan.FromMinutes(10);
+    private DateTime _lastScrollBoardOk = DateTime.MinValue;
+
     private async Task LoadScrollBadgeAsync(AccountEntry? entry)
     {
-        ScrollBadge.Visibility = Visibility.Collapsed;
-        if (entry is null)
+        // 没选账号 / 今天还没采样：没有数值来源，如实隐藏
+        if (entry is null || entry.Dates.Count == 0 || entry.Dates[0] != TodayKey)
         {
+            ScrollBadge.Visibility = Visibility.Collapsed;
             return;
         }
+        var date = entry.Dates[0];
+
+        // 活动期判定：优先用后端算好的 active（活动窗口 + 是否仍有未满卷），
+        // 客户端解析 end_text 仅作兜底。不能用「今天有采样」当判据——
+        // 绘卷结束后今天照样会有采样，上期遗留数值会被误当"当前活动分数"。
+        OasHuijuanApi.HuijuanBoard? boardMaybe = null;
         try
         {
-            if (entry.Dates.Count == 0)
+            boardMaybe = await OasHuijuanApi.GetBoardAsync(entry.Config);
+        }
+        catch
+        {
+            // 网络失败/超时：走宽限期逻辑，不当场隐藏
+        }
+        var board = boardMaybe is { Success: true } && boardMaybe.Scrolls.Count > 0 ? boardMaybe : null;
+        var boardOk = board is not null;
+        if (boardOk)
+        {
+            _lastScrollBoardOk = DateTime.Now;
+        }
+        var anyActive = boardOk && (
+            board!.Active ||
+            board.Scrolls.Any(sc => TryParseDate(sc.EndText) is { } end && end > DateTime.Now));
+        if (!anyActive)
+        {
+            if (boardOk || DateTime.Now - _lastScrollBoardOk >= ScrollGracePeriod)
             {
+                // 活动确实结束，或超过宽限期仍读不到 → 隐藏
                 ScrollBadge.Visibility = Visibility.Collapsed;
                 return;
             }
-            // 活动期判定：必须用 /huijuan 的真实活动边界（end_text），
-            // 不能用「今天有采样」当判据——绘卷结束后今天照样会有采样，
-            // 上期遗留的绘卷数值就会被误当成"当前活动分数"。
-            var board = await OasHuijuanApi.GetBoardAsync(entry.Config);
-            if (board is null || board.Scrolls.Count == 0)
-            {
-                ScrollBadge.Visibility = Visibility.Collapsed;
-                return;
-            }
-            var now = DateTime.Now;
-            var anyActive = board.Scrolls.Any(sc =>
-            {
-                var end = TryParseDate(sc.EndText);
-                return end is not null && end > now;
-            });
-            if (!anyActive)
-            {
-                // 所有卷都已结束 → 非活动期，不展示
-                ScrollBadge.Visibility = Visibility.Collapsed;
-                return;
-            }
+            // 读不到棋盘（游戏战斗/读条/后端冷启动）：宽限期内沿用上次展示
+        }
 
-            // 仍需今日采样作为数值来源
-            if (entry.Dates.Count == 0 || entry.Dates[0] != TodayKey)
-            {
-                ScrollBadge.Visibility = Visibility.Collapsed;
-                return;
-            }
-            var date = entry.Dates[0];
-
+        try
+        {
             // 已投总分：本期五卷已贡献积分合计（/huijuan self_scores）
             // 剩余：未上交碎片按 大100/中20/小10 折算（上交即变分）
-            long myScore = 0;
-            long remainScore = 0;
-            try
+            if (board is not null)
             {
-                var huijuan = await OasHuijuanApi.GetBoardAsync(entry.Config);
-                myScore = huijuan?.Scrolls.Sum(x => x.SelfScore) ?? 0;
-                remainScore = (huijuan?.Fragments ?? [])
+                var myScore = board.Scrolls.Sum(x => x.SelfScore);
+                var remainScore = board.Fragments
                     .Where(f => f.Name.Contains("绘卷碎片", StringComparison.Ordinal))
                     .Sum(f => f.Count * ScrollWeight(f.Name));
                 ScrollScorePanel.Visibility = Visibility.Visible;
@@ -448,11 +454,7 @@ public partial class DashboardPage : UserControl
                 ScrollRemainPanel.Visibility = Visibility.Visible;
                 ScrollRemainText.Text = FormatCount(remainScore);
             }
-            catch
-            {
-                ScrollScorePanel.Visibility = Visibility.Collapsed;
-                ScrollRemainPanel.Visibility = Visibility.Collapsed;
-            }
+            // board 读不到（宽限期内）：保留上次成功读取的总分/剩余显示
 
             var day = await OasResourceApi.GetResourceDayAsync(
                 entry.Config, date, entry.RoleKey);
@@ -464,11 +466,7 @@ public partial class DashboardPage : UserControl
                 .ToList();
             if (scrollItems.Count == 0)
             {
-                ScrollBadge.Visibility = Visibility.Collapsed;
-                return;
-            }
-            if (scrollItems.Count == 0)
-            {
+                // 碎片清零（已全部上交）→ 没有可展示的库存，隐藏
                 ScrollBadge.Visibility = Visibility.Collapsed;
                 return;
             }
