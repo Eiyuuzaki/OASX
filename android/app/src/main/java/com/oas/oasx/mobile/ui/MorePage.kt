@@ -35,11 +35,25 @@ import com.oas.oasx.mobile.ui.components.OasCardTone
 import com.oas.oasx.mobile.ui.components.OasCaption
 import com.oas.oasx.mobile.ui.components.OasPageTitle
 import com.oas.oasx.mobile.ui.theme.Spacing
+import kotlinx.coroutines.flow.asSharedFlow
 
 /// 二级工具页入口：绘卷 / 错误 / 日志 / 设备 / 通知 / 传输。
 /// 首页头部「工具」进入；全部带返回。
 enum class ToolPage {
     Huijuan, Errors, Logs, Device, Notify, Transfer,
+}
+
+/// 全局轻提示通道：MainActivity 收集并经 SnackbarHost 弹出。
+/// 页面里一行 OasSnackbar.show("已清理 12 条") 即可，不依赖页面局部状态。
+object OasSnackbar {
+    private val _messages = kotlinx.coroutines.flow.MutableSharedFlow<String>(
+        extraBufferCapacity = 8,
+    )
+    val host = _messages.asSharedFlow()
+
+    fun show(message: String) {
+        _messages.tryEmit(message)
+    }
 }
 
 /// 工具网格：2 列卡片，M3 容器色区分。

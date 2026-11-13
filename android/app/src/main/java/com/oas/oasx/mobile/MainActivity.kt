@@ -17,6 +17,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -43,6 +45,7 @@ import com.oas.oasx.mobile.ui.HuijuanPage
 import com.oas.oasx.mobile.ui.LogsPage
 import com.oas.oasx.mobile.ui.MorePage
 import com.oas.oasx.mobile.ui.NotifyPage
+import com.oas.oasx.mobile.ui.OasSnackbar
 import com.oas.oasx.mobile.ui.RecordsPage
 import com.oas.oasx.mobile.ui.SettingsPage
 import com.oas.oasx.mobile.ui.TasksPage
@@ -117,8 +120,15 @@ fun OasxApp(
     // 二级页栈：MorePage 的工具页。BackKey 优先退二级页。
     var tool by rememberSaveable { mutableStateOf<ToolPage?>(null) }
     val effectiveTab = if (Prefs.backend.isBlank()) 4 else tab
+    val snackbar = remember { SnackbarHostState() }
+
+    // 全局轻提示：任何页面 OasSnackbar.show(...) 即可在底部弹出
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        OasSnackbar.host.collect { msg -> snackbar.showSnackbar(msg, withDismissAction = true) }
+    }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
             NavigationBar {
                 tabs.forEach { (label, icon, index) ->
