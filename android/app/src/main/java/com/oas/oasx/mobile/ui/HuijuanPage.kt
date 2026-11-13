@@ -43,17 +43,22 @@ fun HuijuanPage(onBack: () -> Unit) {
     var error by remember(account?.config) { mutableStateOf<String?>(null) }
     var loading by remember(account?.config) { mutableStateOf(false) }
     var reload by remember { mutableStateOf(0) }
+    // 上一次成功的数据（跨配置内存缓存）：重进页面先显示旧值再静默刷新，
+    // 避免每次都盯着空白页等内存桥读取（实测 3.5s+）
+    var refreshing by remember(account?.config) { mutableStateOf(false) }
 
     LaunchedEffect(account?.config, reload) {
         val acc = account ?: return@LaunchedEffect
-        loading = true
+        val hasStale = board != null
+        if (hasStale) refreshing = true else loading = true
         error = null
         try {
             board = withContext(Dispatchers.IO) { HuijuanApi.board(acc.config) }
         } catch (e: Exception) {
-            error = e.message?.take(120)
+            if (!hasStale) error = e.message?.take(120)
         }
         loading = false
+        refreshing = false
     }
 
     Column(
@@ -89,6 +94,7 @@ fun HuijuanPage(onBack: () -> Unit) {
         val b = board
         when {
             loading && b == null -> OasStateBlock(loading = true, error = null)
+            refreshing -> OasCaption("数据更新中…（显示上次结果）")
             b == null -> OasStateBlock(
                 loading = false, error = null, emptyText = "暂无数据")
             !b.success -> OasStateBlock(
