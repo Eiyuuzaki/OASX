@@ -127,7 +127,9 @@ fun HomePage(
                 Api.getJsonOrThrow<ActivityBoard>("/activity/$config?force=1")
             }
         } catch (e: Exception) {
-            dataError = e.message
+            // 解析失败时 e.message 只有"响应解析失败：路径"，
+            // 带上异常类型方便定位是哪个字段类型对不上
+            dataError = (e.message ?: "") + " [" + e::class.simpleName + "]"
         }
         try {
             foster = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -230,6 +232,30 @@ fun HomePage(
         }
 
         if (account != null) {
+            // 每日/悬赏速览（对齐 WPF 仪表盘：数值卡置顶，解析失败也不挡）
+            val b0 = board
+            if (b0 != null && b0.success) {
+                item {
+                    Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                        OasStatCard(
+                            label = "每日",
+                            value = "${b0.dailyDone}/${b0.dailyTotal}",
+                            icon = Icons.Filled.CheckCircle,
+                            tone = if (b0.dailyDone >= b0.dailyTotal && b0.dailyTotal > 0)
+                                OasCardTone.Primary else OasCardTone.NeutralHigh,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OasStatCard(
+                            label = "悬赏",
+                            value = "${b0.monsterDone}/${b0.monster.size}",
+                            icon = Icons.Filled.Inbox,
+                            tone = OasCardTone.NeutralHigh,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
             // 调度器状态：primary 容器 + 图标 + 快捷启停
             val schedRunning = wsState.equals("running", ignoreCase = true)
             item {
