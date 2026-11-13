@@ -150,7 +150,7 @@ fun OasxApp(
             when (val t = tool) {
                 ToolPage.Huijuan -> HuijuanPage(onBack = { tool = null })
                 ToolPage.Errors -> ErrorsPage(onBack = { tool = null })
-                ToolPage.Logs -> LogsPage(backend = Prefs.backend)
+                ToolPage.Logs -> LogsPage(backend = Prefs.backend, onBack = { tool = null })
                 ToolPage.Device -> DevicePage(onBack = { tool = null })
                 ToolPage.Notify -> NotifyPage(onBack = { tool = null })
                 ToolPage.Transfer -> TransferPage(

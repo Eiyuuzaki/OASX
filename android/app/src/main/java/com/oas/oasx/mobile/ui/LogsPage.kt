@@ -2,6 +2,7 @@ package com.oas.oasx.mobile.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -31,7 +32,7 @@ import com.oas.oasx.mobile.ui.theme.Spacing
 
 /// 实时日志：SSE 订阅（自动滚动、保留最近 400 行）。
 @Composable
-fun LogsPage(backend: String) {
+fun LogsPage(backend: String, onBack: () -> Unit = {}) {
     val acct by AccountContext.state.collectAsStateWithLifecycle()
     val account = acct.current
     val script = account?.config
@@ -70,7 +71,14 @@ fun LogsPage(backend: String) {
         Modifier.fillMaxSize().padding(horizontal = Spacing.md, vertical = Spacing.sm),
         verticalArrangement = Arrangement.spacedBy(Spacing.sm),
     ) {
-        OasPageTitle("实时日志")
+        Row(
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        ) {
+            androidx.compose.material3.TextButton(onClick = onBack) {
+                Text("返回", style = MaterialTheme.typography.labelLarge)
+            }
+            OasPageTitle("实时日志", Modifier.weight(1f))
+        }
         OasCaption("$script · $status · ${lines.size} 行")
 
         OasCard(Modifier.fillMaxSize()) {
