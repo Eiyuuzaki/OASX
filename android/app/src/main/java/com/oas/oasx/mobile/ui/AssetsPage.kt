@@ -71,6 +71,8 @@ fun AssetsPage(backend: String) {
     var collecting by remember(acctKey) { mutableStateOf<Boolean?>(null) }
     var collectMsg by remember(acctKey) { mutableStateOf("") }
     var collectBusy by remember(acctKey) { mutableStateOf(false) }
+    // 点行看趋势：展开该资源的近 30 天折线
+    var chartFor by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(acctKey, backend) {
         val acc = account ?: return@LaunchedEffect
@@ -250,11 +252,15 @@ fun AssetsPage(backend: String) {
                     item { OasCaption(header) }
                 }
                 items(rows ?: emptyList()) { row ->
-                    // 关键资源（有增量的）用 primary 容器突出
+                    // 关键资源（有增量的）用 primary 容器突出；点击展开趋势折线
                     val highlight = mode != 0 && row.delta != 0L
+                    val expanded = chartFor == row.name
                     OasCard(
                         tone = if (highlight) OasCardTone.NeutralHigh
                                else OasCardTone.Neutral,
+                        modifier = Modifier.clickable {
+                            chartFor = if (expanded) null else row.name
+                        },
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             CurrencyIcon(row.icon, modifier = Modifier.size(32.dp))
@@ -283,6 +289,45 @@ fun AssetsPage(backend: String) {
                                         else MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
+                            }
+                        }
+                    }
+                    // 展开的资源：拉取近 30 天历史画折线
+                    if (expanded) {
+                        var hist by remember(row.name, acctKey) {
+                            mutableStateOf<com.oas.oasx.mobile.net.HistoryResp?>(null)
+                        }
+                        var histErr by remember(row.name, acctKey) { mutableStateOf<String?>(null) }
+                        LaunchedEffect(row.name, acctKey) {
+                            val acc = account ?: return@LaunchedEffect
+                            histErr = null
+                            try {
+                                hist = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    Api.getJsonOrThrow<com.oas.oasx.mobile.net.HistoryResp>(
+                                        "/resource/" + java.net.URLEncoder.encode(acc.config, "UTF-8") +
+                                            "/history?item_name=" + java.net.URLEncoder.encode(row.name, "UTF-8") +
+                                            "&days=30&role_key=" + java.net.URLEncoder.encode(acc.roleKey, "UTF-8")
+                                    )
+                                }
+                            } catch (e: Exception) {
+                                histErr = e.message?.take(80)
+                            }
+                        }
+                        when {
+                            histErr != null -> OasCaption("趋势加载失败：$histErr")
+                            hist == null -> OasCaption("加载趋势中…")
+                            hist!!.points.size < 2 -> OasCaption("采样不足 2 天，暂无趋势")
+                            else -> {
+                                com.oas.oasx.mobile.ui.components.OasLineChart(
+                                    values = hist!!.points.map { it.count },
+                                    modifier = Modifier.padding(top = Spacing.xs),
+                                )
+                                OasCaption(
+                                    hist!!.points.first().date + " → " +
+                                        hist!!.points.last().date + " · " +
+                                        fmt(hist!!.points.first().count) + " → " +
+                                        fmt(hist!!.points.last().count)
+                                )
                             }
                         }
                     }

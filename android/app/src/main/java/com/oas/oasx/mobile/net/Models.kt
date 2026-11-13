@@ -134,6 +134,20 @@ data class LedgerResp(
 )
 
 @Serializable
+data class HistoryPoint(
+    val date: String = "",
+    val count: Long = 0,
+)
+
+@Serializable
+data class HistoryResp(
+    @SerialName("config_name") val configName: String = "",
+    @SerialName("role_key") val roleKey: String = "",
+    @SerialName("item_id") val itemId: String = "",
+    val points: List<HistoryPoint> = emptyList(),
+)
+
+@Serializable
 data class LedgerItem(
     val id: String = "",
     val name: String = "",
