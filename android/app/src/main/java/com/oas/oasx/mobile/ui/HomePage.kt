@@ -556,7 +556,8 @@ fun HomePage(
                                 else -> {
                                     val r = (o.remaining ?: 0) / 60
                                     Text(
-                                        "${o.cardName ?: o.cardItem}",
+                                        // 卡名缺失时别把字符串 "null" 摆出来
+                                        o.cardName ?: o.cardItem ?: "结界卡",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = contentColorFor(OasCardTone.Tertiary),
                                     )

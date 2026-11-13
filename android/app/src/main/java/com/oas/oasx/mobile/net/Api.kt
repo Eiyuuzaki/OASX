@@ -53,6 +53,19 @@ object Api {
         }
     }
 
+    /// DELETE（错误记录清理等）。
+    fun delete(path: String): String {
+        val req = Request.Builder()
+            .url(url(path))
+            .delete()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) fail("DELETE", path, resp.code, body)
+            return body
+        }
+    }
+
     /// PUT 带 JSON 体（配置写入端点）。
     fun put(path: String, jsonBody: String): String {
         val req = Request.Builder()
@@ -70,28 +83,35 @@ object Api {
     inline fun <reified T> getJsonOrThrow(path: String): T = try {
         json.decodeFromString(get(path))
     } catch (e: kotlinx.serialization.SerializationException) {
-        throw RuntimeException("响应解析失败：$path")
+        throw RuntimeException("响应解析失败：$path ${e.message?.take(140)}")
     }
 
     /// POST 空体 + 解析。
     inline fun <reified T> postJsonOrThrow(path: String): T = try {
         json.decodeFromString(post(path))
     } catch (e: kotlinx.serialization.SerializationException) {
-        throw RuntimeException("响应解析失败：$path")
+        throw RuntimeException("响应解析失败：$path ${e.message?.take(140)}")
     }
 
     /// POST 带 JSON 体 + 解析（导入等写操作）。
     inline fun <reified T> postJsonWithBodyOrThrow(path: String, jsonBody: String): T = try {
         json.decodeFromString(postWithBody(path, jsonBody))
     } catch (e: kotlinx.serialization.SerializationException) {
-        throw RuntimeException("响应解析失败：$path")
+        throw RuntimeException("响应解析失败：$path ${e.message?.take(140)}")
     }
 
     /// PUT + 解析。
     inline fun <reified T> putJsonOrThrow(path: String, jsonBody: String): T = try {
         json.decodeFromString(put(path, jsonBody))
     } catch (e: kotlinx.serialization.SerializationException) {
-        throw RuntimeException("响应解析失败：$path")
+        throw RuntimeException("响应解析失败：$path ${e.message?.take(140)}")
+    }
+
+    /// DELETE + 解析。
+    inline fun <reified T> deleteJsonOrThrow(path: String): T = try {
+        json.decodeFromString(delete(path))
+    } catch (e: kotlinx.serialization.SerializationException) {
+        throw RuntimeException("响应解析失败：$path ${e.message?.take(140)}")
     }
 
     /// GET /config_list → 配置名数组。
