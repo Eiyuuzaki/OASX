@@ -156,4 +156,54 @@ public static class OasNotifyApi
         }
         return text;
     }
+
+    // ==================== 绘卷进度提醒 ====================
+
+    public record AlertConfigState(
+        bool Success, string Script, bool Enabled, int Threshold,
+        int IntervalSeconds, Dictionary<string, System.Text.Json.JsonElement>? Notified,
+        long? LastPoll, string? LastAlert);
+
+    public record AlertConfigBody(
+        bool Enabled, int Threshold, int IntervalSeconds, string Script);
+
+    /// <summary>GET /huijuan/alert/config → 绘卷进度提醒配置。</summary>
+    public static async Task<AlertConfigState?> GetAlertConfigAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        return await OasApi.Http.GetFromJsonAsync<AlertConfigState>(
+            "huijuan/alert/config", JsonOptions, cts.Token);
+    }
+
+    /// <summary>PUT /huijuan/alert/config → 保存提醒配置（阈值/间隔由后端钳制）。</summary>
+    public static async Task<bool> SaveAlertConfigAsync(
+        bool enabled, int threshold, int intervalSeconds)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var body = new AlertConfigBody(enabled, threshold, intervalSeconds, "oas1");
+        var resp = await OasApi.Http.PutAsJsonAsync(
+            "huijuan/alert/config", body, JsonOptions, cts.Token);
+        return resp.IsSuccessStatusCode;
+    }
+
+    /// <summary>POST /huijuan/alert/test → 与真实提醒同链路的测试消息。</summary>
+    public static async Task<string> TestAlertAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var resp = await OasApi.Http.PostAsync("huijuan/alert/test", null, cts.Token);
+        var text = await resp.Content.ReadAsStringAsync(cts.Token);
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            if (doc.RootElement.TryGetProperty("result", out var r))
+            {
+                return r.GetString() ?? "";
+            }
+        }
+        catch
+        {
+            // 原样返回
+        }
+        return text;
+    }
 }

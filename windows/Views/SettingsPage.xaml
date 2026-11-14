@@ -107,6 +107,52 @@
                 </StackPanel>
             </Border>
 
+            <!-- ============ 绘卷进度提醒 ============ -->
+            <TextBlock Text="绘卷进度提醒" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <Border CornerRadius="6" Padding="16" Margin="0,0,0,20"
+                    Background="{DynamicResource LayerFillColorDefaultBrush}"
+                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1">
+                <StackPanel>
+                    <Grid Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <ui:SymbolIcon Grid.Column="0" Symbol="Info24" FontSize="20"
+                                       VerticalAlignment="Center" Margin="0,0,14,0" />
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                            <TextBlock Text="区服绘卷进度达到阈值时推送 QQ" FontSize="14" />
+                            <TextBlock Text="与上方通知共用渠道（gocqhttp/Qmsg）；每期每卷只提醒一次，游戏需在运行中" FontSize="12"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                        </StackPanel>
+                        <ui:ToggleSwitch Grid.Column="2" x:Name="AlertEnableToggle"
+                                         VerticalAlignment="Center"
+                                         Checked="AlertSave_Changed" Unchecked="AlertSave_Changed" />
+                    </Grid>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                        <TextBlock Text="提醒阈值（%）：区服卷总分进度达到该值即推送" FontSize="14"
+                                   VerticalAlignment="Center" />
+                        <ui:TextBox x:Name="AlertThresholdBox" MinWidth="72" MinHeight="32" Margin="12,0,0,0" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                        <TextBlock Text="检查间隔（分钟）：内存读取较重，建议 10 分钟以上" FontSize="14"
+                                   VerticalAlignment="Center" />
+                        <ui:TextBox x:Name="AlertIntervalBox" MinWidth="72" MinHeight="32" Margin="12,0,0,0" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal">
+                        <ui:Button x:Name="AlertSaveButton" Content="保存提醒设置" MinWidth="110" MinHeight="32"
+                                   Appearance="{x:Static ui:ControlAppearance.Primary}" Click="AlertSave_Click" Margin="0,0,8,0" />
+                        <ui:Button x:Name="AlertTestButton" Content="发送测试提醒" MinWidth="110" MinHeight="32"
+                                   Click="AlertTest_Click" />
+                        <TextBlock x:Name="AlertStatusText" Text="" FontSize="12"
+                                   Margin="12,0,0,0" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource OasTextSecondaryBrush}" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
             <!-- ============ 个性化 ============ -->
             <TextBlock Text="个性化" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,6" />
             <Border CornerRadius="6" Padding="16" Margin="0,0,0,20"

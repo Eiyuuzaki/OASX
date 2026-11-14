@@ -29,6 +29,7 @@ public partial class SettingsPage : UserControl
         Loaded += (_, _) =>
         {
             _ = LoadNotifyAsync();
+            _ = LoadAlertAsync();
         };
 
         BackendBox.Text = OasSettings.BackendAddress;
@@ -260,6 +261,80 @@ public partial class SettingsPage : UserControl
         finally
         {
             NotifyTestButton.IsEnabled = true;
+        }
+    }
+
+    // ==================== 绘卷进度提醒 ====================
+
+    private bool _loadingAlert;
+
+    /// <summary>读绘卷提醒配置回填 UI（后端未重启时如实报错）。</summary>
+    private async Task LoadAlertAsync()
+    {
+        _loadingAlert = true;
+        try
+        {
+            var cfg = await OasNotifyApi.GetAlertConfigAsync();
+            if (cfg is not null)
+            {
+                AlertEnableToggle.IsChecked = cfg.Enabled;
+                AlertThresholdBox.Text = cfg.Threshold.ToString();
+                AlertIntervalBox.Text = Math.Max(1, cfg.IntervalSeconds / 60).ToString();
+            }
+        }
+        catch
+        {
+            AlertStatusText.Text = "提醒配置读取失败（请确认后端已更新重启）";
+        }
+        finally
+        {
+            _loadingAlert = false;
+        }
+    }
+
+    /// <summary>开关切换即保存（阈值/间隔取当前输入，后端钳制范围）。</summary>
+    private async void AlertSave_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_loadingAlert) return;
+        await SaveAlertAsync();
+    }
+
+    private async Task SaveAlertAsync()
+    {
+        var threshold = int.TryParse(AlertThresholdBox.Text.Trim(), out var t)
+            ? Math.Clamp(t, 50, 99) : 90;
+        var minutes = int.TryParse(AlertIntervalBox.Text.Trim(), out var m)
+            ? Math.Clamp(m, 5, 60) : 10;
+        try
+        {
+            var ok = await OasNotifyApi.SaveAlertConfigAsync(
+                AlertEnableToggle.IsChecked == true, threshold, minutes * 60);
+            AlertStatusText.Text = ok
+                ? $"已保存 {DateTime.Now:HH:mm:ss}"
+                : "保存失败";
+        }
+        catch (Exception ex)
+        {
+            AlertStatusText.Text = $"保存失败：{ex.Message}";
+        }
+    }
+
+    private async void AlertSave_Click(object sender, RoutedEventArgs e) =>
+        await SaveAlertAsync();
+
+    private async void AlertTest_Click(object sender, RoutedEventArgs e)
+    {
+        AlertTestButton.IsEnabled = false;
+        try
+        {
+            await SaveAlertAsync();
+            AlertStatusText.Text = "测试中…";
+            var result = await OasNotifyApi.TestAlertAsync();
+            AlertStatusText.Text = $"测试：{result}";
+        }
+        finally
+        {
+            AlertTestButton.IsEnabled = true;
         }
     }
 
