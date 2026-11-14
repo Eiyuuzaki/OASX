@@ -26,9 +26,10 @@ object HuijuanApi {
         @SerialName("end_text") val endText: String = "",
     )
 
+    /// 后端 fragments[].id 曾输出数字（ currency 键原样），String 解析直接
+    /// 炸掉整页；UI 只用 name/count/icon，id 交给 ignoreUnknownKeys 忽略。
     @Serializable
     data class Fragment(
-        val id: String = "",
         val name: String = "",
         val count: Long = 0,
         val icon: String = "",
