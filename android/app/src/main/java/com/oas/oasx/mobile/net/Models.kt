@@ -90,7 +90,8 @@ data class GuildInfo(
     val lv: Int? = null,
     val duty: Int? = null,
     @SerialName("gym_state") val gymState: Int? = null,
-    @SerialName("gym_left_challenge") val gymLeftChallenge: Int? = null,
+    // 后端从游戏内存读的是浮点（如 2.5——道馆挑战可剩半次），必须 Double
+    @SerialName("gym_left_challenge") val gymLeftChallenge: Double? = null,
 )
 
 /// 活动数据的真实归属角色（内存桥读到谁就是谁）。
