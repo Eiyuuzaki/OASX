@@ -90,7 +90,8 @@ data class GuildInfo(
     val lv: Int? = null,
     val duty: Int? = null,
     @SerialName("gym_state") val gymState: Int? = null,
-    // 后端从游戏内存读的是浮点（如 2.5——道馆挑战可剩半次），必须 Double
+    // 机制：首次开启给 2 次，全输后随时间恢复（回复不回满、可停在半次），
+    // 所以游戏内存里是浮点（如 1.5=输了 0.5 次的回复中），必须 Double
     @SerialName("gym_left_challenge") val gymLeftChallenge: Double? = null,
 )
 
