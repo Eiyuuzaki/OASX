@@ -8,6 +8,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -82,16 +83,15 @@ object AccountContext {
             val configs = kotlinx.coroutines.withContext(
                 kotlinx.coroutines.Dispatchers.IO,
             ) { Api.configList() }
-            val pairs = coroutineScope {
+            val results = coroutineScope {
                 configs.map { config ->
                     async(Dispatchers.IO) {
                         try {
-                            // config 可能是中文名，必须显式编码
                             val enc = java.net.URLEncoder.encode(config, "UTF-8")
                             val resp = Api.getJsonOrThrow<RolesResponse>(
                                 "/resource/$enc/roles",
                             )
-                            resp.roles.map { r ->
+                            Result.success(resp.roles.map { r ->
                                 Account(
                                     config = config,
                                     roleKey = r.roleKey,
@@ -101,13 +101,26 @@ object AccountContext {
                                     lastUpdated = r.lastUpdated,
                                     dates = r.dates,
                                 )
-                            }
+                            })
                         } catch (e: Exception) {
-                            emptyList()
+                            if (e is CancellationException) throw e
+                            Result.failure(e)
                         }
                     }
                 }
-            }.awaitAll().flatten()
+            }.awaitAll()
+            val successful = results.filter { it.isSuccess }
+            if (results.isNotEmpty() && successful.isEmpty()) {
+                val message = results.firstNotNullOfOrNull { it.exceptionOrNull()?.message }
+                    ?.take(120) ?: "账号加载失败"
+                _state.value = _state.value.copy(
+                    loading = false,
+                    loaded = false,
+                    error = message,
+                )
+                return
+            }
+            val pairs = successful.flatMap { it.getOrThrow() }
 
             val saved = Prefs.currentConfig
             val current = pairs.firstOrNull { it.key == saved } ?: pairs.firstOrNull()
@@ -120,6 +133,7 @@ object AccountContext {
                 loaded = true,
             )
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             _state.value = _state.value.copy(
                 loading = false,
                 loaded = false,
