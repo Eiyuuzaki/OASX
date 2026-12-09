@@ -341,15 +341,24 @@ public partial class SettingsPage : UserControl
     private void SaveBackend_Click(object sender, RoutedEventArgs e)
     {
         var addr = BackendBox.Text.Trim().TrimEnd('/');
-        if (string.IsNullOrEmpty(addr)) return;
-        if (!addr.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-            !addr.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrEmpty(addr))
         {
-            addr = "http://" + addr;
+            BackendStatusText.Text = "请输入后端地址";
+            return;
         }
+        if (!addr.Contains("://", StringComparison.Ordinal)) addr = "http://" + addr;
+        if (!Uri.TryCreate(addr, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+            string.IsNullOrWhiteSpace(uri.Host))
+        {
+            BackendStatusText.Text = "地址无效：请输入有效的 HTTP/HTTPS 地址";
+            return;
+        }
+        addr = uri.GetLeftPart(UriPartial.Authority) + uri.PathAndQuery.TrimEnd('/');
         OasSettings.BackendAddress = addr;
         BackendBox.Text = addr;
         OasApi.Reset();
+        BackendStatusText.Text = "地址已保存";
     }
 
     // ==================== 后端操作（真实端点） ====================

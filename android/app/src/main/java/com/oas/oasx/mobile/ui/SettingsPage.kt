@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.oas.oasx.mobile.data.Prefs
 import com.oas.oasx.mobile.net.Api
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.oas.oasx.mobile.ui.components.OasBody
 import com.oas.oasx.mobile.ui.components.OasCaption
 import com.oas.oasx.mobile.ui.components.OasCard
@@ -60,6 +61,7 @@ fun SettingsPage(
     var status by remember { mutableStateOf("") }
     var theme by remember { mutableStateOf(Prefs.themeMode) }
     var dynamicColor by remember { mutableStateOf(Prefs.dynamicColor) }
+    var allowInsecureBackend by remember { mutableStateOf(Prefs.allowInsecureBackend) }
     var showNotify by remember { mutableStateOf(false) }
     var showDevice by remember { mutableStateOf(false) }
     var showTransfer by remember { mutableStateOf(false) }
@@ -110,6 +112,20 @@ fun SettingsPage(
                 placeholder = { Text("http://192.168.x.x:22288") },
                 singleLine = true,
             )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = Spacing.xs),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("允许不安全的 HTTP", style = MaterialTheme.typography.bodyMedium)
+                    OasCaption("仅用于已配置的 OAS 地址；优先使用 HTTPS。")
+                }
+                Switch(
+                    checked = allowInsecureBackend,
+                    onCheckedChange = { allowInsecureBackend = it },
+                )
+            }
             TextButton(onClick = {
                 // 归一化：去首尾空白/不可见字符（手机输入法常带零宽字符），
                 // 缺 scheme 时自动补 http://；'invalid url host' 多是这类格式问题
@@ -124,18 +140,30 @@ fun SettingsPage(
                 } else {
                     "http://" + cleaned
                 }
+                val parsed = base.toHttpUrlOrNull()
+                if (parsed == null || parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+                    status = "地址无效：请输入有效的 HTTP/HTTPS 地址"
+                    return@TextButton
+                }
+                val allowInsecure = allowInsecureBackend
                 url = base
                 status = "测试中…"
                 Thread {
+                    val oldBase = Api.baseUrl
+                    val oldInsecure = Api.allowInsecureBackend
                     try {
                         Api.baseUrl = base
+                        Api.allowInsecureBackend = allowInsecure
                         val list = Api.get("/config_list")
                         Prefs.backend = base
-                        onBackendSaved(base)
+                        Prefs.allowInsecureBackend = allowInsecure
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            onBackendSaved(base)
                             status = "连接成功：$list"
                         }
                     } catch (e: Exception) {
+                        Api.baseUrl = oldBase
+                        Api.allowInsecureBackend = oldInsecure
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
                             status = "连接失败：${e.message?.take(80)}"
                         }

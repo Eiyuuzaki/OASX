@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         Prefs.init(this)
         Api.baseUrl = Prefs.backend
+        Api.allowInsecureBackend = Prefs.allowInsecureBackend
 
         setContent {
             var themeMode by remember { mutableStateOf(Prefs.themeMode) }

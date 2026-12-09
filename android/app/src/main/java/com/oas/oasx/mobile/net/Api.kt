@@ -2,6 +2,8 @@ package com.oas.oasx.mobile.net
 
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -13,11 +15,37 @@ object Api {
     @Volatile
     var baseUrl: String = ""
 
+    @Volatile
+    var allowInsecureBackend: Boolean = false
+
     val json = Json { ignoreUnknownKeys = true }
+
+    private val backendPolicy = Interceptor { chain ->
+        val configured = baseUrl.toHttpUrlOrNull()
+            ?: throw java.io.IOException("请先设置有效的 OAS 后端地址")
+        if (configured.scheme !in setOf("http", "https")) {
+            throw java.io.IOException("后端地址仅支持 HTTP 或 HTTPS")
+        }
+        val requestUrl = chain.request().url
+        val requestTransportIsSecure = requestUrl.scheme in setOf("https", "wss")
+        val configuredTransportIsSecure = configured.scheme == "https"
+        if (configured.username.isNotEmpty() || configured.password.isNotEmpty() ||
+            configured.host != requestUrl.host || configured.port != requestUrl.port ||
+            requestTransportIsSecure != configuredTransportIsSecure ||
+            requestUrl.scheme !in setOf("http", "https", "ws", "wss")
+        ) {
+            throw java.io.IOException("请求地址必须与已配置的 OAS 后端一致")
+        }
+        if (requestUrl.scheme != "https" && !allowInsecureBackend) {
+            throw java.io.IOException("HTTP 未启用：请在设置中明确允许不安全连接")
+        }
+        chain.proceed(chain.request())
+    }
 
     val client = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .addNetworkInterceptor(backendPolicy)
         .build()
 
     private val jsonType = "application/json; charset=utf-8".toMediaType()

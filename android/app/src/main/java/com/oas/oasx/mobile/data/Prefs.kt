@@ -21,6 +21,10 @@ object Prefs {
         get() = prefs.getString("backend", "") ?: ""
         set(value) = prefs.edit().putString("backend", value).apply()
 
+    var allowInsecureBackend: Boolean
+        get() = prefs.getBoolean("allowInsecureBackend", false)
+        set(value) = prefs.edit().putBoolean("allowInsecureBackend", value).apply()
+
     var themeMode: String
         get() = prefs.getString("themeMode", "system") ?: "system"
         set(value) = prefs.edit().putString("themeMode", value).apply()

@@ -8,7 +8,6 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -20,8 +19,8 @@ import okhttp3.WebSocketListener
 class SchedulerSocket {
 
     companion object {
-        /// 全局共享：避免每次进入首页新建 OkHttp 线程池。
-        private val client = OkHttpClient()
+        /// 全局共享并继承 HTTP opt-in / backend-authority policy。
+        private val client get() = Api.client
     }
 
     data class Snapshot(val state: String?, val schedule: ScheduleData?)
