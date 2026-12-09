@@ -25,17 +25,12 @@ public partial class TransferPage : UserControl
     {
         // 能力声明
         var caps = await OasTransferApi.GetCapabilitiesAsync();
-        if (caps is null)
-        {
-            CapabilityText.Text = "后端不支持配置传输（接口不可用）";
-            ExportButton.IsEnabled = false;
-            ImportButton.IsEnabled = false;
-            return;
-        }
-        var ok = caps.Version == 1 && caps.ConfigImport && caps.TaskImport;
-        CapabilityText.Text = ok
-            ? $"后端支持 v{caps.Version} · 上限 {caps.MaxBytes / 1024} KB"
-            : $"后端能力不足（version={caps.Version}, import={caps.ConfigImport}/{caps.TaskImport}）";
+        var ok = caps is null || caps.Version == 1;
+        CapabilityText.Text = caps is null
+            ? "未读取到后端能力声明；导入仍会按 10 MB 本地上限校验"
+            : ok
+                ? $"后端支持 v{caps.Version} · 上限 {(caps.MaxBytes > 0 ? Math.Min(caps.MaxBytes, 10 * 1024 * 1024) : 10 * 1024 * 1024) / 1024} KB"
+                : $"后端能力不足（version={caps.Version}）";
         ExportButton.IsEnabled = ok;
         ImportButton.IsEnabled = ok;
 

@@ -23,6 +23,25 @@ namespace OASX.Services;
 /// </summary>
 public static class OasTransferApi
 {
+    private const long FallbackMaxBytes = 10 * 1024 * 1024;
+
+    private static long GetImportLimit(Capabilities? capabilities)
+    {
+        var declared = capabilities?.MaxBytes ?? FallbackMaxBytes;
+        return declared > 0 ? Math.Min(declared, FallbackMaxBytes) : FallbackMaxBytes;
+    }
+
+    private static async Task<string> ReadImportFileAsync(string filePath, Capabilities? capabilities)
+    {
+        var limit = GetImportLimit(capabilities);
+        await using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+            81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        if (stream.Length > limit) throw new InvalidDataException($"文件超过允许上限（{limit / 1024} KB）");
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        var raw = await reader.ReadToEndAsync();
+        if (Encoding.UTF8.GetByteCount(raw) > limit) throw new InvalidDataException($"文件超过允许上限（{limit / 1024} KB）");
+        return raw;
+    }
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -96,10 +115,14 @@ public static class OasTransferApi
     public static async Task<(bool Ok, string Body)> ImportConfigAsync(
         string filePath, string? newName = null)
     {
+        var capabilities = await GetCapabilitiesAsync();
+        if (capabilities is not null && (capabilities.Version != 1 || !capabilities.ConfigImport))
+            return (false, "后端不支持配置导入");
+
         string raw;
         try
         {
-            raw = await File.ReadAllTextAsync(filePath, Encoding.UTF8);
+            raw = await ReadImportFileAsync(filePath, capabilities);
         }
         catch (Exception ex)
         {
@@ -142,10 +165,14 @@ public static class OasTransferApi
     public static async Task<(bool Ok, string Body)> ImportTaskAsync(
         string configName, string filePath)
     {
+        var capabilities = await GetCapabilitiesAsync();
+        if (capabilities is not null && (capabilities.Version != 1 || !capabilities.TaskImport))
+            return (false, "后端不支持任务导入");
+
         string raw;
         try
         {
-            raw = await File.ReadAllTextAsync(filePath, Encoding.UTF8);
+            raw = await ReadImportFileAsync(filePath, capabilities);
         }
         catch (Exception ex)
         {
