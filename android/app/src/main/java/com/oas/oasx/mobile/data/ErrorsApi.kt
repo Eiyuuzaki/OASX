@@ -75,6 +75,34 @@ object ErrorsApi {
     suspend fun detail(id: String): Detail =
         Api.getJsonOrThrow("/logs/errors/" + enc(id))
 
+    @Serializable
+    data class DeleteResult(
+        val deleted: Int = 0,
+        val ids: List<String> = emptyList(),
+        val truncated: Boolean = false,
+    )
+
+    /// 删除单条错误记录。
+    suspend fun delete(id: String): DeleteResult =
+        Api.deleteJsonOrThrow("/logs/errors/" + enc(id))
+
+    /// 按条件批量删除；无过滤条件时须 confirmAll=true（后端强制）。
+    suspend fun deleteMany(
+        date: String? = null,
+        scriptName: String? = null,
+        olderThanDays: Int? = null,
+        confirmAll: Boolean = false,
+    ): DeleteResult {
+        val parts = buildList {
+            date?.takeIf { it.isNotBlank() }?.let { add("date=" + enc(it)) }
+            scriptName?.takeIf { it.isNotBlank() }?.let { add("script_name=" + enc(it)) }
+            olderThanDays?.let { add("older_than_days=$it") }
+            if (confirmAll) add("confirm_all=true")
+        }
+        val path = if (parts.isEmpty()) "/logs/errors" else "/logs/errors?" + parts.joinToString("&")
+        return Api.deleteJsonOrThrow(path)
+    }
+
     /// 截图的下载地址（交给图片加载库直接用）。
     fun imageUrl(id: String, name: String): String =
         Api.baseUrl.trimEnd('/') + "/logs/errors/" + enc(id) + "/images/" + enc(name)

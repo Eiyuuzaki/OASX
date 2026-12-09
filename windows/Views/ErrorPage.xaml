@@ -35,6 +35,9 @@
                 </ComboBox>
                 <ui:Button MinWidth="72" MinHeight="32" Margin="12,0,0,0"
                            Content="刷新" Click="Refresh_Click" />
+                <ui:Button MinWidth="72" MinHeight="32" Margin="8,0,0,0"
+                           Content="清理…" Click="Cleanup_Click"
+                           ToolTip="按天数批量清理错误记录" />
                 <TextBlock x:Name="CountText" VerticalAlignment="Center"
                            Margin="12,0,0,0" FontSize="12"
                            Foreground="{DynamicResource OasTextTertiaryBrush}" />
@@ -106,6 +109,10 @@
                                    Margin="8,0,0,0" Content="保存截图" IsEnabled="False"
                                    ToolTip="把该记录的所有截图保存到指定目录"
                                    Click="SaveAllImages_Click" />
+                        <ui:Button x:Name="DeleteButton" MinWidth="88" Height="30"
+                                   Margin="8,0,0,0" Content="删除这条" IsEnabled="False"
+                                   ToolTip="删除该错误记录目录（含日志与截图）"
+                                   Click="Delete_Click" />
                     </StackPanel>
                     <!-- 第 2 行：元信息 -->
                     <TextBlock x:Name="DetailMeta" Grid.Row="2" FontSize="11"

@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -23,6 +24,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,12 +42,14 @@ import com.oas.oasx.mobile.ui.components.OasPageTitle
 import com.oas.oasx.mobile.ui.components.OasStateBlock
 import com.oas.oasx.mobile.ui.theme.Spacing
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /// 错误记录：列表 + 详情（日志全文 + 截图）。
 @Composable
 fun ErrorsPage(onBack: () -> Unit) {
     val acct by AccountContext.state.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
     var scopeAll by remember { mutableIntStateOf(0) }
     var items by remember { mutableStateOf<List<ErrorsApi.Item>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -53,6 +57,10 @@ fun ErrorsPage(onBack: () -> Unit) {
     var openId by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var reload by remember { mutableIntStateOf(0) }
+    // 删除：单条确认 + 按天数清理
+    var deleteTarget by remember { mutableStateOf<ErrorsApi.Item?>(null) }
+    var cleanupOpen by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
 
     LaunchedEffect(scopeAll, reload, acct.current?.config) {
         loading = true
@@ -79,6 +87,86 @@ fun ErrorsPage(onBack: () -> Unit) {
         }
     }
 
+    // ---- 删除确认（单条）----
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { if (!busy) deleteTarget = null },
+            title = { Text("删除这条错误记录？") },
+            text = {
+                Text(
+                    target.time.replace('T', ' ').take(19) +
+                        "\n" + (target.scriptName ?: "旧格式") +
+                        " · " + (target.logSize / 1024) + " KB" +
+                        (if (target.imageCount > 0) " · ${target.imageCount} 张截图" else "") +
+                        "\n\n删除后不可恢复。"
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !busy,
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) { ErrorsApi.delete(target.id) }
+                                deleteTarget = null
+                                openId = null
+                                detail = null
+                                reload++
+                            } catch (e: Exception) {
+                                error = "删除失败：${e.message?.take(100)}"
+                                deleteTarget = null
+                            }
+                            busy = false
+                        }
+                    },
+                ) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(enabled = !busy, onClick = { deleteTarget = null }) { Text("取消") }
+            },
+        )
+    }
+
+    // ---- 批量清理（按保留天数）----
+    if (cleanupOpen) {
+        AlertDialog(
+            onDismissRequest = { if (!busy) cleanupOpen = false },
+            title = { Text("清理错误记录") },
+            text = { Text("保留最近多少天的记录？更早的会连同日志与截图一起删除，不可恢复。") },
+            confirmButton = {
+                Column {
+                    listOf(7 to "保留 7 天", 30 to "保留 30 天", 90 to "保留 90 天")
+                        .forEach { (days, label) ->
+                            TextButton(
+                                enabled = !busy,
+                                onClick = {
+                                    busy = true
+                                    scope.launch {
+                                        try {
+                                            val r = withContext(Dispatchers.IO) {
+                                                ErrorsApi.deleteMany(olderThanDays = days)
+                                            }
+                                            error = "已清理 ${r.deleted} 条（保留最近 $days 天）"
+                                            cleanupOpen = false
+                                            reload++
+                                        } catch (e: Exception) {
+                                            error = "清理失败：${e.message?.take(100)}"
+                                            cleanupOpen = false
+                                        }
+                                        busy = false
+                                    }
+                                },
+                            ) { Text(label) }
+                        }
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !busy, onClick = { cleanupOpen = false }) { Text("取消") }
+            },
+        )
+    }
+
     // 详情视图
     if (openId != null) {
         Column(
@@ -90,6 +178,15 @@ fun ErrorsPage(onBack: () -> Unit) {
                     Text("返回", style = MaterialTheme.typography.labelLarge)
                 }
                 OasPageTitle("错误详情", Modifier.weight(1f))
+                TextButton(
+                    onClick = {
+                        val item = items?.firstOrNull { it.id == openId }
+                        if (item != null) deleteTarget = item
+                    },
+                    enabled = !busy,
+                ) {
+                    Text("删除", style = MaterialTheme.typography.labelLarge)
+                }
             }
             val d = detail
             if (d == null) {
@@ -142,6 +239,9 @@ fun ErrorsPage(onBack: () -> Unit) {
                 Text("返回", style = MaterialTheme.typography.labelLarge)
             }
             OasPageTitle("错误记录", Modifier.weight(1f))
+            TextButton(onClick = { cleanupOpen = true }) {
+                Text("清理", style = MaterialTheme.typography.labelLarge)
+            }
             TextButton(onClick = { reload++ }) {
                 Text("刷新", style = MaterialTheme.typography.labelLarge)
             }

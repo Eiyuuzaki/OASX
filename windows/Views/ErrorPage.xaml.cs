@@ -87,6 +87,7 @@ public partial class ErrorPage : UserControl
         CopyLogButton.IsEnabled = false;
         SaveLogButton.IsEnabled = false;
         SaveAllImagesButton.IsEnabled = false;
+        DeleteButton.IsEnabled = false;
 
         var detail = await OasErrorApi.DetailAsync(row.Id);
         if (detail is null)
@@ -106,6 +107,7 @@ public partial class ErrorPage : UserControl
         CopyLogButton.IsEnabled = true;
         SaveLogButton.IsEnabled = true;
         SaveAllImagesButton.IsEnabled = detail.Images.Count > 0;
+        DeleteButton.IsEnabled = true;
 
         // 截图：逐张加载
         foreach (var img in detail.Images)
@@ -127,6 +129,157 @@ public partial class ErrorPage : UserControl
     }
 
     /// <summary>下载并解码一张截图（失败返回 null，不抛）。</summary>
+    /// <summary>删除当前选中的错误记录。</summary>
+    private async void Delete_Click(object sender, RoutedEventArgs e)
+    {
+        if (_current is not OasErrorApi.ErrorDetail detail) return;
+        var confirm = System.Windows.MessageBox.Show(
+            $"确定删除这条错误记录吗？\n\n{detail.Time.Replace('T', ' ')}\n"
+            + $"日志 {detail.Log?.Content.Length ?? 0} 字符 · 截图 {detail.Images.Count} 张\n\n"
+            + "删除后不可恢复。",
+            "删除错误记录", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.Yes) return;
+
+        var res = await OasErrorApi.DeleteAsync(detail.Id);
+        if (res is null || res.Deleted == 0)
+        {
+            System.Windows.MessageBox.Show("删除失败：后端未确认删除。", "删除错误记录",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+        _current = null;
+        DetailTitle.Text = "已删除";
+        DetailMeta.Text = "";
+        LogText.Text = "";
+        ImagePanel.Children.Clear();
+        DeleteButton.IsEnabled = false;
+        await RefreshAsync();
+    }
+
+    /// <summary>批量清理：按保留天数删除历史错误记录。</summary>
+    private async void Cleanup_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new CleanupDialog { Owner = Window.GetWindow(this) };
+        if (dlg.ShowDialog() != true) return;
+
+        if (dlg.DeleteAll)
+        {
+            var total = (await OasErrorApi.ListAsync(CurrentScript(), 500)).Count;
+            var confirm = System.Windows.MessageBox.Show(
+                $"确定要清空全部 {total} 条错误记录吗？\n\n"
+                + "包含所有脚本、所有日期的日志与截图，删除后不可恢复。",
+                "清空错误记录", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            if (confirm != MessageBoxResult.Yes) return;
+
+            var all = await OasErrorApi.DeleteManyAsync(confirmAll: true);
+            ReportDeleted(all, "清空");
+        }
+        else
+        {
+            var days = dlg.KeepDays;
+            var confirm = System.Windows.MessageBox.Show(
+                $"确定删除 {days} 天前的错误记录吗？\n\n"
+                + $"最近 {days} 天的记录会保留，删除后不可恢复。",
+                "清理错误记录", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (confirm != MessageBoxResult.Yes) return;
+
+            var res = await OasErrorApi.DeleteManyAsync(olderThanDays: days);
+            ReportDeleted(res, $"清理 {days} 天前");
+        }
+        await RefreshAsync();
+    }
+
+    private static void ReportDeleted(OasErrorApi.DeleteResult? res, string action)
+    {
+        System.Windows.MessageBox.Show(
+            res is null ? $"{action}失败：后端未响应。" : $"{action}完成，已删除 {res.Deleted} 条。",
+            "错误记录", MessageBoxButton.OK,
+            res is null ? MessageBoxImage.Error : MessageBoxImage.Information);
+    }
+
+    /// <summary>清理参数对话框：保留天数 或 全部清空。</summary>
+    private sealed class CleanupDialog : Window
+    {
+        public bool DeleteAll { get; private set; }
+        public int KeepDays { get; private set; } = 30;
+
+        public CleanupDialog()
+        {
+            Title = "清理错误记录";
+            Width = 380;
+            SizeToContent = SizeToContent.Height;
+            WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            ResizeMode = ResizeMode.NoResize;
+            Background = (System.Windows.Media.Brush)Application.Current
+                .FindResource("OasSurfaceBrush");
+
+            var panel = new StackPanel { Margin = new Thickness(20) };
+            panel.Children.Add(new TextBlock
+            {
+                Text = "保留最近多少天的错误记录？",
+                Margin = new Thickness(0, 0, 0, 12),
+            });
+
+            var box = new System.Windows.Controls.TextBox
+            {
+                Text = "30",
+                Width = 80,
+                HorizontalAlignment = HorizontalAlignment.Left,
+            };
+            panel.Children.Add(box);
+
+            panel.Children.Add(new TextBlock
+            {
+                Text = "更早的记录会被删除（含日志与截图）。",
+                Margin = new Thickness(0, 8, 0, 0),
+                FontSize = 12,
+                Foreground = (System.Windows.Media.Brush)Application.Current
+                    .FindResource("OasTextTertiaryBrush"),
+            });
+
+            var row = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 18, 0, 0),
+            };
+            var allBtn = new System.Windows.Controls.Button
+            {
+                Content = "全部清空…", Padding = new Thickness(12, 4, 12, 4),
+            };
+            allBtn.Click += (_, _) => { DeleteAll = true; DialogResult = true; };
+            var okBtn = new System.Windows.Controls.Button
+            {
+                Content = "清理", Padding = new Thickness(16, 4, 16, 4),
+                Margin = new Thickness(8, 0, 0, 0), IsDefault = true,
+            };
+            okBtn.Click += (_, _) =>
+            {
+                if (int.TryParse(box.Text.Trim(), out var d) && d >= 0)
+                {
+                    KeepDays = d;
+                    DeleteAll = false;
+                    DialogResult = true;
+                }
+                else
+                {
+                    System.Windows.MessageBox.Show("请输入不小于 0 的整数天数。");
+                }
+            };
+            var cancelBtn = new System.Windows.Controls.Button
+            {
+                Content = "取消", Padding = new Thickness(16, 4, 16, 4),
+                Margin = new Thickness(8, 0, 0, 0), IsCancel = true,
+            };
+            row.Children.Add(allBtn);
+            row.Children.Add(okBtn);
+            row.Children.Add(cancelBtn);
+            panel.Children.Add(row);
+
+            Content = panel;
+        }
+    }
+
     private static async Task<BitmapImage?> LoadImageAsync(string url)
     {
         try
