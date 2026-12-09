@@ -1,4 +1,6 @@
+using System.IO;
 using System.Net.WebSockets;
+using System.Text;
 using System.Text.Json;
 
 namespace OASX.Services;
@@ -25,6 +27,9 @@ public sealed class ScheduleData
 /// </summary>
 public sealed class OasScriptSocket : IDisposable
 {
+    private const int MaxMessageBytes = 1024 * 1024;
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
     public event Action<string>? StateReceived;
     public event Action<ScheduleData>? ScheduleReceived;
     public event Action<string>? StatusChanged;
@@ -70,14 +75,43 @@ public sealed class OasScriptSocket : IDisposable
                 StatusChanged?.Invoke("实时已连接");
 
                 backoff = TimeSpan.FromMilliseconds(500);
-                var buffer = new byte[64 * 1024];
+                var buffer = new byte[16 * 1024];
                 while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
                 {
-                    var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
-                    if (result.MessageType == WebSocketMessageType.Close) break;
-                    var text = System.Text.Encoding.UTF8.GetString(
-                        buffer, 0, result.Count);
-                    Dispatch(text);
+                    using var message = new MemoryStream();
+                    WebSocketMessageType? messageType = null;
+                    var tooLarge = false;
+                    var complete = false;
+                    while (true)
+                    {
+                        var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+                        if (result.MessageType == WebSocketMessageType.Close) break;
+                        messageType ??= result.MessageType;
+                        if (result.MessageType != messageType)
+                        {
+                            tooLarge = true;
+                            while (!result.EndOfMessage && ws.State == WebSocketState.Open)
+                                result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+                            break;
+                        }
+                        if (message.Length + result.Count > MaxMessageBytes)
+                        {
+                            tooLarge = true;
+                            while (!result.EndOfMessage && ws.State == WebSocketState.Open)
+                                result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+                            break;
+                        }
+                        message.Write(buffer, 0, result.Count);
+                        if (result.EndOfMessage)
+                        {
+                            complete = true;
+                            break;
+                        }
+                    }
+                    if (messageType is null) break;
+                    if (!complete || tooLarge || messageType != WebSocketMessageType.Text) continue;
+                    try { Dispatch(StrictUtf8.GetString(message.GetBuffer(), 0, (int)message.Length)); }
+                    catch (DecoderFallbackException) { /* Ignore malformed UTF-8 without dropping the connection. */ }
                 }
             }
             catch (OperationCanceledException)
@@ -116,9 +150,9 @@ public sealed class OasScriptSocket : IDisposable
                 ScheduleReceived?.Invoke(ParseSchedule(schedEl));
             }
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException or OverflowException)
         {
-            // 坏帧丢弃
+            // Drop malformed payloads and keep the receive loop alive.
         }
     }
 
@@ -127,23 +161,25 @@ public sealed class OasScriptSocket : IDisposable
         QueueItem? running = null;
         if (el.TryGetProperty("running", out var runEl) &&
             runEl.ValueKind == JsonValueKind.Object &&
-            runEl.TryGetProperty("name", out var rn))
+            runEl.TryGetProperty("name", out var rn) && rn.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(rn.GetString()))
         {
             running = new QueueItem
             {
-                Name = rn.GetString() ?? "",
-                NextRun = runEl.TryGetProperty("next_run", out var nr)
+                Name = rn.ValueKind == JsonValueKind.String ? rn.GetString() ?? "" : "",
+                NextRun = runEl.TryGetProperty("next_run", out var nr) && nr.ValueKind == JsonValueKind.String
                     ? nr.GetString() ?? "" : "",
             };
         }
 
         List<QueueItem> ParseList(string prop) =>
             el.TryGetProperty(prop, out var arr) && arr.ValueKind == JsonValueKind.Array
-                ? arr.EnumerateArray().Select(i => new QueueItem
-                {
-                    Name = i.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "",
-                    NextRun = i.TryGetProperty("next_run", out var t) ? t.GetString() ?? "" : "",
-                }).ToList()
+                ? arr.EnumerateArray().Where(i => i.ValueKind == JsonValueKind.Object)
+                    .Select(i => new QueueItem
+                    {
+                        Name = i.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() ?? "" : "",
+                        NextRun = i.TryGetProperty("next_run", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() ?? "" : "",
+                    }).Where(i => i.Name.Length > 0).ToList()
                 : [];
 
         return new ScheduleData
