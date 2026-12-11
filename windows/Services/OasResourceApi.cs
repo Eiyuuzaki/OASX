@@ -39,9 +39,11 @@ public static class OasResourceApi
     /// <summary>GET /resource/{config}?date=&amp;role_key= → 某日资产明细
     /// （4000+ 项原始数据，展示层负责过滤聚合）。</summary>
     public static async Task<ResourceDay?> GetResourceDayAsync(
-        string config, string? date = null, string? roleKey = null)
+        string config, string? date = null, string? roleKey = null,
+        CancellationToken cancellationToken = default)
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(15));
         var q = new List<string>();
         if (!string.IsNullOrEmpty(date)) q.Add($"date={Uri.EscapeDataString(date)}");
         if (!string.IsNullOrEmpty(roleKey)) q.Add($"role_key={Uri.EscapeDataString(roleKey)}");
@@ -61,9 +63,11 @@ public static class OasResourceApi
     /// <summary>GET /resource/{config}/ledger?days=&amp;role_key=
     /// 区间账本：最近 N 天首尾对比，每资产净增量（|delta| 降序）。</summary>
     public static async Task<LedgerResponse?> GetLedgerAsync(
-        string config, string roleKey, int days = 7)
+        string config, string roleKey, int days = 7,
+        CancellationToken cancellationToken = default)
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(20));
         var url = $"/resource/{Uri.EscapeDataString(config)}/ledger" +
                   $"?days={days}&role_key={Uri.EscapeDataString(roleKey)}";
         return await OasApi.Http.GetFromJsonAsync<LedgerResponse>(

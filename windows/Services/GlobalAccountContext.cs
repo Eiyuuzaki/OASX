@@ -36,7 +36,11 @@ public sealed class GlobalAccountContext
     public AccountEntry? Current { get; private set; }
 
     public bool IsLoading { get; private set; }
+    public bool HasLoaded { get; private set; }
     public string? Error { get; private set; }
+
+    private readonly object _loadGate = new();
+    private Task? _loadTask;
 
     /// <summary>账号列表加载完成（成功或失败后触发一次）。</summary>
     public event Action? AccountsLoaded;
@@ -50,41 +54,75 @@ public sealed class GlobalAccountContext
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
     };
 
-    /// <summary>后端可能仍在启动：配置列表为空/异常时重试（3 次 × 2s）。</summary>
+    /// <summary>后端启动期间保留有界重试，最终失败交给页面显示。</summary>
     private static async Task<List<string>> LoadConfigsWithRetryAsync()
     {
-        var configs = new List<string>();
+        Exception? error = null;
         for (var i = 0; i < 3; i++)
         {
             try
             {
-                configs = await OasApi.GetConfigListAsync();
+                var configs = await OasApi.GetConfigListAsync();
+                error = null;
+                if (configs.Count > 0 || i == 2) return configs;
             }
-            catch
+            catch (Exception ex)
             {
-                configs = [];
+                error = ex;
             }
-            if (configs.Count > 0)
-            {
-                return configs;
-            }
-            await Task.Delay(2000);
+            if (i < 2) await Task.Delay(2000);
         }
-        return configs;
+        throw error!;
     }
 
-    /// <summary>枚举全部调度器的角色，扁平化为账号列表。
-    /// 单个调度器失败不影响其他（该调度器的账号缺席并记入 Error）。</summary>
-    public async Task LoadAccountsAsync()
+    /// <summary>显式刷新；正在加载或通知完成事件时，所有调用共享同一轮任务。</summary>
+    public Task LoadAccountsAsync()
     {
-        IsLoading = true;
-        Error = null;
-        var configs = await LoadConfigsWithRetryAsync();
-        var all = new List<AccountEntry>();
-        var errors = new List<string>();
+        TaskCompletionSource completion;
+        lock (_loadGate)
+        {
+            if (_loadTask is not null) return _loadTask;
+            completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _loadTask = completion.Task;
+            IsLoading = true;
+            Error = null;
+        }
+        _ = CompleteLoadAsync(completion);
+        return completion.Task;
+    }
 
-        // 并发拉取各配置的角色：串行时 4 个配置要 20~30 秒，
-        // 期间界面只能显示"账号加载中"，体验很差。
+    private async Task CompleteLoadAsync(TaskCompletionSource completion)
+    {
+        try
+        {
+            await LoadAccountsCoreAsync();
+        }
+        catch (Exception ex)
+        {
+            Error = $"账号加载失败：{ex.Message}";
+        }
+        IsLoading = false;
+        HasLoaded = true;
+        Exception? notificationError = null;
+        try
+        {
+            AccountsLoaded?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            notificationError = ex;
+        }
+        lock (_loadGate)
+        {
+            _loadTask = null;
+            if (notificationError is null) completion.TrySetResult();
+            else completion.TrySetException(notificationError);
+        }
+    }
+
+    private async Task LoadAccountsCoreAsync()
+    {
+        var configs = await LoadConfigsWithRetryAsync();
         var results = await Task.WhenAll(configs.Select(async config =>
         {
             try
@@ -94,56 +132,41 @@ public sealed class GlobalAccountContext
             }
             catch (Exception ex)
             {
-                return (Config: config,
-                        Roles: (IReadOnlyList<OasResourceApi.RoleInfo>)[],
-                        Error: (string?)$"{config}: {ex.Message}");
+                return (Config: config, Roles: new List<OasResourceApi.RoleInfo>(),
+                    Error: (string?)$"{config}: {ex.Message}");
             }
         }));
-        foreach (var r in results)
-        {
-            if (r.Error is not null)
-            {
-                errors.Add(r.Error);
-                continue;
-            }
-            all.AddRange(r.Roles.Select(x => new AccountEntry(
-                r.Config, x.RoleKey, x.Name, x.Level,
-                x.ServerName, x.ShortId, x.Dates ?? [])));
-        }
-        _accounts = all;
-        IsLoading = false;
-        Error = errors.Count > 0 ? string.Join("; ", errors) : null;
+        var errors = results.Where(r => r.Error is not null).Select(r => r.Error!);
+        Error = string.Join("; ", errors);
+        if (Error.Length == 0) Error = null;
+        if (results.Length > 0 && results.All(r => r.Error is not null)) return;
 
-        // 恢复上次选中的账号（跨重启保留）
-        if (Current is null)
+        _accounts = results.SelectMany(r => r.Roles.Select(x => new AccountEntry(
+            r.Config, x.RoleKey, x.Name, x.Level,
+            x.ServerName, x.ShortId, x.Dates ?? []))).ToList();
+        ReconcileCurrent();
+    }
+
+    private void ReconcileCurrent()
+    {
+        var options = BuildOptions();
+        var previous = Current;
+        AccountEntry? target = null;
+        if (previous is not null)
         {
-            var saved = OasSettings.Get(CurrentAccountKey, "");
-            Diag($"restore start saved='{saved}' accounts={_accounts.Count}");
-            if (saved.Length > 0)
-            {
-                var parts = saved.Split('|');
-                if (parts.Length == 2)
-                {
-                    var found = Find(parts[0], parts[1]);
-                    Diag($"restore find config='{parts[0]}' role='{parts[1]}' -> " +
-                         (found is null ? "NOT FOUND" : found.DisplayName));
-                    if (found is not null)
-                    {
-                        // 规范化到该角色的主条目（数据最新、优先主调度器），
-                        // 避免恢复出 oas1 的旧快照而仪表盘显示过期等级/区服
-                        var canonical = BuildOptions()
-                            .FirstOrDefault(o => IdentityKey(o.Entry) == IdentityKey(found))
-                            ?.Entry;
-                        Current = canonical ?? found;
-                    }
-                }
-                else
-                {
-                    Diag($"restore format invalid parts={parts.Length}");
-                }
-            }
+            target = options.FirstOrDefault(o =>
+                o.Entry.Config == previous.Config && o.Entry.RoleKey == previous.RoleKey)?.Entry;
+            target ??= options.FirstOrDefault(o =>
+                IdentityKey(o.Entry) == IdentityKey(previous))?.Entry;
         }
-        AccountsLoaded?.Invoke();
+        else
+        {
+            var saved = OasSettings.Get(CurrentAccountKey, "").Split('|');
+            var restored = saved.Length == 2 ? Find(saved[0], saved[1]) : null;
+            target = restored is null ? options.FirstOrDefault()?.Entry
+                : options.FirstOrDefault(o => IdentityKey(o.Entry) == IdentityKey(restored))?.Entry;
+        }
+        SetCurrent(target);
     }
 
     /// <summary>账号上下文诊断（exe 目录 account_restore.log）。</summary>

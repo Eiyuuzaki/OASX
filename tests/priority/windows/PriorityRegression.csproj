@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RestoreSources></RestoreSources>
+    <NuGetAudit>false</NuGetAudit>
+    <ProductionOutput>$(MSBuildThisFileDirectory)..\..\..\windows\bin\Debug\net8.0-windows</ProductionOutput>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 直接测试已构建的生产程序集，不调用正式 App 的后端启动链。 -->
+    <Reference Include="oasx" HintPath="$(ProductionOutput)\oasx.dll" />
+    <Reference Include="Wpf.Ui" HintPath="$(ProductionOutput)\Wpf.Ui.dll" />
+    <Reference Include="Wpf.Ui.Abstractions" HintPath="$(ProductionOutput)\Wpf.Ui.Abstractions.dll" />
+    <Resource Include="$(ProductionOutput)\Assets\currency\*.png"
+              Link="Assets\currency\%(Filename)%(Extension)" />
+    <Resource Include="$(MSBuildThisFileDirectory)..\..\..\windows\Assets\Fonts\*.ttf"
+              Link="Assets\Fonts\%(Filename)%(Extension)" />
+    <Content Include="$(ProductionOutput)\Assets\currency\*.png"
+             Link="Assets\currency\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

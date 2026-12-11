@@ -34,7 +34,7 @@
                     </ComboBox>
                     <ComboBox x:Name="DateSelector" MinWidth="140" MinHeight="40" Margin="12,0,0,0"
                               SelectionChanged="DateSelector_SelectionChanged" />
-                    <ui:Button x:Name="ShareButton" MinWidth="40" MinHeight="40" Margin="12,0,0,0"
+                    <ui:Button x:Name="ShareButton" IsEnabled="False" MinWidth="40" MinHeight="40" Margin="12,0,0,0"
                                Icon="{ui:SymbolIcon Share24}"
                                ToolTip="生成资产分享图（保存到 图片\OASX）"
                                Click="Share_Click" />
@@ -74,6 +74,9 @@
                 <TextBlock x:Name="EmptyText" Text="暂无数据" Visibility="Collapsed"
                            Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                            Margin="0,0,0,8" />
+                <ui:Button x:Name="ReloadAccountsButton" Content="重新加载账号"
+                           HorizontalAlignment="Left" Margin="0,0,0,12"
+                           Visibility="Collapsed" Click="ReloadAccounts_Click" />
                 <!-- 不可选网格：用 ItemsControl（WPF ListBox 没有 SelectionMode.None） -->
                 <ItemsControl x:Name="AssetCards"
                               ScrollViewer.HorizontalScrollBarVisibility="Disabled">
