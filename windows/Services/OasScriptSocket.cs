@@ -1,4 +1,5 @@
 using System.IO;
+using System.Net.Http;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -22,7 +23,7 @@ public sealed class ScheduleData
 
 /// <summary>
 /// 调度器实时状态 WebSocket（/ws/{script}）。
-/// 消息两类：{"state": "..."} 与 {"schedule": {running, pending, waiting}}。
+/// 消息两类：{"state": "..."} 与 {"schedule": {...}}。
 /// ⚠️ REST GET /{script}/state 是后端占位假实现（Hello, SSE!），真实状态只走本通道。
 /// </summary>
 public sealed class OasScriptSocket : IDisposable
@@ -34,102 +35,164 @@ public sealed class OasScriptSocket : IDisposable
     public event Action<ScheduleData>? ScheduleReceived;
     public event Action<string>? StatusChanged;
 
-    private ClientWebSocket? _ws;
+    private readonly object _lifecycleGate = new();
+    private WebSocket? _ws;
     private CancellationTokenSource? _cts;
-    private string _script = "";
+    private long _generation;
 
     public bool IsRunning { get; private set; }
 
     public void Start(string script)
     {
         Stop();
-        _script = script;
-        _cts = new CancellationTokenSource();
-        IsRunning = true;
-        _ = Task.Run(() => RunAsync(_cts.Token));
+        CancellationTokenSource cts;
+        long generation;
+        lock (_lifecycleGate)
+        {
+            cts = new CancellationTokenSource();
+            _cts = cts;
+            generation = ++_generation;
+            IsRunning = true;
+        }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await RunAsync(script, cts.Token, generation);
+            }
+            finally
+            {
+                cts.Dispose();
+            }
+        });
     }
 
     public void Stop()
     {
-        if (!IsRunning) return;
-        IsRunning = false;
-        _cts?.Cancel();
-        try { _ws?.Dispose(); } catch { /* ignore */ }
+        CancellationTokenSource? cts;
+        WebSocket? ws;
+        lock (_lifecycleGate)
+        {
+            ++_generation;
+            cts = _cts;
+            _cts = null;
+            ws = _ws;
+            _ws = null;
+            IsRunning = false;
+        }
+        if (cts is not null)
+        {
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+        if (ws is not null)
+        {
+            try { ws.Dispose(); } catch { }
+        }
     }
 
-    private async Task RunAsync(CancellationToken ct)
+    private async Task RunAsync(string script, CancellationToken ct, long generation)
     {
         var backoff = TimeSpan.FromMilliseconds(500);
-        while (!ct.IsCancellationRequested)
+        try
         {
-            try
+            while (IsCurrent(generation, ct))
             {
-                StatusChanged?.Invoke("实时连接中…");
-                var wsUri = new Uri(OasSettings.BackendAddress
-                    .Replace("http://", "ws://")
-                    .Replace("https://", "wss://")
-                    + $"/ws/{Uri.EscapeDataString(_script)}");
-                using var ws = new ClientWebSocket();
-                await ws.ConnectAsync(wsUri, ct);
-                _ws = ws;
-                StatusChanged?.Invoke("实时已连接");
-
-                backoff = TimeSpan.FromMilliseconds(500);
-                var buffer = new byte[16 * 1024];
-                while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
+                try
                 {
-                    using var message = new MemoryStream();
-                    WebSocketMessageType? messageType = null;
-                    var tooLarge = false;
-                    var complete = false;
-                    while (true)
+                    ReportStatus(generation, ct, "实时连接中…");
+                    var endpoint = new UriBuilder(OasSettings.BackendAddress);
+                    endpoint.Scheme = endpoint.Scheme switch
                     {
-                        var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
-                        if (result.MessageType == WebSocketMessageType.Close) break;
-                        messageType ??= result.MessageType;
-                        if (result.MessageType != messageType)
-                        {
-                            tooLarge = true;
-                            while (!result.EndOfMessage && ws.State == WebSocketState.Open)
-                                result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
-                            break;
-                        }
-                        if (message.Length + result.Count > MaxMessageBytes)
-                        {
-                            tooLarge = true;
-                            while (!result.EndOfMessage && ws.State == WebSocketState.Open)
-                                result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
-                            break;
-                        }
-                        message.Write(buffer, 0, result.Count);
-                        if (result.EndOfMessage)
-                        {
-                            complete = true;
-                            break;
-                        }
+                        "http" => "ws",
+                        "https" => "wss",
+                        _ => throw new InvalidDataException("后端地址仅支持 HTTP/HTTPS"),
+                    };
+                    endpoint.Path = $"{endpoint.Path.TrimEnd('/')}/ws/{Uri.EscapeDataString(script)}";
+                    using var ws = await OriginLockedWebSocket.ConnectAsync(endpoint.Uri, ct);
+                    lock (_lifecycleGate)
+                    {
+                        if (_generation == generation) _ws = ws;
                     }
-                    if (messageType is null) break;
-                    if (!complete || tooLarge || messageType != WebSocketMessageType.Text) continue;
-                    try { Dispatch(StrictUtf8.GetString(message.GetBuffer(), 0, (int)message.Length)); }
-                    catch (DecoderFallbackException) { /* Ignore malformed UTF-8 without dropping the connection. */ }
+                    if (!IsCurrent(generation, ct)) break;
+                    ReportStatus(generation, ct, "实时已连接");
+
+                    backoff = TimeSpan.FromMilliseconds(500);
+                    var buffer = new byte[16 * 1024];
+                    while (ws.State == WebSocketState.Open && IsCurrent(generation, ct))
+                    {
+                        using var message = new MemoryStream();
+                        WebSocketMessageType? messageType = null;
+                        var tooLarge = false;
+                        var complete = false;
+                        while (true)
+                        {
+                            var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+                            if (result.MessageType == WebSocketMessageType.Close) break;
+                            messageType ??= result.MessageType;
+                            if (result.MessageType != messageType)
+                            {
+                                tooLarge = true;
+                                while (!result.EndOfMessage && ws.State == WebSocketState.Open)
+                                    result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+                                break;
+                            }
+                            if (message.Length + result.Count > MaxMessageBytes)
+                            {
+                                tooLarge = true;
+                                while (!result.EndOfMessage && ws.State == WebSocketState.Open)
+                                    result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+                                break;
+                            }
+                            message.Write(buffer, 0, result.Count);
+                            if (result.EndOfMessage)
+                            {
+                                complete = true;
+                                break;
+                            }
+                        }
+                        if (messageType is null) break;
+                        if (!complete || tooLarge || messageType != WebSocketMessageType.Text) continue;
+                        if (!IsCurrent(generation, ct)) break;
+                        try { Dispatch(StrictUtf8.GetString(message.GetBuffer(), 0, (int)message.Length)); }
+                        catch (DecoderFallbackException) { }
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    ReportStatus(generation, ct, $"实时断开：{ex.Message}");
+                }
+
+                if (!IsCurrent(generation, ct)) break;
+                ReportStatus(generation, ct, "实时重连中…");
+                try { await Task.Delay(backoff, ct); }
+                catch (OperationCanceledException) { break; }
+                backoff = TimeSpan.FromMilliseconds(Math.Min(backoff.TotalMilliseconds * 2, 5000));
+            }
+        }
+        finally
+        {
+            lock (_lifecycleGate)
+            {
+                if (_generation == generation)
+                {
+                    _ws = null;
+                    IsRunning = false;
                 }
             }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                StatusChanged?.Invoke($"实时断开：{ex.Message}");
-            }
-
-            if (ct.IsCancellationRequested) break;
-            StatusChanged?.Invoke("实时重连中…");
-            try { await Task.Delay(backoff, ct); }
-            catch (OperationCanceledException) { break; }
-            backoff = TimeSpan.FromMilliseconds(Math.Min(backoff.TotalMilliseconds * 2, 5000));
         }
-        IsRunning = false;
+    }
+
+    private bool IsCurrent(long generation, CancellationToken ct) =>
+        Volatile.Read(ref _generation) == generation && !ct.IsCancellationRequested;
+
+    private void ReportStatus(long generation, CancellationToken ct, string status)
+    {
+        if (IsCurrent(generation, ct)) StatusChanged?.Invoke(status);
     }
 
     private void Dispatch(string text)
@@ -190,9 +253,43 @@ public sealed class OasScriptSocket : IDisposable
         };
     }
 
-    public void Dispose()
+    public void Dispose() => Stop();
+}
+
+internal static class OriginLockedWebSocket
+{
+    private static readonly HttpMessageInvoker Transport = new(new SocketsHttpHandler
     {
-        Stop();
-        _cts?.Dispose();
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        MaxResponseHeadersLength = 16,
+    });
+
+    internal static async Task<WebSocket> ConnectAsync(Uri uri, CancellationToken cancellationToken)
+    {
+        var socket = new ClientWebSocket();
+        try
+        {
+            socket.Options.CollectHttpResponseDetails = true;
+            var expected = OasAuthStore.ApplyWebSocket(socket, uri);
+            await socket.ConnectAsync(uri, Transport, cancellationToken).ConfigureAwait(false);
+            // 框架可能忽略子协议大小写，凭据必须与响应头逐字相同。
+            if (expected is not null && (socket.SubProtocol != expected ||
+                socket.HttpResponseHeaders is not { } headers ||
+                !headers.TryGetValue("Sec-WebSocket-Protocol", out var values) || !values.SequenceEqual([expected])))
+                throw new InvalidDataException("WebSocket 子协议未被服务端确认");
+            return socket;
+        }
+        catch (Exception ex)
+        {
+            var status = (int)socket.HttpStatusCode;
+            socket.Dispose();
+            if (ex is WebSocketException && status is >= 300 and < 400)
+                throw new InvalidDataException($"拒绝 WebSocket 重定向（HTTP {status}）");
+            // 框架的协议错配异常包含原始 token，不能透传给状态栏。
+            if (ex is WebSocketException { WebSocketErrorCode: WebSocketError.UnsupportedProtocol })
+                throw new InvalidDataException("WebSocket 子协议未被服务端确认");
+            throw;
+        }
     }
 }

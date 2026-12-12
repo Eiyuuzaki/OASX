@@ -1,5 +1,6 @@
+using System.IO;
 using System.Net.Http;
-using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -8,33 +9,164 @@ namespace OASX.Services;
 /// <summary>OAS 后端 API 客户端（对应 Flutter 的 api_client_*.dart）。</summary>
 public static class OasApi
 {
+    internal const int MaxResponseBytes = 16 * 1024 * 1024;
+    private static readonly TimeSpan RetiredClientLifetime = TimeSpan.FromMinutes(2);
+    private static readonly object HttpGate = new();
+    private static HttpClient? _http;
+    private static HttpClient? _httpLong;
+
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
     };
 
-    private static HttpClient? _http;
-
     /// <summary>共享 HttpClient；后端地址变化后调用 Reset()。</summary>
-    public static HttpClient Http =>
-        _http ??= new HttpClient
+    public static HttpClient Http
+    {
+        get
         {
-            BaseAddress = new Uri(OasSettings.BackendAddress),
-            Timeout = TimeSpan.FromSeconds(10),
-        };
+            lock (HttpGate)
+            {
+                return _http ??= CreateClient(TimeSpan.FromSeconds(10));
+            }
+        }
+    }
 
-    /// <summary>后端地址变更后重建 HttpClient。</summary>
+    internal static HttpClient HuijuanHttp
+    {
+        get
+        {
+            lock (HttpGate)
+            {
+                return _httpLong ??= CreateClient(TimeSpan.FromSeconds(60));
+            }
+        }
+    }
+
+    private static HttpClient CreateClient(TimeSpan timeout, HttpMessageHandler? innerHandler = null) => new(
+        new BearerAuthHandler(new BoundedResponseHandler(CreateTransportHandler(innerHandler))))
+    {
+        BaseAddress = new Uri(OasSettings.BackendAddress),
+        Timeout = timeout,
+    };
+
+    internal static HttpClient CreateStreamingClient(HttpMessageHandler? innerHandler = null) => new(
+        new BearerAuthHandler(CreateTransportHandler(innerHandler)))
+    {
+        BaseAddress = new Uri(OasSettings.BackendAddress),
+        Timeout = Timeout.InfiniteTimeSpan,
+    };
+
+    internal static HttpMessageHandler CreateTransportHandler(HttpMessageHandler? innerHandler = null)
+    {
+        innerHandler ??= new HttpClientHandler();
+        if (innerHandler is HttpClientHandler direct)
+        {
+            direct.AllowAutoRedirect = false;
+            direct.UseCookies = false;
+        }
+        return innerHandler;
+    }
+
+    /// <summary>后端地址变更后重建全部共享客户端，旧请求在宽限期内完成。</summary>
     public static void Reset()
     {
-        _http?.Dispose();
-        _http = null;
+        HttpClient? normal;
+        HttpClient? longRunning;
+        lock (HttpGate)
+        {
+            normal = _http;
+            longRunning = _httpLong;
+            _http = null;
+            _httpLong = null;
+        }
+        Retire(normal);
+        Retire(longRunning);
+    }
+
+    private static void Retire(HttpClient? client)
+    {
+        if (client is not null) _ = DisposeAfterDelayAsync(client);
+    }
+
+    private static async Task DisposeAfterDelayAsync(HttpClient client)
+    {
+        await Task.Delay(RetiredClientLifetime).ConfigureAwait(false);
+        client.Dispose();
+    }
+
+    internal static Task<T?> GetJsonAsync<T>(HttpClient client, string url,
+        JsonSerializerOptions options, CancellationToken cancellationToken = default,
+        int maxBytes = MaxResponseBytes) =>
+        SendJsonAsync<T>(client, new HttpRequestMessage(HttpMethod.Get, url), options,
+            cancellationToken, maxBytes);
+
+    internal static async Task<T?> SendJsonAsync<T>(HttpClient client, HttpRequestMessage request,
+        JsonSerializerOptions options, CancellationToken cancellationToken = default,
+        int maxBytes = MaxResponseBytes)
+    {
+        using (request)
+        using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+                   cancellationToken).ConfigureAwait(false))
+        {
+            response.EnsureSuccessStatusCode();
+            var bytes = await ReadContentBoundedAsync(response.Content, cancellationToken, maxBytes)
+                .ConfigureAwait(false);
+            return JsonSerializer.Deserialize<T>(bytes, options);
+        }
+    }
+
+    internal static Task<(bool Ok, string Body)> GetTextAsync(HttpClient client, string url,
+        CancellationToken cancellationToken = default, int maxBytes = MaxResponseBytes) =>
+        SendForTextAsync(client, new HttpRequestMessage(HttpMethod.Get, url), cancellationToken, maxBytes);
+
+    internal static Task<(bool Ok, string Body)> PostTextAsync(HttpClient client, string url,
+        CancellationToken cancellationToken = default, int maxBytes = MaxResponseBytes) =>
+        SendForTextAsync(client, new HttpRequestMessage(HttpMethod.Post, url), cancellationToken, maxBytes);
+
+    internal static async Task<(bool Ok, string Body)> SendForTextAsync(HttpClient client,
+        HttpRequestMessage request, CancellationToken cancellationToken = default,
+        int maxBytes = MaxResponseBytes)
+    {
+        using (request)
+        using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+                   cancellationToken).ConfigureAwait(false))
+        {
+            var bytes = await ReadContentBoundedAsync(response.Content, cancellationToken, maxBytes)
+                .ConfigureAwait(false);
+            return (response.IsSuccessStatusCode, Encoding.UTF8.GetString(bytes));
+        }
+    }
+
+    internal static async Task<byte[]> ReadContentBoundedAsync(HttpContent content,
+        CancellationToken cancellationToken = default, int maxBytes = MaxResponseBytes)
+    {
+        if (maxBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
+        if (content.Headers.ContentLength > maxBytes)
+            throw new InvalidDataException($"响应超过允许上限（{maxBytes / 1024} KB）");
+
+        await using var source = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var output = new MemoryStream();
+        var buffer = new byte[81920];
+        while (true)
+        {
+            var remaining = maxBytes + 1 - (int)output.Length;
+            var read = await source.ReadAsync(
+                buffer.AsMemory(0, Math.Min(buffer.Length, remaining)), cancellationToken)
+                .ConfigureAwait(false);
+            if (read == 0) break;
+            output.Write(buffer, 0, read);
+            if (output.Length > maxBytes)
+                throw new InvalidDataException($"响应超过允许上限（{maxBytes / 1024} KB）");
+        }
+        return output.ToArray();
     }
 
     /// <summary>GET /config_list → ["chess_e2e", ...]</summary>
     public static async Task<List<string>> GetConfigListAsync()
     {
-        var list = await Http.GetFromJsonAsync<List<string>>("/config_list", JsonOptions);
+        var list = await GetJsonAsync<List<string>>(Http, "/config_list", JsonOptions);
         return list ?? [];
     }
 
@@ -52,7 +184,7 @@ public static class OasApi
     {
         var url = $"/resource/{Uri.EscapeDataString(config)}";
         if (!string.IsNullOrEmpty(date)) url += $"?date={date}";
-        return await Http.GetFromJsonAsync<ResourceDay>(url, JsonOptions);
+        return await GetJsonAsync<ResourceDay>(Http, url, JsonOptions);
     }
 
     public record ScriptState(string State, string Time);
@@ -69,7 +201,7 @@ public static class OasApi
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         try
         {
-            return await Http.GetFromJsonAsync<ScriptState>(
+            return await GetJsonAsync<ScriptState>(Http,
                 $"/{Uri.EscapeDataString(script)}/state", JsonOptions, cts.Token);
         }
         catch (OperationCanceledException)
@@ -82,21 +214,18 @@ public static class OasApi
         }
     }
 
-    /// <summary>GET /{script}/start → 启动脚本。返回 (是否成功, 原始响应)。</summary>
-    public static async Task<(bool Ok, string Body)> StartScriptAsync(string script)
-    {
-        var res = await Http.GetAsync($"/{Uri.EscapeDataString(script)}/start");
-        var body = await res.Content.ReadAsStringAsync();
-        return (res.IsSuccessStatusCode, body);
-    }
+    /// <summary>POST /{script}/start → 启动脚本。返回 (是否成功, 原始响应)。</summary>
+    public static async Task<(bool Ok, string Body)> StartScriptAsync(string script) =>
+        await PostTextAsync(Http, $"/{Uri.EscapeDataString(script)}/start");
 
-    /// <summary>GET /{script}/stop → 停止脚本。</summary>
-    public static async Task<(bool Ok, string Body)> StopScriptAsync(string script)
-    {
-        var res = await Http.GetAsync($"/{Uri.EscapeDataString(script)}/stop");
-        var body = await res.Content.ReadAsStringAsync();
-        return (res.IsSuccessStatusCode, body);
-    }
+    /// <summary>POST /{script}/stop → 停止脚本。</summary>
+    public static async Task<(bool Ok, string Body)> StopScriptAsync(string script) =>
+        await PostTextAsync(Http, $"/{Uri.EscapeDataString(script)}/stop");
+
+    /// <summary>POST /home/kill_server → 停止后端。</summary>
+    public static async Task<(bool Ok, string Body)> StopServerAsync(
+        CancellationToken cancellationToken = default) =>
+        await PostTextAsync(Http, "/home/kill_server", cancellationToken);
 
     /// <summary>后端单行日志（GET /logs/{script} 的 lines 元素）。</summary>
     public record LogLine(
@@ -120,7 +249,42 @@ public static class OasApi
     public static async Task<LogLines?> GetLogHistoryAsync(
         string script, int limit = 200)
     {
-        return await Http.GetFromJsonAsync<LogLines>(
+        return await GetJsonAsync<LogLines>(Http,
             $"/logs/{Uri.EscapeDataString(script)}?limit={limit}", JsonOptions);
+    }
+}
+
+internal sealed class BoundedResponseHandler : DelegatingHandler
+{
+    private readonly int _maxBytes;
+
+    internal BoundedResponseHandler(HttpMessageHandler innerHandler,
+        int maxBytes = OasApi.MaxResponseBytes) : base(innerHandler)
+    {
+        if (maxBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
+        _maxBytes = maxBytes;
+    }
+
+    protected override async Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        if (response.Content is null) return response;
+        try
+        {
+            var bytes = await OasApi.ReadContentBoundedAsync(
+                response.Content, cancellationToken, _maxBytes).ConfigureAwait(false);
+            var content = new ByteArrayContent(bytes);
+            foreach (var header in response.Content.Headers)
+                content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            response.Content.Dispose();
+            response.Content = content;
+            return response;
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
     }
 }

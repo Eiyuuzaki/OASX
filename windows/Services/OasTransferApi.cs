@@ -1,6 +1,5 @@
 using System.IO;
 using System.Net.Http;
-using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -67,8 +66,8 @@ public static class OasTransferApi
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            return await OasApi.Http.GetFromJsonAsync<Capabilities>(
-                "/config/transfer/capabilities", JsonOptions, cts.Token);
+            return await OasApi.GetJsonAsync<Capabilities>(
+                OasApi.Http, "/config/transfer/capabilities", JsonOptions, cts.Token);
         }
         catch
         {
@@ -83,9 +82,8 @@ public static class OasTransferApi
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            var res = await OasApi.Http.GetAsync(
+            return await OasApi.GetTextAsync(OasApi.Http,
                 $"/config/export?name={Uri.EscapeDataString(name)}&mode={mode}", cts.Token);
-            return (res.IsSuccessStatusCode, await res.Content.ReadAsStringAsync(cts.Token));
         }
         catch (Exception ex)
         {
@@ -100,10 +98,9 @@ public static class OasTransferApi
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            var res = await OasApi.Http.GetAsync(
+            return await OasApi.GetTextAsync(OasApi.Http,
                 $"/config/task/export?config_name={Uri.EscapeDataString(configName)}" +
                 $"&task_name={Uri.EscapeDataString(taskName)}&mode={mode}", cts.Token);
-            return (res.IsSuccessStatusCode, await res.Content.ReadAsStringAsync(cts.Token));
         }
         catch (Exception ex)
         {
@@ -149,11 +146,11 @@ public static class OasTransferApi
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            var res = await OasApi.Http.PostAsync(
-                "/config/import",
-                new StringContent(doc.ToJsonString(), Encoding.UTF8, "application/json"),
-                cts.Token);
-            return (res.IsSuccessStatusCode, await res.Content.ReadAsStringAsync(cts.Token));
+            var request = new HttpRequestMessage(HttpMethod.Post, "/config/import")
+            {
+                Content = new StringContent(doc.ToJsonString(), Encoding.UTF8, "application/json"),
+            };
+            return await OasApi.SendForTextAsync(OasApi.Http, request, cts.Token);
         }
         catch (Exception ex)
         {
@@ -201,11 +198,11 @@ public static class OasTransferApi
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            var res = await OasApi.Http.PostAsync(
-                "/config/task/import",
-                new StringContent(doc.ToJsonString(), Encoding.UTF8, "application/json"),
-                cts.Token);
-            return (res.IsSuccessStatusCode, await res.Content.ReadAsStringAsync(cts.Token));
+            var request = new HttpRequestMessage(HttpMethod.Post, "/config/task/import")
+            {
+                Content = new StringContent(doc.ToJsonString(), Encoding.UTF8, "application/json"),
+            };
+            return await OasApi.SendForTextAsync(OasApi.Http, request, cts.Token);
         }
         catch (Exception ex)
         {

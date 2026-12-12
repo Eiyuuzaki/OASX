@@ -1,5 +1,4 @@
 using System.Net.Http;
-using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -29,17 +28,8 @@ public static class OasHuijuanApi
         JsonElement? Self, List<JsonElement> Rank,
         string? Error, string? Hint);
 
-    /// <summary>棋盘专用 HttpClient。不能复用 OasApi.Http：它全局 10s 超时，
-    /// 而棋盘首读（后端无缓存时同步走内存桥，多段脚本 3.5s+）经常超过 10s，
-    /// 前端会把「读得慢」当成「读失败」，徽标随之闪没。</summary>
-    private static HttpClient? _http;
-
-    private static HttpClient Http =>
-        _http ??= new HttpClient
-        {
-            BaseAddress = new Uri(OasSettings.BackendAddress),
-            Timeout = TimeSpan.FromSeconds(60),
-        };
+    /// <summary>棋盘使用统一管理的 60s 客户端，后端切换时一并失效。</summary>
+    private static HttpClient Http => OasApi.HuijuanHttp;
 
     /// <summary>GET /huijuan/{config}?force= → 棋盘（后端 20s 缓存）。</summary>
     public static async Task<HuijuanBoard?> GetBoardAsync(
@@ -48,7 +38,7 @@ public static class OasHuijuanApi
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         var url = $"/huijuan/{Uri.EscapeDataString(config)}" +
                   (force ? "?force=true" : "");
-        return await Http.GetFromJsonAsync<HuijuanBoard>(
-            url, JsonOptions, cts.Token);
+        return await OasApi.GetJsonAsync<HuijuanBoard>(
+            Http, url, JsonOptions, cts.Token);
     }
 }

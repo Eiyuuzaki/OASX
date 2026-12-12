@@ -1,5 +1,6 @@
 using System.IO;
 using System.Net.Http;
+using System.Text;
 using System.Text.Json;
 
 namespace OASX.Services;
@@ -14,8 +15,12 @@ namespace OASX.Services;
 /// </summary>
 public sealed class OasLogStream : IAsyncDisposable
 {
-    private HttpClient? _http;
+    internal const int MaxLineBytes = 64 * 1024;
+    internal const int MaxEventBytes = 1024 * 1024;
+
+    private readonly object _lifecycleGate = new();
     private CancellationTokenSource? _cts;
+    private long _generation;
 
     /// <summary>收到一批日志行（增量）。</summary>
     public event Action<string[]>? LinesReceived;
@@ -29,111 +34,143 @@ public sealed class OasLogStream : IAsyncDisposable
     public void Start(string script)
     {
         Stop();
-        _cts = new CancellationTokenSource();
-        // ★ 必须用 Task.Run 启动：若在 UI 线程调用 Start，RunAsync 的所有
-        //   await 续体都会经 DispatcherQueueSynchronizationContext 回到
-        //   UI 线程执行——一旦遇到同步阻塞点（如 EndOfStream 的 socket 读）
-        //   就把 UI 线程挂死（实测踩过：未响应，CPU 0，dump 显示 UI 线程
-        //   阻塞在 NetworkStream.Read）。Task.Run 让整个循环跑线程池。
-        _ = Task.Run(() => RunAsync(script, _cts.Token));
+        CancellationTokenSource cts;
+        long generation;
+        lock (_lifecycleGate)
+        {
+            cts = new CancellationTokenSource();
+            _cts = cts;
+            generation = ++_generation;
+            IsRunning = true;
+        }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await RunAsync(script, cts.Token, generation);
+            }
+            finally
+            {
+                cts.Dispose();
+            }
+        });
     }
 
     public void Stop()
     {
-        IsRunning = false;
-        _cts?.Cancel();
-        _cts = null;
-        _http?.Dispose();
-        _http = null;
+        CancellationTokenSource? cts;
+        lock (_lifecycleGate)
+        {
+            ++_generation;
+            cts = _cts;
+            _cts = null;
+            IsRunning = false;
+        }
+        if (cts is not null)
+        {
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
     }
 
-    private async Task RunAsync(string script, CancellationToken ct)
+    private async Task RunAsync(string script, CancellationToken ct, long generation)
     {
-        IsRunning = true;
         var backoff = TimeSpan.FromMilliseconds(500);
-        while (!ct.IsCancellationRequested)
+        try
         {
-            try
+            while (IsCurrent(generation, ct))
             {
-                StatusChanged?.Invoke("连接中…");
-                using var http = new HttpClient
+                try
                 {
-                    BaseAddress = new Uri(OasSettings.BackendAddress),
-                    Timeout = Timeout.InfiniteTimeSpan,
-                };
-                using var req = new HttpRequestMessage(HttpMethod.Get,
-                    $"/logs/{Uri.EscapeDataString(script)}/stream");
-                req.Headers.Accept.ParseAdd("text/event-stream");
-                using var res = await http.SendAsync(req,
-                    HttpCompletionOption.ResponseHeadersRead, ct);
-                res.EnsureSuccessStatusCode();
+                    ReportStatus(generation, ct, "连接中…");
+                    using var http = OasApi.CreateStreamingClient();
+                    using var req = new HttpRequestMessage(HttpMethod.Get,
+                        $"/logs/{Uri.EscapeDataString(script)}/stream");
+                    req.Headers.Accept.ParseAdd("text/event-stream");
+                    using var res = await http.SendAsync(req,
+                        HttpCompletionOption.ResponseHeadersRead, ct);
+                    res.EnsureSuccessStatusCode();
 
-                await using var stream = await res.Content.ReadAsStreamAsync(ct);
-                using var reader = new StreamReader(stream);
-                StatusChanged?.Invoke("已连接");
+                    await using var stream = await res.Content.ReadAsStreamAsync(ct);
+                    using var reader = new BoundedSseLineReader(stream);
+                    ReportStatus(generation, ct, "已连接");
 
-                backoff = TimeSpan.FromMilliseconds(500); // 成功连接，重置退避
-                var eventName = "";
-                var dataLines = new List<string>();
-                // ⚠️ 只用 await ReadLineAsync 判定数据到达。
-                // **绝不能用 reader.EndOfStream**——它是同步阻塞读（内部
-                // NetworkStream.Read），在心跳间隔期间会把执行线程挂死；
-                // 若这条循环跑在 UI 线程上（见 Start 的 Task.Run 注释），
-                // 表现就是整个应用"未响应"。服务端断开时 ReadLineAsync
-                // 返回 null，由外层重连逻辑接管。
-                while (await reader.ReadLineAsync(ct) is { } line)
-                {
-                    if (line.Length == 0)
+                    backoff = TimeSpan.FromMilliseconds(500);
+                    var eventName = "";
+                    var eventBytes = 0;
+                    var dataLines = new List<string>();
+                    while (IsCurrent(generation, ct) &&
+                           await reader.ReadLineAsync(ct) is { } line)
                     {
-                        // 空行 = 事件边界
-                        Dispatch(eventName, dataLines);
-                        eventName = "";
-                        dataLines.Clear();
-                        continue;
-                    }
-                    if (line.StartsWith("event:", StringComparison.Ordinal))
-                    {
-                        eventName = line["event:".Length..].Trim();
-                    }
-                    else if (line.StartsWith("data:", StringComparison.Ordinal))
-                    {
-                        dataLines.Add(line["data:".Length..].TrimStart());
+                        if (line.Length == 0)
+                        {
+                            Dispatch(eventName, dataLines, generation, ct);
+                            eventName = "";
+                            eventBytes = 0;
+                            dataLines.Clear();
+                            continue;
+                        }
+                        eventBytes += Encoding.UTF8.GetByteCount(line) + 1;
+                        if (eventBytes > MaxEventBytes)
+                            throw new InvalidDataException("SSE 事件超过允许上限");
+                        if (line.StartsWith("event:", StringComparison.Ordinal))
+                        {
+                            eventName = line["event:".Length..].Trim();
+                        }
+                        else if (line.StartsWith("data:", StringComparison.Ordinal))
+                        {
+                            dataLines.Add(line["data:".Length..].TrimStart());
+                        }
                     }
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                StatusChanged?.Invoke($"断开：{ex.Message}");
-            }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    ReportStatus(generation, ct, $"断开：{ex.Message}");
+                }
 
-            if (ct.IsCancellationRequested) break;
-            StatusChanged?.Invoke("重连中…");
-            try
-            {
-                await Task.Delay(backoff, ct);
+                if (!IsCurrent(generation, ct)) break;
+                ReportStatus(generation, ct, "重连中…");
+                try
+                {
+                    await Task.Delay(backoff, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                backoff = TimeSpan.FromMilliseconds(
+                    Math.Min(backoff.TotalMilliseconds * 2, 5000));
             }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            backoff = TimeSpan.FromMilliseconds(
-                Math.Min(backoff.TotalMilliseconds * 2, 5000));
         }
-        IsRunning = false;
+        finally
+        {
+            lock (_lifecycleGate)
+            {
+                if (_generation == generation) IsRunning = false;
+            }
+        }
     }
 
-    private void Dispatch(string eventName, List<string> dataLines)
+    private bool IsCurrent(long generation, CancellationToken ct) =>
+        Volatile.Read(ref _generation) == generation && !ct.IsCancellationRequested;
+
+    private void ReportStatus(long generation, CancellationToken ct, string status)
     {
-        if (dataLines.Count == 0) return;
+        if (IsCurrent(generation, ct)) StatusChanged?.Invoke(status);
+    }
+
+    private void Dispatch(string eventName, List<string> dataLines,
+        long generation, CancellationToken ct)
+    {
+        if (!IsCurrent(generation, ct) || dataLines.Count == 0) return;
         var data = string.Join("\n", dataLines);
         switch (eventName)
         {
             case "lines":
-                // {"lines": ["…", "…"]} —— 日志增量
                 try
                 {
                     using var doc = JsonDocument.Parse(data);
@@ -144,7 +181,8 @@ public sealed class OasLogStream : IAsyncDisposable
                             .Select(e => e.GetString() ?? "")
                             .Where(s => s.Length > 0)
                             .ToArray();
-                        if (lines.Length > 0) LinesReceived?.Invoke(lines);
+                        if (lines.Length > 0 && IsCurrent(generation, ct))
+                            LinesReceived?.Invoke(lines);
                     }
                 }
                 catch (JsonException)
@@ -153,10 +191,10 @@ public sealed class OasLogStream : IAsyncDisposable
                 }
                 break;
             case "ready":
-                StatusChanged?.Invoke("已连接");
+                ReportStatus(generation, ct, "已连接");
                 break;
             case "closed":
-                StatusChanged?.Invoke("脚本已停止");
+                ReportStatus(generation, ct, "脚本已停止");
                 break;
             case "heartbeat":
             default:
@@ -169,4 +207,61 @@ public sealed class OasLogStream : IAsyncDisposable
         Stop();
         return ValueTask.CompletedTask;
     }
+}
+
+internal sealed class BoundedSseLineReader : IDisposable
+{
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private readonly Stream _stream;
+    private readonly int _maxLineBytes;
+    private readonly byte[] _buffer = new byte[8192];
+    private readonly MemoryStream _line = new();
+    private int _start;
+    private int _end;
+    private bool _eof;
+
+    internal BoundedSseLineReader(Stream stream, int maxLineBytes = OasLogStream.MaxLineBytes)
+    {
+        if (maxLineBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maxLineBytes));
+        _stream = stream;
+        _maxLineBytes = maxLineBytes;
+    }
+
+    internal async Task<string?> ReadLineAsync(CancellationToken cancellationToken = default)
+    {
+        _line.SetLength(0);
+        while (true)
+        {
+            var newline = Array.IndexOf(_buffer, (byte)'\n', _start, _end - _start);
+            if (newline >= 0)
+            {
+                var count = newline - _start;
+                if (_line.Length + count > _maxLineBytes) throw LimitExceeded();
+                _line.Write(_buffer, _start, count);
+                _start = newline + 1;
+                return DecodeLine();
+            }
+
+            var buffered = _end - _start;
+            if (_line.Length + buffered > _maxLineBytes) throw LimitExceeded();
+            _line.Write(_buffer, _start, buffered);
+            _start = _end = 0;
+            if (_eof) return _line.Length == 0 ? null : DecodeLine();
+
+            _end = await _stream.ReadAsync(_buffer.AsMemory(0, _buffer.Length), cancellationToken);
+            if (_end == 0) _eof = true;
+        }
+    }
+
+    private string DecodeLine()
+    {
+        var length = (int)_line.Length;
+        if (length > 0 && _line.GetBuffer()[length - 1] == (byte)'\r') --length;
+        return StrictUtf8.GetString(_line.GetBuffer(), 0, length);
+    }
+
+    private InvalidDataException LimitExceeded() =>
+        new($"SSE 单行超过允许上限（{_maxLineBytes / 1024} KB）");
+
+    public void Dispose() => _line.Dispose();
 }

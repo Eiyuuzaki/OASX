@@ -1,4 +1,6 @@
+using System.Net;
 using System.Net.Http;
+using System.Windows.Controls;
 using OASX.Services;
 using OASX.Views;
 using static PriorityRegression.Program;
@@ -17,7 +19,100 @@ internal static class AccountTests
         await SingleFlight();
         await EmptyAndFailure();
         await Reconciliation();
+        await AuthReset();
+        await AuthFailures();
         await RealPageCallbacks();
+    }
+
+    private static async Task AuthReset()
+    {
+        var ctx = new GlobalAccountContext();
+        SetAccounts(ctx, [A]);
+        ctx.SetCurrent(A);
+        var release = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var old = new FakeBackend((r, _) => r.RequestUri!.AbsolutePath == "/config_list"
+            ? Task.FromResult(FakeBackend.Json(new[] { A.Config })) : release.Task);
+        Inject(old);
+        var notifications = 0;
+        var changes = new List<AccountEntry?>();
+        ctx.AccountsLoaded += () => notifications++;
+        ctx.CurrentChanged += changes.Add;
+        var first = ctx.LoadAccountsAsync();
+        await Until(() => old.Requests == 2, "旧角色请求在途");
+        ctx.ResetForAuthChange();
+        Check(!ctx.IsLoading && !ctx.HasLoaded && ctx.Accounts.Count == 0 && ctx.Current is null &&
+            changes is [null] && OasSettings.Get("currentAccount", "missing") == "", "重置同步清空选择及持久键");
+        Inject(new FakeBackend((r, _) => Task.FromResult(r.RequestUri!.AbsolutePath == "/config_list"
+            ? FakeBackend.Json(new[] { B.Config }) : Roles(B))));
+        var second = ctx.LoadAccountsAsync();
+        Check(!ReferenceEquals(first, second), "重置后不共享旧任务");
+        await second;
+        release.SetResult(Roles(A));
+        await first;
+        Check(ctx.Current?.Config == B.Config && ctx.Accounts.Single().Config == B.Config &&
+            notifications == 1 && changes.Count == 2 && OasSettings.Get("currentAccount", "") == $"{B.Config}|{B.RoleKey}",
+            "迟到的旧角色响应不覆盖新账号、不通知");
+        Inject(new FakeBackend((r, _) => Task.FromResult(r.RequestUri!.AbsolutePath == "/config_list"
+            ? FakeBackend.Json(new[] { B.Config }) : FakeBackend.Error())));
+        await ctx.LoadAccountsAsync();
+        Check(ctx.Current?.Config == B.Config && ctx.Error is not null, "角色刷新失败保留已知账号");
+        ctx.ResetForAuthChange();
+        var stale = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fresh = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Inject(new FakeBackend((_, _) => stale.Task));
+        var pending = ctx.LoadAccountsAsync();
+        ctx.ResetForAuthChange();
+        var next = new FakeBackend((_, _) => fresh.Task);
+        Inject(next);
+        var active = ctx.LoadAccountsAsync();
+        stale.SetResult(FakeBackend.Json(new[] { A.Config }));
+        await pending.WaitAsync(TimeSpan.FromSeconds(2));
+        Check(ctx.IsLoading && !ctx.HasLoaded && ReferenceEquals(active, ctx.LoadAccountsAsync()) &&
+            notifications == 2 && next.Requests == 1, "旧配置返回不跨后端查角色、不结束新一轮加载");
+        fresh.SetResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+        await active;
+        ctx.ResetForAuthChange();
+    }
+
+    private static async Task AuthFailures()
+    {
+        var ctx = GlobalAccountContext.Instance;
+        foreach (var (status, label) in new[] { (HttpStatusCode.Unauthorized, "未配对"), (HttpStatusCode.Forbidden, "无权限") })
+        {
+            ctx.ResetForAuthChange();
+            var backend = new FakeBackend((_, _) => Task.FromResult(new HttpResponseMessage(status)));
+            Inject(backend);
+            var page = new DashboardPage();
+            await CallAsync(page, "RefreshAllAsync");
+            Check(backend.Requests == 1 && ctx.Error?.Contains(label) == true && ctx.HasLoaded && !ctx.IsLoading,
+                $"{status} 立即结束，不重试");
+            await CallAsync(page, "RefreshEnvironmentAsync");
+            Check(Control<TextBlock>(page, "OasServiceText").Text == label &&
+                Control<TextBlock>(page, "AccountDetailText").Text.Contains(label) &&
+                Control<TextBlock>(page, "ReminderText").Text.Contains(label) &&
+                !Control<Button>(page, "StartBtn").IsEnabled && !Control<Button>(page, "StopBtn").IsEnabled &&
+                backend.Writes == 0, $"首页和刷新显示{label}，禁用启停");
+        }
+        ctx.ResetForAuthChange();
+        var store = typeof(OasApi).Assembly.GetType("OASX.Services.OasAuthStore")!;
+        var uri = new Uri(OasSettings.BackendAddress);
+        try
+        {
+            var clientId = store.GetMethod("GetClientId", StaticPrivate)!.Invoke(null, [uri]);
+            store.GetMethod("SavePair", StaticPrivate)!.Invoke(null, [uri, Guid.NewGuid().ToString("N"), clientId]);
+            var backend = new FakeBackend((r, _) => Task.FromResult(r.RequestUri!.AbsolutePath == "/config_list"
+                ? FakeBackend.Json(new[] { A.Config }) : new HttpResponseMessage(HttpStatusCode.Unauthorized)));
+            Inject(backend);
+            var page = new DashboardPage();
+            await CallAsync(page, "RefreshAllAsync");
+            Check(backend.Requests == 2 && Control<TextBlock>(page, "OasServiceText").Text == "凭据失效" &&
+                ctx.Error?.Contains("重新配对") == true, "角色接口 401 且已有凭据时提示重新配对");
+        }
+        finally
+        {
+            store.GetMethod("ClearToken", StaticPrivate)!.Invoke(null, [uri]);
+            ctx.ResetForAuthChange();
+        }
     }
 
     private static async Task SingleFlight()

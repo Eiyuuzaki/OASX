@@ -62,11 +62,7 @@ public sealed class OasStatsStream : IAsyncDisposable
             try
             {
                 StatusChanged?.Invoke("实时连接中…");
-                using var http = new HttpClient
-                {
-                    BaseAddress = new Uri(OasSettings.BackendAddress),
-                    Timeout = Timeout.InfiniteTimeSpan,
-                };
+                using var http = OasApi.CreateStreamingClient();
                 using var req = new HttpRequestMessage(HttpMethod.Get,
                     $"/stats/{Uri.EscapeDataString(_script)}/stream?date={Uri.EscapeDataString(_date)}");
                 req.Headers.Accept.ParseAdd("text/event-stream");

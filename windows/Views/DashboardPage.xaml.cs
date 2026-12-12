@@ -1,4 +1,4 @@
-using System.ComponentModel;
+using System.Net.Http;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -36,57 +36,64 @@ public partial class DashboardPage : UserControl
     private DeviceCurrent? _lastDevice;
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(30) };
     private string _currentConfig = "";
+    private int _refresh;
+    private bool _serviceOk;
+    private string? _authMessage;
 
     public DashboardPage()
     {
         InitializeComponent();
+        StartBtn.IsEnabled = StopBtn.IsEnabled = false;
         Loaded += (_, _) =>
         {
-            // 账号切换 → 立即重载（此前只在 30s 定时器里刷新，
-            // 表现为"切了账号仪表盘还是旧角色，要切 tab 才变"）
             var ctx = GlobalAccountContext.Instance;
-            ctx.CurrentChanged -= OnAccountSwitched;
             ctx.CurrentChanged += OnAccountSwitched;
-            ctx.AccountsLoaded -= OnAccountsReady;
             ctx.AccountsLoaded += OnAccountsReady;
-        };
-
-        Unloaded += (_, _) =>
-        {
-            var ctx = GlobalAccountContext.Instance;
-            ctx.CurrentChanged -= OnAccountSwitched;
-            ctx.AccountsLoaded -= OnAccountsReady;
-        };
-
-        Loaded += (_, _) =>
-        {
             _ = RefreshAllAsync();
-            _timer.Tick += async (_, _) =>
-            {
-                await RefreshEnvironmentAsync();
-                await LoadFosterDashAsync();
-                // 绘卷徽标也要随周期刷新：上次刷新时游戏可能在战斗/读条，
-                // /huijuan 读不到内存就会把徽标隐藏，而采样数据随后就恢复了。
-                await LoadScrollBadgeAsync(GlobalAccountContext.Instance.Current);
-            };
             _timer.Start();
-            _ = LoadFosterDashAsync();
         };
-        Unloaded += Page_Unloaded;
+        _timer.Tick += async (_, _) =>
+        {
+            if (_authMessage is not null)
+            {
+                await GlobalAccountContext.Instance.LoadAccountsAsync();
+                return;
+            }
+            if (!await RefreshEnvironmentAsync()) return;
+            _ = LoadFosterDashAsync();
+            await LoadScrollBadgeAsync(GlobalAccountContext.Instance.Current);
+        };
     }
 
     // ==================== 生命周期 ====================
 
     private void Page_Unloaded(object sender, RoutedEventArgs e)
     {
+        GlobalAccountContext.Instance.CurrentChanged -= OnAccountSwitched;
+        GlobalAccountContext.Instance.AccountsLoaded -= OnAccountsReady;
         _timer.Stop();
+        ++_refresh;
+        DisconnectScheduler();
+    }
+
+    private void DisconnectScheduler()
+    {
         _socket?.Stop();
+        _socket = null;
+        _currentConfig = "";
+        _lastState = null;
+        _serviceOk = false;
+        SetScheduler(null, null);
     }
 
     // ==================== 刷新主流程 ====================
 
-    private async void Refresh_Click(object sender, RoutedEventArgs e) =>
-        await RefreshAllAsync();
+    private async void Refresh_Click(object sender, RoutedEventArgs e)
+    {
+        if (_authMessage is not null || GlobalAccountContext.Instance.Accounts.Count == 0)
+            await GlobalAccountContext.Instance.LoadAccountsAsync();
+        else await RefreshAllAsync();
+    }
 
     /// <summary>账号切换 → 立即刷新本页（无需切 tab）。</summary>
     private async void OnAccountSwitched(AccountEntry? entry)
@@ -111,9 +118,11 @@ public partial class DashboardPage : UserControl
 
     private async Task LoadFosterDashAsync()
     {
+        var refresh = _refresh;
         try
         {
             var state = await OasNotifyApi.GetFosterAsync();
+            if (refresh != _refresh) return;
             if (state is null || !state.Success)
             {
                 // 如实显示后端给的原因（模拟器离线/游戏未开），不要笼统写"未寄养"
@@ -184,6 +193,7 @@ public partial class DashboardPage : UserControl
         }
         catch (Exception ex)
         {
+            if (refresh != _refresh) return;
             // 模拟器离线/游戏未开：如实显示原因，占位加号 + 空轨道
             var reason = ex is TaskCanceledException or OperationCanceledException
                 ? "读取超时（模拟器离线？）"
@@ -298,66 +308,60 @@ public partial class DashboardPage : UserControl
         ((MainWindow)Window.GetWindow(this)).RootNav.Navigate(typeof(ActivityPage));
     }
 
-    /// <summary>真实探测后端可用性（不再用"没账号"推断服务状态）。</summary>
-    private async Task ProbeServiceAsync()
+    private void ShowEmpty(string label, string detail)
     {
-        try
-        {
-            await OasApi.GetConfigListAsync();
-            SetOasService(true, "正常");
-        }
-        catch
-        {
-            SetOasService(false, "不可达");
-        }
+        DisconnectScheduler();
+        AccountNameText.Text = label;
+        AccountDetailText.Text = detail;
+        SetDevice(null);
+        TodayDoneText.Text = TodayPendingText.Text = TodayRuntimeText.Text = "—";
+        QueueList.ItemsSource = RunsList.ItemsSource = null;
+        QueueEmptyText.Visibility = RunsEmptyText.Visibility = Visibility.Visible;
+        ScrollBadge.Visibility = Visibility.Collapsed;
+        _lastScrollBoardOk = DateTime.MinValue;
+        CurrentTaskDetail.Text = detail;
+    }
+
+    private void ShowAuthFailure((string Label, string Message) failure)
+    {
+        ++_refresh;
+        _authMessage = failure.Message;
+        ShowEmpty(failure.Label, failure.Message);
+        SetOasService(false, failure.Label);
+        SchedulerStateText.Text = "—";
+        FillDashCard(FosterCardName, FosterCountdown, FosterEnd, FosterRemain,
+            FosterIcon, FosterRing, FosterPlaceholder, failure.Label, "", null, 0, null, false);
+        FillDashCard(OwnCardName, OwnCountdown, OwnEnd, OwnRemain,
+            OwnIcon, OwnRing, OwnPlaceholder, failure.Label, "", null, 0, null, false);
     }
 
     private async Task RefreshAllAsync()
     {
         var ctx = GlobalAccountContext.Instance;
-        if (ctx.Accounts.Count == 0 && !ctx.IsLoading)
+        var version = ctx.AuthVersion;
+        var refresh = ++_refresh;
+        if (!ctx.HasLoaded || ctx.IsLoading)
         {
+            ShowEmpty("未选择账号", "账号加载中…");
             await ctx.LoadAccountsAsync();
+            if (version != ctx.AuthVersion || refresh != _refresh || !ctx.HasLoaded) return;
         }
-
+        if (ctx.AuthFailure is { } failure)
+        {
+            ShowAuthFailure(failure);
+            return;
+        }
         var entry = ctx.Current;
         if (entry is null)
         {
-            AccountNameText.Text = "未选择账号";
-            AccountDetailText.Text = ctx.Accounts.Count > 0
-                ? "在资产页选择账号后展示概况"
-                : (ctx.IsLoading ? "账号加载中…" : "未发现任何账号（后端无角色数据）");
-            await ProbeServiceAsync();
-            SetScheduler(null, null);
-            SetDevice(null);
-            TodayDoneText.Text = "—";
-            TodayPendingText.Text = "—";
-            TodayRuntimeText.Text = "—";
-            QueueList.ItemsSource = null;
-            QueueEmptyText.Visibility = Visibility.Visible;
-            RunsList.ItemsSource = null;
-            RunsEmptyText.Visibility = Visibility.Visible;
-            ReminderText.Text = "未选择账号——在资产页选择后开始管理运行";
-            return;
+            ShowEmpty("未选择账号", ctx.Error ?? (ctx.Accounts.Count > 0
+                ? "在资产页选择账号后展示概况" : "正在探测后端…"));
         }
-
-        AccountNameText.Text = entry.Name;
-        AccountDetailText.Text = $"Lv{entry.Level} · {entry.ServerName} · 调度器 {entry.Config}";
-
-        // 调度器配置变化 → 重连 WS
-        if (entry.Config != _currentConfig)
-        {
-            _currentConfig = entry.Config;
-            _socket?.Stop();
-            _socket = new OasScriptSocket();
-            _socket.StateReceived += OnStateReceived;
-            _socket.ScheduleReceived += OnScheduleReceived;
-            _socket.Start(entry.Config);
-        }
-
-        await RefreshEnvironmentAsync();
+        if (!await RefreshEnvironmentAsync() || refresh != _refresh || version != ctx.AuthVersion) return;
+        if (IsLoaded) _ = LoadFosterDashAsync();
+        if (entry is null) return;
         await LoadScrollBadgeAsync(entry);
-        await RefreshTodayStatsAsync(entry.Config);
+        if (refresh == _refresh && version == ctx.AuthVersion) await RefreshTodayStatsAsync(entry.Config);
     }
 
     /// <summary>绘卷碎片贡献分值：大=100 / 中=20 / 小=10，其余 1:1。
@@ -405,6 +409,7 @@ public partial class DashboardPage : UserControl
             ScrollBadge.Visibility = Visibility.Collapsed;
             return;
         }
+        var refresh = _refresh;
         var date = entry.Dates[0];
 
         // 活动期判定：优先用后端算好的 active（活动窗口 + 是否仍有未满卷），
@@ -419,6 +424,7 @@ public partial class DashboardPage : UserControl
         {
             // 网络失败/超时：走宽限期逻辑，不当场隐藏
         }
+        if (refresh != _refresh) return;
         var board = boardMaybe is { Success: true } && boardMaybe.Scrolls.Count > 0 ? boardMaybe : null;
         var boardOk = board is not null;
         if (boardOk)
@@ -458,6 +464,7 @@ public partial class DashboardPage : UserControl
 
             var day = await OasResourceApi.GetResourceDayAsync(
                 entry.Config, date, entry.RoleKey);
+            if (refresh != _refresh) return;
             // ★ 只统计碎片：『绘卷积分』（5 条 10/10/12/10/10）是跨期不变的
             //   陈旧 currency 遗留（实测 10-19 → 11-11 数值恒定，跨 84→85 期），
             //   与本期无关；碎片才是可上交的库存
@@ -515,41 +522,63 @@ public partial class DashboardPage : UserControl
         }
         catch
         {
+            if (refresh != _refresh) return;
             ScrollBadge.Visibility = Visibility.Collapsed;
         }
     }
 
     // ==================== 环境（OAS/模拟器） ====================
 
-    private async Task RefreshEnvironmentAsync()
+    private async Task<bool> RefreshEnvironmentAsync()
     {
-        // OAS 服务：轻量请求探测
+        var ctx = GlobalAccountContext.Instance;
+        var version = ctx.AuthVersion;
+        var refresh = _refresh;
+        bool Stale() => refresh != _refresh || version != ctx.AuthVersion;
         try
         {
-            _ = await OasApi.GetConfigListAsync();
+            await OasApi.GetConfigListAsync();
+            if (Stale()) return false;
+            _authMessage = null;
+            var entry = ctx.Current;
+            if (entry is null)
+            {
+                ShowEmpty("未选择账号", ctx.Error ?? (ctx.Accounts.Count > 0
+                    ? "在资产页选择账号后展示概况" : "未发现任何账号（后端无角色数据）"));
+                SetOasService(true, "正常");
+                return true;
+            }
+            AccountNameText.Text = entry.Name;
+            AccountDetailText.Text = $"Lv{entry.Level} · {entry.ServerName} · 调度器 {entry.Config}";
+            if (entry.Config != _currentConfig)
+            {
+                DisconnectScheduler();
+                _currentConfig = entry.Config;
+                var socket = _socket = new OasScriptSocket();
+                socket.StateReceived += state => OnStateReceived(socket, state);
+                socket.ScheduleReceived += sched => OnScheduleReceived(socket, sched);
+                socket.Start(entry.Config);
+            }
             SetOasService(true, "正常");
+            DeviceCurrent? device = null;
+            try { device = await OasDeviceApi.GetCurrentAsync(entry.Config); }
+            catch (Exception ex) when (!GlobalAccountContext.IsAuthFailure(ex)) { }
+            if (Stale()) return false;
+            SetDevice(device);
+            return true;
+        }
+        catch (HttpRequestException ex) when (GlobalAccountContext.IsAuthFailure(ex))
+        {
+            if (!Stale()) ShowAuthFailure(GlobalAccountContext.DescribeAuthFailure(ex));
         }
         catch
         {
+            if (Stale()) return false;
+            _authMessage = null;
+            if (ctx.Current is null) ShowEmpty("未选择账号", "无法连接后端，请检查服务和地址");
             SetOasService(false, "不可达");
-            ReminderText.Text = "OAS 服务不可达——检查后端是否运行";
-            return;
         }
-
-        // 模拟器连接（当前账号所属调度器绑定的设备）
-        if (GlobalAccountContext.Instance.Current is { } entry)
-        {
-            try
-            {
-                var dev = await OasDeviceApi.GetCurrentAsync(entry.Config);
-                SetDevice(dev);
-                RecomputeReminders();
-            }
-            catch
-            {
-                SetDevice(null);
-            }
-        }
+        return false;
     }
 
     private void SetOasService(bool ok, string label)
@@ -557,6 +586,9 @@ public partial class DashboardPage : UserControl
         OasServiceDot.Fill = new SolidColorBrush(ok
             ? Color.FromRgb(0x16, 0xA3, 0x4A) : Color.FromRgb(0xDC, 0x45, 0x45));
         OasServiceText.Text = label;
+        _serviceOk = ok && GlobalAccountContext.Instance.Current is not null;
+        StartBtn.IsEnabled = _serviceOk && !_schedulerRunning;
+        StopBtn.IsEnabled = _serviceOk && _schedulerRunning;
         RecomputeReminders();
     }
 
@@ -579,19 +611,21 @@ public partial class DashboardPage : UserControl
 
     // ==================== 调度器（WS 实时） ====================
 
-    private void OnStateReceived(string state)
+    private void OnStateReceived(OasScriptSocket source, string state)
     {
         Dispatcher.Invoke(() =>
         {
+            if (source != _socket) return;
             _lastState = state;
             SetScheduler(state, null);
         });
     }
 
-    private void OnScheduleReceived(ScheduleData sched)
+    private void OnScheduleReceived(OasScriptSocket source, ScheduleData sched)
     {
         Dispatcher.Invoke(() =>
         {
+            if (source != _socket) return;
             SetScheduler(_lastState, sched);
 
             // 今日待执行 = pending + waiting
@@ -654,8 +688,8 @@ public partial class DashboardPage : UserControl
         SchedulerDot.Fill = new SolidColorBrush(running
             ? Color.FromRgb(0x16, 0xA3, 0x4A) : Color.FromRgb(0x8A, 0x8A, 0x8A));
         SchedulerStateText.Text = running ? "运行中" : (state ?? "空闲/停止");
-        StartBtn.IsEnabled = !running;
-        StopBtn.IsEnabled = running;
+        StartBtn.IsEnabled = _serviceOk && !running;
+        StopBtn.IsEnabled = _serviceOk && running;
 
         // ⚠️ schedule.running 语义 = "调度器下一个要跑的任务"（停止时也有值），
         // 不是"正在执行"。当前任务卡必须结合调度器运行态：
@@ -671,10 +705,12 @@ public partial class DashboardPage : UserControl
 
     private async Task RefreshTodayStatsAsync(string config)
     {
+        var refresh = _refresh;
         try
         {
             var today = DateTime.Today.ToString("yyyy-MM-dd");
             var day = await OasStatsApi.GetDayAsync(config, today);
+            if (refresh != _refresh) return;
             if (day is null || day.TotalTaskRunCount == 0)
             {
                 TodayDoneText.Text = "0";
@@ -702,6 +738,12 @@ public partial class DashboardPage : UserControl
         }
         catch (Exception ex)
         {
+            if (refresh != _refresh) return;
+            if (ex is HttpRequestException http && GlobalAccountContext.IsAuthFailure(http))
+            {
+                ShowAuthFailure(GlobalAccountContext.DescribeAuthFailure(http));
+                return;
+            }
             TodayDoneText.Text = "—";
             TodayRuntimeText.Text = "—";
             StatusHint(ex.Message);
@@ -716,10 +758,19 @@ public partial class DashboardPage : UserControl
     /// 状态每次更新都重算——消除"绿点运行中却提醒未运行"的错位。</summary>
     private void RecomputeReminders()
     {
+        if (_authMessage is not null)
+        {
+            ReminderText.Text = _authMessage;
+            return;
+        }
         var reminders = new List<string>();
         if (OasServiceText.Text == "不可达")
         {
             reminders.Add("OAS 服务不可达——检查后端是否运行");
+        }
+        else if (GlobalAccountContext.Instance.Current is null)
+        {
+            reminders.Add(AccountDetailText.Text);
         }
         else if (!_schedulerRunning)
         {
@@ -739,22 +790,26 @@ public partial class DashboardPage : UserControl
 
     private async void StartBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (GlobalAccountContext.Instance.Current is not { } entry) return;
+        if (!_serviceOk || GlobalAccountContext.Instance.Current is not { } entry) return;
+        var refresh = _refresh;
         StartBtn.IsEnabled = false;
         var (ok, body) = await OasApi.StartScriptAsync(entry.Config);
+        if (refresh != _refresh) return;
         StateTextFromOp(ok, ok ? "已发送启动" : $"启动失败：{body}");
         await Task.Delay(1200);   // 等后端状态传播
-        await RefreshAllAsync();
+        if (refresh == _refresh) await RefreshAllAsync();
     }
 
     private async void StopBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (GlobalAccountContext.Instance.Current is not { } entry) return;
+        if (!_serviceOk || GlobalAccountContext.Instance.Current is not { } entry) return;
+        var refresh = _refresh;
         StopBtn.IsEnabled = false;
         var (ok, body) = await OasApi.StopScriptAsync(entry.Config);
+        if (refresh != _refresh) return;
         StateTextFromOp(ok, ok ? "已发送停止" : $"停止失败：{body}");
         await Task.Delay(1200);
-        await RefreshAllAsync();
+        if (refresh == _refresh) await RefreshAllAsync();
     }
 
     private void StateTextFromOp(bool ok, string msg) =>

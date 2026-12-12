@@ -1,5 +1,6 @@
 using System.IO;
-using System.Net.Http.Json;
+using System.Net;
+using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -39,8 +40,43 @@ public sealed class GlobalAccountContext
     public bool HasLoaded { get; private set; }
     public string? Error { get; private set; }
 
+    internal int AuthVersion { get; private set; }
+    internal (string Label, string Message)? AuthFailure { get; private set; }
     private readonly object _loadGate = new();
-    private Task? _loadTask;
+    private volatile Task? _loadTask;
+
+    public void ResetForAuthChange()
+    {
+        lock (_loadGate)
+        {
+            AuthVersion++;
+            // 清空选择时，部分页面的同步回调会尝试重新加载，不能由它们启动新一轮。
+            _loadTask = Task.CompletedTask;
+            _accounts = [];
+            IsLoading = HasLoaded = false;
+            Error = null;
+            AuthFailure = null;
+            try
+            {
+                if (Current is null) OasSettings.Set(CurrentAccountKey, "");
+                else SetCurrent(null);
+            }
+            finally
+            {
+                _loadTask = null;
+            }
+        }
+    }
+
+    internal static bool IsAuthFailure(Exception ex) => ex is HttpRequestException
+        { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden };
+
+    internal static (string Label, string Message) DescribeAuthFailure(HttpRequestException ex) =>
+        ex.StatusCode == HttpStatusCode.Forbidden
+            ? ("无权限", "无权限访问此后端，请检查账号权限")
+            : OasAuthStore.HasToken
+                ? ("凭据失效", "配对凭据失效，请在设置中重新配对")
+                : ("未配对", "尚未配对，请在设置中与后端配对");
 
     /// <summary>账号列表加载完成（成功或失败后触发一次）。</summary>
     public event Action? AccountsLoaded;
@@ -55,24 +91,23 @@ public sealed class GlobalAccountContext
     };
 
     /// <summary>后端启动期间保留有界重试，最终失败交给页面显示。</summary>
-    private static async Task<List<string>> LoadConfigsWithRetryAsync()
+    private async Task<List<string>> LoadConfigsWithRetryAsync(Task flight)
     {
-        Exception? error = null;
-        for (var i = 0; i < 3; i++)
+        await App.BackendStartup;
+        for (var i = 0; _loadTask == flight; i++)
         {
             try
             {
                 var configs = await OasApi.GetConfigListAsync();
-                error = null;
                 if (configs.Count > 0 || i == 2) return configs;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (i < 2 && !IsAuthFailure(ex))
             {
-                error = ex;
+                // 后端可能仍在启动；认证失败则交由调用方立即提示。
             }
-            if (i < 2) await Task.Delay(2000);
+            if (_loadTask == flight) await Task.Delay(2000);
         }
-        throw error!;
+        return [];
     }
 
     /// <summary>显式刷新；正在加载或通知完成事件时，所有调用共享同一轮任务。</summary>
@@ -93,36 +128,61 @@ public sealed class GlobalAccountContext
 
     private async Task CompleteLoadAsync(TaskCompletionSource completion)
     {
+        var flight = completion.Task;
+        List<AccountEntry>? accounts = null;
+        string? error;
+        (string Label, string Message)? auth = null;
         try
         {
-            await LoadAccountsCoreAsync();
+            (accounts, error) = await LoadAccountsCoreAsync(flight);
+        }
+        catch (HttpRequestException ex) when (IsAuthFailure(ex))
+        {
+            auth = DescribeAuthFailure(ex);
+            error = auth.Value.Message;
         }
         catch (Exception ex)
         {
-            Error = $"账号加载失败：{ex.Message}";
+            error = $"账号加载失败：{ex.Message}";
         }
-        IsLoading = false;
-        HasLoaded = true;
-        Exception? notificationError = null;
-        try
-        {
-            AccountsLoaded?.Invoke();
-        }
-        catch (Exception ex)
-        {
-            notificationError = ex;
-        }
+
         lock (_loadGate)
         {
-            _loadTask = null;
-            if (notificationError is null) completion.TrySetResult();
-            else completion.TrySetException(notificationError);
+            try
+            {
+                if (_loadTask != flight) return;
+                Error = error;
+                AuthFailure = auth;
+                IsLoading = false;
+                HasLoaded = true;
+                if (accounts is not null)
+                {
+                    _accounts = accounts;
+                    ReconcileCurrent();
+                }
+                // 选择变化或完成通知本身也可能重入重置。
+                foreach (Action notify in AccountsLoaded?.GetInvocationList() ?? [])
+                {
+                    if (_loadTask != flight) break;
+                    notify();
+                }
+            }
+            catch (Exception ex)
+            {
+                completion.TrySetException(ex);
+            }
+            finally
+            {
+                if (_loadTask == flight) _loadTask = null;
+                completion.TrySetResult();
+            }
         }
     }
 
-    private async Task LoadAccountsCoreAsync()
+    private async Task<(List<AccountEntry>? Accounts, string? Error)> LoadAccountsCoreAsync(Task flight)
     {
-        var configs = await LoadConfigsWithRetryAsync();
+        var configs = await LoadConfigsWithRetryAsync(flight);
+        if (_loadTask != flight) return (null, null);
         var results = await Task.WhenAll(configs.Select(async config =>
         {
             try
@@ -130,21 +190,20 @@ public sealed class GlobalAccountContext
                 var roles = await OasResourceApi.GetRolesAsync(config);
                 return (Config: config, Roles: roles, Error: (string?)null);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!IsAuthFailure(ex))
             {
                 return (Config: config, Roles: new List<OasResourceApi.RoleInfo>(),
                     Error: (string?)$"{config}: {ex.Message}");
             }
         }));
         var errors = results.Where(r => r.Error is not null).Select(r => r.Error!);
-        Error = string.Join("; ", errors);
-        if (Error.Length == 0) Error = null;
-        if (results.Length > 0 && results.All(r => r.Error is not null)) return;
+        var error = string.Join("; ", errors);
+        if (results.Length > 0 && results.All(r => r.Error is not null)) return (null, error);
 
-        _accounts = results.SelectMany(r => r.Roles.Select(x => new AccountEntry(
+        var accounts = results.SelectMany(r => r.Roles.Select(x => new AccountEntry(
             r.Config, x.RoleKey, x.Name, x.Level,
             x.ServerName, x.ShortId, x.Dates ?? []))).ToList();
-        ReconcileCurrent();
+        return (accounts, error.Length == 0 ? null : error);
     }
 
     private void ReconcileCurrent()
@@ -280,7 +339,12 @@ public sealed class GlobalAccountContext
             }
             catch { }
         }
-        CurrentChanged?.Invoke(entry);
+        var version = AuthVersion;
+        foreach (Action<AccountEntry?> notify in CurrentChanged?.GetInvocationList() ?? [])
+        {
+            if (version != AuthVersion || !ReferenceEquals(Current, entry)) break;
+            notify(entry);
+        }
     }
 
     /// <summary>按 (config, roleKey) 定位账号条目。</summary>
