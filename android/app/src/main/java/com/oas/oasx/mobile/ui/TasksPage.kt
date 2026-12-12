@@ -144,7 +144,7 @@ fun TasksPage(backend: String) {
                         if (script == null) return@Button
                         Thread {
                             try {
-                                Api.get("/$script/start")
+                                Api.post("/$script/start")
                                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                                     status = "已发送启动"
                                 }
@@ -255,7 +255,7 @@ fun TasksPage(backend: String) {
                     confirmStop = false
                     Thread {
                         try {
-                            Api.get("/$script/stop")
+                            Api.post("/$script/stop")
                             android.os.Handler(android.os.Looper.getMainLooper()).post {
                                 status = "已发送停止"
                             }

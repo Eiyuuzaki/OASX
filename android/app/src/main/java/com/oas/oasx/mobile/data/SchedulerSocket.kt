@@ -5,6 +5,7 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -13,6 +14,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 
 /// 调度器实时状态通道（WS /ws/{script}）。
 /// 消息两类：{"state":"..."} 与 {"schedule":{running,pending,waiting}}。
@@ -20,8 +22,30 @@ import okhttp3.WebSocketListener
 class SchedulerSocket {
 
     companion object {
+        private const val MaxMessageBytes = 1024 * 1024
+
         /// 全局共享并继承 HTTP opt-in / backend-authority policy。
         private val client get() = Api.client
+
+        private fun exceedsMessageLimit(text: String): Boolean {
+            var size = 0
+            var index = 0
+            while (index < text.length) {
+                val ch = text[index++]
+                size += when {
+                    ch.code <= 0x7f -> 1
+                    ch.code <= 0x7ff -> 2
+                    Character.isHighSurrogate(ch) && index < text.length &&
+                        Character.isLowSurrogate(text[index]) -> {
+                        index++
+                        4
+                    }
+                    else -> 3
+                }
+                if (size > MaxMessageBytes) return true
+            }
+            return false
+        }
     }
 
     data class Snapshot(val state: String?, val schedule: ScheduleData?)
@@ -42,12 +66,21 @@ class SchedulerSocket {
 
         fun dial() {
             if (closed) return
-            val req = Request.Builder().url(wsUrl).build()
-            client.newWebSocket(req, object : WebSocketListener() {
+            val request = Request.Builder().url(wsUrl).apply {
+                Api.tokenProvider(baseUrl)?.takeIf { it.isNotBlank() }?.let { token ->
+                    header("Sec-WebSocket-Protocol", "oas.$token")
+                }
+            }.build()
+            client.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     currentWs = webSocket
                 }
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    // OkHttp 回调前已聚合完整消息；这里只限制解析和排队，接收帧内存仍需服务端或传输层限额。
+                    if (exceedsMessageLimit(text)) {
+                        webSocket.close(1009, "message exceeds 1 MiB")
+                        return
+                    }
                     try {
                         var state: String? = null
                         var schedule: ScheduleData? = null
@@ -59,6 +92,12 @@ class SchedulerSocket {
                         trySend(Snapshot(state, schedule))
                     } catch (e: Exception) {
                         // 单条消息解析失败不中断连接
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    if (bytes.size > MaxMessageBytes) {
+                        webSocket.close(1009, "message exceeds 1 MiB")
                     }
                 }
 
@@ -90,5 +129,5 @@ class SchedulerSocket {
             // 收集方离开页面：关闭 WS，避免连接泄漏
             try { currentWs?.close(1000, "leave") } catch (e: Exception) {}
         }
-    }
+    }.conflate()
 }

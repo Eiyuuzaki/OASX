@@ -27,15 +27,20 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
+import com.oas.oasx.mobile.data.AuthStore
 import com.oas.oasx.mobile.data.Prefs
 import com.oas.oasx.mobile.net.Api
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -48,6 +53,10 @@ import com.oas.oasx.mobile.ui.components.OasPageHeader
 import com.oas.oasx.mobile.ui.components.OasSectionTitle
 import com.oas.oasx.mobile.ui.components.contentColorFor
 import com.oas.oasx.mobile.ui.theme.Spacing
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /// 设置页：后端 / 外观 / 功能 / 关于，全部使用 M3 彩色容器。
 @Composable
@@ -59,13 +68,22 @@ fun SettingsPage(
 ) {
     var url by remember { mutableStateOf(currentBackend) }
     var status by remember { mutableStateOf("") }
+    var backendTestRunning by remember { mutableStateOf(false) }
+    val backendTestScope = rememberCoroutineScope()
     var theme by remember { mutableStateOf(Prefs.themeMode) }
     var dynamicColor by remember { mutableStateOf(Prefs.dynamicColor) }
     var allowInsecureBackend by remember { mutableStateOf(Prefs.allowInsecureBackend) }
     var showNotify by remember { mutableStateOf(false) }
     var showDevice by remember { mutableStateOf(false) }
     var showTransfer by remember { mutableStateOf(false) }
+    var pairCode by remember { mutableStateOf("") }
+    var paired by remember { mutableStateOf(false) }
     val context = LocalContext.current
+
+    LaunchedEffect(currentBackend) {
+        pairCode = ""
+        paired = AuthStore.hasToken(currentBackend)
+    }
 
     if (showNotify) { NotifyPage(onBack = { showNotify = false }); return }
     if (showDevice) { DevicePage(onBack = { showDevice = false }); return }
@@ -126,50 +144,145 @@ fun SettingsPage(
                     onCheckedChange = { allowInsecureBackend = it },
                 )
             }
-            TextButton(onClick = {
-                // 归一化：去首尾空白/不可见字符（手机输入法常带零宽字符），
-                // 缺 scheme 时自动补 http://；'invalid url host' 多是这类格式问题
-                val cleaned = url.trim()
-                    .replace("\u00A0", " ")
-                    .replace("\u200B", "")
-                    .replace("\u3000", "")
-                    .replace(" ", "")
-                    .trimEnd('/')
-                val base = if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
-                    cleaned
-                } else {
-                    "http://" + cleaned
-                }
-                val parsed = base.toHttpUrlOrNull()
-                if (parsed == null || parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
-                    status = "地址无效：请输入有效的 HTTP/HTTPS 地址"
-                    return@TextButton
-                }
-                val allowInsecure = allowInsecureBackend
-                url = base
-                status = "测试中…"
-                Thread {
-                    val oldBase = Api.baseUrl
-                    val oldInsecure = Api.allowInsecureBackend
-                    try {
-                        Api.baseUrl = base
-                        Api.allowInsecureBackend = allowInsecure
-                        val list = Api.get("/config_list")
-                        Prefs.backend = base
-                        Prefs.allowInsecureBackend = allowInsecure
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            TextButton(
+                enabled = !backendTestRunning,
+                onClick = {
+                    if (backendTestRunning) return@TextButton
+                    val base = normalizeBackendInput(url)
+                    if (base == null) {
+                        status = "地址无效：请输入有效的 HTTP/HTTPS 地址"
+                        return@TextButton
+                    }
+                    val allowInsecure = allowInsecureBackend
+                    backendTestRunning = true
+                    url = base
+                    status = "测试中…"
+                    backendTestScope.launch {
+                        try {
+                            val list = withContext(Dispatchers.IO) {
+                                Api.testBackend(base, allowInsecure)
+                            }
+                            Api.updateBackend(base, allowInsecure)
+                            Prefs.get().edit()
+                                .putString("backend", base)
+                                .putBoolean("allowInsecureBackend", allowInsecure)
+                                .apply()
                             onBackendSaved(base)
                             status = "连接成功：$list"
-                        }
-                    } catch (e: Exception) {
-                        Api.baseUrl = oldBase
-                        Api.allowInsecureBackend = oldInsecure
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
                             status = "连接失败：${e.message?.take(80)}"
+                        } finally {
+                            backendTestRunning = false
                         }
                     }
-                }.start()
-            }) { Text("保存并测试", style = MaterialTheme.typography.labelLarge) }
+                },
+            ) { Text("保存并测试", style = MaterialTheme.typography.labelLarge) }
+            if (!paired) {
+                OutlinedTextField(
+                    value = pairCode,
+                    onValueChange = { pairCode = it.filter(Char::isDigit).take(8) },
+                    modifier = Modifier.fillMaxWidth().padding(top = Spacing.sm),
+                    label = { Text("8位配对码") },
+                    singleLine = true,
+                    enabled = !backendTestRunning,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                )
+                OasCaption("请先在电脑后端生成配对码；手机不会调用仅限回环的 pair/start。")
+                TextButton(
+                    enabled = !backendTestRunning && pairCode.length == 8,
+                    onClick = {
+                        val base = normalizeBackendInput(url)
+                        if (base == null) {
+                            status = "地址无效：请输入有效的 HTTP/HTTPS 地址"
+                            return@TextButton
+                        }
+                        val allowInsecure = allowInsecureBackend
+                        val clientId = AuthStore.clientId()
+                        backendTestRunning = true
+                        status = "配对中…"
+                        backendTestScope.launch {
+                            try {
+                                val issued = withContext(Dispatchers.IO) {
+                                    Api.pairBackend(base, allowInsecure, pairCode, clientId)
+                                }
+                                if (issued.clientId != clientId) {
+                                    throw IllegalStateException("服务端返回的客户端身份不一致")
+                                }
+                                AuthStore.saveToken(base, issued.token)
+                                Api.updateBackend(base, allowInsecure)
+                                Prefs.get().edit()
+                                    .putString("backend", base)
+                                    .putBoolean("allowInsecureBackend", allowInsecure)
+                                    .apply()
+                                paired = true
+                                pairCode = ""
+                                onBackendSaved(base)
+                                status = "配对成功"
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                status = "配对失败：${e.message?.take(80)}"
+                            } finally {
+                                backendTestRunning = false
+                            }
+                        }
+                    },
+                ) { Text("提交配对", style = MaterialTheme.typography.labelLarge) }
+            } else {
+                OasCaption("当前后端已配对，token 由 AndroidKeyStore 加密保护。")
+                Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                    TextButton(
+                        enabled = !backendTestRunning,
+                        onClick = {
+                            val base = Api.baseUrl
+                            backendTestRunning = true
+                            status = "轮换中…"
+                            backendTestScope.launch {
+                                try {
+                                    val rotated = withContext(Dispatchers.IO) { Api.rotateToken() }
+                                    if (rotated.clientId != AuthStore.clientId()) {
+                                        throw IllegalStateException("服务端返回的客户端身份不一致")
+                                    }
+                                    AuthStore.saveToken(base, rotated.token)
+                                    status = "令牌已轮换"
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    status = "轮换失败：${e.message?.take(80)}"
+                                } finally {
+                                    backendTestRunning = false
+                                }
+                            }
+                        },
+                    ) { Text("轮换令牌", style = MaterialTheme.typography.labelLarge) }
+                    TextButton(
+                        enabled = !backendTestRunning,
+                        onClick = {
+                            val base = Api.baseUrl
+                            backendTestRunning = true
+                            status = "撤销中…"
+                            backendTestScope.launch {
+                                try {
+                                    val revoked = withContext(Dispatchers.IO) { Api.revokeToken() }
+                                    if (!revoked) throw IllegalStateException("服务端拒绝撤销")
+                                    AuthStore.clearToken(base)
+                                    paired = false
+                                    pairCode = ""
+                                    status = "已撤销配对，请重新配对"
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    status = "撤销失败：${e.message?.take(80)}"
+                                } finally {
+                                    backendTestRunning = false
+                                }
+                            }
+                        },
+                    ) { Text("撤销配对", style = MaterialTheme.typography.labelLarge) }
+                }
+            }
             if (status.isNotEmpty()) {
                 Text(
                     status,
@@ -297,4 +410,20 @@ fun SettingsPage(
 
         Spacer(Modifier.size(Spacing.md))
     }
+}
+
+private fun normalizeBackendInput(raw: String): String? {
+    val cleaned = raw.trim()
+        .replace("\u00A0", " ")
+        .replace("\u200B", "")
+        .replace("\u3000", "")
+        .replace(" ", "")
+        .trimEnd('/')
+    val base = if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
+        cleaned
+    } else {
+        "http://" + cleaned
+    }
+    val parsed = base.toHttpUrlOrNull() ?: return null
+    return if (parsed.username.isEmpty() && parsed.password.isEmpty()) base else null
 }

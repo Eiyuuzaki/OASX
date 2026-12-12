@@ -90,7 +90,7 @@ fun HomePage(
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
             try {
                 val path = if (wsState.equals("running", true)) "/$script/stop" else "/$script/start"
-                Api.get(path)
+                Api.post(path)
             } catch (_: Exception) { }
             kotlinx.coroutines.delay(1500)
             schedBusy = false

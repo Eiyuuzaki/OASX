@@ -211,7 +211,7 @@ fun NotifyPage(onBack: () -> Unit) {
                     status = "发送中…"
                     Thread {
                         try {
-                            val resp = Api.getJsonOrThrow<NotifyTestResp>("/notify/test")
+                            val resp = Api.postJsonOrThrow<NotifyTestResp>("/notify/test")
                             val msg = resp.result ?: if (resp.success) "已发送" else "发送失败"
                             android.os.Handler(android.os.Looper.getMainLooper()).post {
                                 status = msg

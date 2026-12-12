@@ -1,6 +1,10 @@
 package com.oas.oasx.mobile.ui
 
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -36,7 +40,55 @@ import com.oas.oasx.mobile.data.TransferApi
 import com.oas.oasx.mobile.net.Api
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
+
+private const val MaxImportBytes = 10L * 1024 * 1024
+
+private data class ImportTarget(val config: String, val task: String, val byTask: Int)
+private data class PendingImport(val uri: Uri, val target: ImportTarget)
+
+fun safeExportFileName(config: String, task: String?, mode: String): String {
+    val safeConfig = safeExportNamePart(config, "配置名")
+    val safeMode = safeExportNamePart(mode, "导出模式")
+    return if (task == null) "$safeConfig-$safeMode.json"
+    else "$safeConfig-${safeExportNamePart(task, "任务名")}-$safeMode.json"
+}
+
+fun exportTargetFile(parent: File, name: String): File {
+    if (!Files.isDirectory(parent.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+        throw IOException("导出目标目录不可用")
+    }
+    if (name.isBlank() || File(name).isAbsolute || name == "." || name.contains("..") ||
+        name.any { it in "\\/:" || Character.isISOControl(it) }) {
+        throw IOException("导出文件名无效")
+    }
+    val canonicalDir = parent.canonicalFile
+    val file = File(canonicalDir, name)
+    if (Files.isSymbolicLink(file.toPath())) throw IOException("导出目标不能是链接")
+    val target = file.canonicalFile
+    if (target.parentFile != canonicalDir ||
+        !target.path.startsWith(canonicalDir.path + File.separator)) {
+        throw IOException("导出路径越界")
+    }
+    if (target.isDirectory) throw IOException("导出目标是目录")
+    return target
+}
+
+private fun safeExportNamePart(value: String, label: String): String {
+    val filtered = value.filter { char ->
+        char !in "\\/:" && !Character.isISOControl(char) &&
+            char != '\u2028' && char != '\u2029'
+    }.replace(Regex("\\.{2,}"), ".").trim()
+    if (filtered.isBlank() || filtered == ".") {
+        throw IllegalArgumentException("$label 不能用于导出文件名")
+    }
+    return filtered
+}
 
 /// 配置传输：导出（整份/单任务、备份/分享）与导入（选择 .json 文件）。
 ///
@@ -56,6 +108,19 @@ fun TransferPage(onBack: () -> Unit, context: Context) {
     var busy by remember { mutableStateOf(false) }
     var pickConfig by remember { mutableStateOf(false) }
     var pickTask by remember { mutableStateOf(false) }
+    var importTarget by remember { mutableStateOf<ImportTarget?>(null) }
+    var pendingImport by remember { mutableStateOf<PendingImport?>(null) }
+
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val target = importTarget
+        if (uri == null || target == null) {
+            busy = false
+            importTarget = null
+            status = "未选择文件"
+        } else {
+            pendingImport = PendingImport(uri, target)
+        }
+    }
 
     LaunchedEffect(Unit) {
         try {
@@ -79,6 +144,36 @@ fun TransferPage(onBack: () -> Unit, context: Context) {
             } catch (e: Exception) {
                 status = "任务列表加载失败：${e.message?.take(80)}"
             }
+        }
+    }
+
+    LaunchedEffect(pendingImport) {
+        val pending = pendingImport ?: return@LaunchedEffect
+        busy = true
+        status = "导入中…"
+        try {
+            val raw = withContext(Dispatchers.IO) { readImportText(context, pending.uri) }
+            val res = withContext(Dispatchers.IO) {
+                if (pending.target.byTask == 1) {
+                    TransferApi.importTask(pending.target.config, pending.target.task, raw)
+                } else {
+                    TransferApi.importConfig(raw)
+                }
+            }
+            status = buildString {
+                if (res.detail != null) append("失败：${res.detail}")
+                else append("导入成功")
+                res.name?.let { append(" · 配置名 $it") }
+                res.warnings.forEach { append("\n· $it") }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            status = "导入失败：${e.message?.take(80)}"
+        } finally {
+            busy = false
+            pendingImport = null
+            importTarget = null
         }
     }
 
@@ -166,21 +261,24 @@ fun TransferPage(onBack: () -> Unit, context: Context) {
                 enabled = capOk && !busy && config != null,
                 onClick = {
                     val cfg = config ?: return@TextButton
+                    val selectedTask = if (byTask == 1) task.orEmpty() else null
+                    val selectedMode = mode
+                    val name = try {
+                        safeExportFileName(cfg, selectedTask, selectedMode)
+                    } catch (error: IllegalArgumentException) {
+                        status = "导出失败：${error.message}"
+                        return@TextButton
+                    }
                     busy = true
                     status = "生成中…"
                     Thread {
                         try {
                             val raw = kotlinx.coroutines.runBlocking {
-                                if (byTask == 1) {
-                                    TransferApi.exportTask(cfg, task ?: "", mode)
+                                if (selectedTask != null) {
+                                    TransferApi.exportTask(cfg, selectedTask, selectedMode)
                                 } else {
-                                    TransferApi.exportConfig(cfg, mode)
+                                    TransferApi.exportConfig(cfg, selectedMode)
                                 }
-                            }
-                            val name = if (byTask == 1) {
-                                "${cfg}-${task}-${mode}.json"
-                            } else {
-                                "${cfg}-${mode}.json"
                             }
                             val path = saveToDownloads(context, name, raw)
                             android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -249,40 +347,16 @@ fun TransferPage(onBack: () -> Unit, context: Context) {
             enabled = capOk && !busy && config != null,
             onClick = {
                 val cfg = config ?: return@TextButton
-                val file = pickJsonFile(context)
-                if (file == null) {
-                    status = "未找到可导入的 .json（请先放到 Download/OASX 目录）"
-                    return@TextButton
-                }
+                importTarget = ImportTarget(cfg, task ?: "", byTask)
                 busy = true
-                status = "导入中…"
-                Thread {
-                    try {
-                        val raw = file.readText()
-                        val res = kotlinx.coroutines.runBlocking {
-                            if (byTask == 1) {
-                                TransferApi.importTask(cfg, task ?: "", raw)
-                            } else {
-                                TransferApi.importConfig(raw)
-                            }
-                        }
-                        val msg = buildString {
-                            if (res.detail != null) append("失败：${res.detail}")
-                            else append("导入成功")
-                            res.name?.let { append(" · 配置名 $it") }
-                            res.warnings.forEach { append("\n· $it") }
-                        }
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            status = msg
-                            busy = false
-                        }
-                    } catch (e: Exception) {
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            status = "导入失败：${e.message?.take(80)}"
-                            busy = false
-                        }
-                    }
-                }.start()
+                status = "请选择 JSON 文件"
+                try {
+                    importLauncher.launch(arrayOf("application/json", "text/plain"))
+                } catch (e: Exception) {
+                    busy = false
+                    importTarget = null
+                    status = "无法打开文件选择器：${e.message?.take(80)}"
+                }
             },
         ) { Text("选择文件并导入", style = MaterialTheme.typography.bodyMedium) }
 
@@ -295,17 +369,47 @@ fun TransferPage(onBack: () -> Unit, context: Context) {
 
 /// 保存到应用外部文件目录（无需存储权限）：Android/data/<pkg>/files/OASX/
 private fun saveToDownloads(context: Context, name: String, content: String): String {
-    val dir = File(context.getExternalFilesDir(null), "OASX")
-    if (!dir.exists()) dir.mkdirs()
-    val f = File(dir, name)
-    f.writeText(content)
-    return f.absolutePath
+    val base = File(
+        context.getExternalFilesDir(null) ?: throw IOException("无法获取导出目录"),
+        "OASX",
+    )
+    if (!base.exists() && !base.mkdirs()) throw IOException("无法创建导出目录")
+    return writeExportFile(base, name, content).path
 }
 
-/// 从应用目录里找第一个 .json（受限于 Android 分区存储，不做系统文件选择器）
-private fun pickJsonFile(context: Context): File? {
-    val dir = File(context.getExternalFilesDir(null), "OASX")
-    if (!dir.exists()) return null
-    return dir.listFiles { f -> f.isFile && f.name.endsWith(".json") }
-        ?.maxByOrNull { it.lastModified() }
+fun writeExportFile(base: File, name: String, content: String): File {
+    val target = exportTargetFile(base, name)
+    Files.newOutputStream(
+        target.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+        StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS,
+    ).bufferedWriter(Charsets.UTF_8).use { it.write(content) }
+    return target
+}
+
+private fun readImportText(context: Context, uri: Uri): String {
+    val resolver = context.contentResolver
+    val declaredSize = resolver.query(
+        uri, arrayOf(OpenableColumns.SIZE), null, null, null
+    )?.use { cursor ->
+        val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+        if (cursor.moveToFirst() && index >= 0 && !cursor.isNull(index)) cursor.getLong(index) else null
+    }
+    if (declaredSize != null && declaredSize > MaxImportBytes) {
+        throw IOException("文件超过允许上限（10240 KB）")
+    }
+
+    val input = resolver.openInputStream(uri) ?: throw IOException("无法打开所选文件")
+    input.use {
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var total = 0L
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            total += count.toLong()
+            if (total > MaxImportBytes) throw IOException("文件超过允许上限（10240 KB）")
+            output.write(buffer, 0, count)
+        }
+        return String(output.toByteArray(), Charsets.UTF_8)
+    }
 }
