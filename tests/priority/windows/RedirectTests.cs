@@ -1,0 +1,306 @@
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using OASX.Services;
+using OASX.Views;
+using static PriorityRegression.Program;
+
+namespace PriorityRegression;
+
+internal static class RedirectTests
+{
+    private const string Token = "redirect-boundary-token";
+    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(5);
+    private static readonly Type Store = typeof(OasApi).Assembly.GetType("OASX.Services.OasAuthStore")!;
+
+    internal static async Task Run()
+    {
+        var original = OasSettings.BackendAddress;
+        using var first = new LoopbackServer();
+        using var second = new LoopbackServer();
+        try
+        {
+            using var handler = (HttpClientHandler)typeof(OasApi)
+                .GetMethod("CreateTransportHandler", StaticPrivate)!.Invoke(null, [null])!;
+            Check(!handler.AllowAutoRedirect && !handler.UseCookies, "共享 HTTP 传输禁用重定向和 Cookie");
+            Select(first);
+            SaveToken(first, Token);
+            foreach (var status in new[] { 307, 308 })
+            {
+                await RestRedirect(first, second, status);
+                await StreamRedirect(first, second, status, stats: false);
+                await StreamRedirect(first, second, status, stats: true);
+                await WebSocketRedirect(first, second, status);
+                await Probe(first, second, status);
+            }
+            await Probe(first, second, 200);
+            await NormalRequests(first);
+            await SwitchBackend(first, second);
+        }
+        finally
+        {
+            foreach (var server in new[] { first, second })
+                Store.GetMethod("ClearToken", StaticPrivate)!.Invoke(null, [server.Http]);
+            OasSettings.BackendAddress = original;
+            OasApi.Reset();
+        }
+    }
+
+    private static void Select(LoopbackServer server)
+    {
+        OasSettings.BackendAddress = server.Http.AbsoluteUri;
+        OasApi.Reset();
+    }
+
+    private static void SaveToken(LoopbackServer server, string token) =>
+        Store.GetMethod("SavePair", StaticPrivate)!.Invoke(null, [server.Http, token, Guid.NewGuid().ToString("N")]);
+
+    private static string Stored(LoopbackServer server) =>
+        (string)Store.GetMethod("GetToken", StaticPrivate)!.Invoke(null, [server.Http])!;
+
+    private static Task<WebSocket> Connect(LoopbackServer server, CancellationToken ct) =>
+        (Task<WebSocket>)typeof(OasScriptSocket).Assembly.GetType("OASX.Services.OriginLockedWebSocket")!
+            .GetMethod("ConnectAsync", StaticPrivate)!.Invoke(null, [server.Ws, ct])!;
+
+    private static async Task RestRedirect(LoopbackServer first, LoopbackServer second, int status)
+    {
+        using var timeout = new CancellationTokenSource(Limit);
+        using var content = new StringContent("management-body-secret");
+        var pending = OasApi.Http.PostAsync("/manage", content, timeout.Token);
+        using var request = await first.NextAsync();
+        Check(request.Line.StartsWith("POST /manage ") && request.Authorization == "Bearer " + Token &&
+            request.Body == "management-body-secret", "REST 首跳保留管理请求体与 Bearer");
+        request.Redirect(status, second.Http);
+        using var response = await pending;
+        Check((int)response.StatusCode == status && !second.Pending,
+            $"REST {status} 不向第二端口转发请求体或 Bearer");
+    }
+
+    private static async Task StreamRedirect(LoopbackServer first, LoopbackServer second, int status, bool stats)
+    {
+        var error = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Report(string message)
+        {
+            if (message.Contains("断开")) error.TrySetResult(message);
+        }
+        await using var logs = new OasLogStream();
+        await using var statistics = new OasStatsStream();
+        logs.StatusChanged += Report;
+        statistics.StatusChanged += Report;
+        if (stats) statistics.Start("oas1", "today");
+        else logs.Start("oas1");
+        var route = stats ? "stats" : "logs";
+        using var request = await first.NextAsync();
+        Check(request.Line.StartsWith($"GET /{route}/oas1/stream") && request.Authorization == "Bearer " + Token,
+            $"{route} SSE 首跳保留 Bearer");
+        request.Redirect(status, second.Http);
+        var message = await error.Task.WaitAsync(Limit);
+        Check(message.Contains(status.ToString()) && !second.Pending, $"{route} SSE {status} 拒绝跳转且第二端口无连接");
+    }
+
+    private static async Task WebSocketRedirect(LoopbackServer first, LoopbackServer second, int status)
+    {
+        using var timeout = new CancellationTokenSource(Limit);
+        var pending = Connect(first, timeout.Token);
+        using var request = await first.NextAsync();
+        Check(request.Protocol == "oas." + Token && request.Authorization is null, "WS 首跳只用 token 子协议");
+        request.Redirect(status, second.Ws);
+        await ExpectRejected(pending, $"HTTP {status}");
+        Check(!second.Pending, $"WS {status} 不向第二端口转发 token 子协议");
+    }
+
+    private static async Task Probe(LoopbackServer first, LoopbackServer second, int status)
+    {
+        var pending = (Task<bool?>)typeof(OasBackendLauncher).GetMethod("PingAsync", StaticPrivate)!.Invoke(null, null)!;
+        using var request = await first.NextAsync();
+        Check(request.Line.StartsWith("GET /test ") && request.Authorization is null, "公开探活不发送 Bearer");
+        if (status == 200) request.Json("{}");
+        else request.Redirect(status, second.Http);
+        Check(await pending.WaitAsync(Limit) == (status == 200) && !second.Pending,
+            $"探活 {status} 不跟随重定向，不误判为需要拉起后端");
+    }
+
+    private static async Task NormalRequests(LoopbackServer server)
+    {
+        var configTask = OasApi.GetConfigListAsync();
+        using var config = await server.NextAsync();
+        config.Json("[\"oas1\"]");
+        Check((await configTask.WaitAsync(Limit)).SequenceEqual(["oas1"]) && config.Authorization == "Bearer " + Token,
+            "正常 REST 请求与 Bearer 不受影响");
+
+        using var timeout = new CancellationTokenSource(Limit);
+        using var streaming = (HttpClient)typeof(OasApi).GetMethod("CreateStreamingClient", StaticPrivate)!
+            .Invoke(null, [null])!;
+        var streamTask = streaming.GetAsync("/logs/oas1/stream", HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        using var stream = await server.NextAsync();
+        stream.Json("event: ready\n\n");
+        using var response = await streamTask;
+        Check(response.IsSuccessStatusCode && stream.Authorization == "Bearer " + Token, "正常 SSE 首跳携带 Bearer");
+
+        var pending = Connect(server, timeout.Token);
+        using var request = await server.NextAsync();
+        request.Upgrade("oas." + Token);
+        using var socket = await pending;
+        Check(socket.State == WebSocketState.Open && socket.SubProtocol == "oas." + Token, "正常 WS 101 确认子协议");
+
+        foreach (var protocol in new[] { null, "other", "oas." + Token.ToUpperInvariant() })
+        {
+            var missing = Connect(server, timeout.Token);
+            using var unconfirmed = await server.NextAsync();
+            unconfirmed.Upgrade(protocol);
+            await ExpectRejected(missing, "子协议");
+        }
+
+        var blocked = Connect(server, timeout.Token);
+        using var waiting = await server.NextAsync();
+        timeout.Cancel();
+        try { using var unexpected = await blocked.WaitAsync(Limit); }
+        catch (OperationCanceledException) { Check(true, "WS 握手等待时可取消"); return; }
+        throw new InvalidOperationException("WS 未响应取消");
+    }
+
+    private static async Task SwitchBackend(LoopbackServer first, LoopbackServer second)
+    {
+        var page = new SettingsPage();
+        var pair = OasAuthApi.PairAsync("12345678");
+        using var previous = await first.NextAsync();
+        Check(previous.Line.StartsWith("GET /auth/status ") && previous.Authorization == "Bearer " + Token,
+            "重新配对前先验证现有凭据");
+        previous.Unauthorized();
+        using var pairing = await first.NextAsync();
+        Check(pairing.Line.StartsWith("POST /auth/pair ") && pairing.Authorization is null, "重新配对不发送已有 Bearer");
+        Control<Wpf.Ui.Controls.TextBox>(page, "BackendBox").Text = second.Http.AbsoluteUri;
+        Call(page, "SaveBackend_Click", page, new RoutedEventArgs());
+        Check(!Control<Button>(page, "RotateTokenButton").IsEnabled &&
+            Control<TextBlock>(page, "PairStatusText").Text.StartsWith("未配对"), "设置页换端口刷新未配对状态");
+        pairing.Json(JsonSerializer.Serialize(new { token = "updated-a", client_id = "first-client" }));
+        await pair.WaitAsync(Limit);
+        Check(Stored(first) == "updated-a" && Stored(second) == "", "切换期间的配对结果只存入请求来源");
+
+        var rest = OasApi.GetConfigListAsync();
+        using var actual = await second.NextAsync();
+        actual.Json("[]");
+        await rest.WaitAsync(Limit);
+        Check(actual.Authorization is null, "切换端口不发送原后端 Bearer");
+        using var timeout = new CancellationTokenSource(Limit);
+        var ws = Connect(second, timeout.Token);
+        using var handshake = await second.NextAsync();
+        handshake.Upgrade(null);
+        using var connected = await ws;
+        Check(handshake.Protocol is null && connected.SubProtocol is null, "切换端口不发送原后端 WS 子协议");
+
+        SaveToken(second, "token-b");
+        Select(first);
+        var rotate = OasAuthApi.RotateAsync();
+        using var rotation = await first.NextAsync();
+        Select(second);
+        rotation.Json(JsonSerializer.Serialize(new { success = true, client_id = "first-client" }));
+        var rotated = await rotate.WaitAsync(Limit);
+        using var body = JsonDocument.Parse(rotation.Body);
+        Check(rotation.Line.StartsWith("POST /auth/rotate/commit ") &&
+            body.RootElement.GetProperty("next_hash").GetString() == Convert.ToHexString(
+                SHA256.HashData(Encoding.ASCII.GetBytes(rotated.Token))).ToLowerInvariant(), "轮换仅提交候选摘要");
+        Check(rotation.Authorization == "Bearer updated-a" && Stored(first) == rotated.Token && Stored(second) == "token-b",
+            "轮换跨越地址切换时不覆盖另一后端凭据");
+        Select(first);
+        var revoke = OasAuthApi.RevokeAsync();
+        using var revocation = await first.NextAsync();
+        Select(second);
+        revocation.Json("{\"success\":true}");
+        await revoke.WaitAsync(Limit);
+        Check(revocation.Authorization == "Bearer " + rotated.Token && Stored(first) == "" && Stored(second) == "token-b",
+            "撤销跨越地址切换时不清除另一后端凭据");
+    }
+
+    private static async Task ExpectRejected(Task<WebSocket> pending, string reason)
+    {
+        try { using var unexpected = await pending.WaitAsync(Limit); }
+        catch (InvalidDataException ex) when (ex.Message.Contains(reason))
+        {
+            Check(!ex.ToString().Contains(Token, StringComparison.OrdinalIgnoreCase), $"WS 明确拒绝且错误不带凭据：{reason}");
+            return;
+        }
+        throw new InvalidOperationException($"WS 未拒绝：{reason}");
+    }
+
+    private sealed class LoopbackServer : IDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        internal Uri Http { get; }
+        internal Uri Ws { get; }
+        // 第二端口不 accept；即使客户端已断开，意外连接也会留在队列里。
+        internal bool Pending => _listener.Pending();
+
+        internal LoopbackServer()
+        {
+            _listener.Start();
+            var port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            Http = new Uri($"http://127.0.0.1:{port}/");
+            Ws = new Uri($"ws://127.0.0.1:{port}/ws/test");
+        }
+
+        internal async Task<LoopbackRequest> NextAsync()
+        {
+            using var timeout = new CancellationTokenSource(Limit);
+            var client = await _listener.AcceptTcpClientAsync(timeout.Token);
+            try { return await LoopbackRequest.ReadAsync(client, timeout.Token); }
+            catch { client.Dispose(); throw; }
+        }
+
+        public void Dispose() => _listener.Stop();
+    }
+
+    private sealed class LoopbackRequest(TcpClient client, string line, Dictionary<string, string> headers, string body)
+        : IDisposable
+    {
+        internal string Line => line;
+        internal string? Authorization => headers.GetValueOrDefault("Authorization");
+        internal string? Protocol => headers.GetValueOrDefault("Sec-WebSocket-Protocol");
+        internal string Body => body;
+
+        internal static async Task<LoopbackRequest> ReadAsync(TcpClient client, CancellationToken ct)
+        {
+            client.SendTimeout = (int)Limit.TotalMilliseconds;
+            using var reader = new StreamReader(client.GetStream(), Encoding.ASCII, leaveOpen: true);
+            var line = await reader.ReadLineAsync(ct) ?? throw new EndOfStreamException();
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            while (await reader.ReadLineAsync(ct) is { Length: > 0 } header)
+            {
+                var separator = header.IndexOf(':');
+                headers[header[..separator]] = header[(separator + 1)..].Trim();
+            }
+            var length = int.Parse(headers.GetValueOrDefault("Content-Length", "0"));
+            if (length is < 0 or > 1024 * 1024) throw new InvalidDataException("测试请求体超过上限");
+            var body = new char[length];
+            if (length > 0 && await reader.ReadBlockAsync(body, ct) != length) throw new EndOfStreamException();
+            return new LoopbackRequest(client, line, headers, new string(body));
+        }
+
+        internal void Unauthorized() => Reply("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+
+        internal void Redirect(int status, Uri location) => Reply(
+            $"HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+
+        internal void Json(string text) => Reply("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+            $"Content-Length: {Encoding.UTF8.GetByteCount(text)}\r\nConnection: close\r\n\r\n{text}");
+
+        internal void Upgrade(string? protocol)
+        {
+            var accept = Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(
+                headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+            var selected = protocol is null ? "" : $"Sec-WebSocket-Protocol: {protocol}\r\n";
+            Reply("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                $"Sec-WebSocket-Accept: {accept}\r\n{selected}\r\n");
+        }
+
+        private void Reply(string text) => client.GetStream().Write(Encoding.UTF8.GetBytes(text));
+        public void Dispose() => client.Dispose();
+    }
+}

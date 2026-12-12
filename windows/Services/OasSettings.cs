@@ -125,49 +125,42 @@ public static class OasSettings
         return _cache;
     }
 
-    /// <summary>保存失败诊断日志（exe 同目录）——不再静默吞异常。</summary>
-    private static string ErrorLogPath => LogPaths.File("settings_error.log");
-
-    private static void Save()
+    internal static bool TrySet(params (string Key, string Value)[] changes)
     {
         lock (Gate)
         {
+            var next = new Dictionary<string, string>(Load());
+            foreach (var (key, value) in changes) next[key] = value;
+            var temp = $"{FilePath}.{Guid.NewGuid():N}.tmp";
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-                File.WriteAllText(FilePath,
-                    JsonSerializer.Serialize(_cache, new JsonSerializerOptions
-                    {
-                        WriteIndented = true,
-                    }));
+                using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    JsonSerializer.Serialize(stream, next, new JsonSerializerOptions { WriteIndented = true });
+                    stream.Flush(flushToDisk: true);
+                }
+                File.Move(temp, FilePath, overwrite: true);
+                _cache = next;
+                return true;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                // 保存失败不打断 UI，但必须留证据：路径/异常全量落盘
-                try
-                {
-                    File.AppendAllText(ErrorLogPath,
-                        $"{DateTime.Now:HH:mm:ss} path={FilePath}\n{ex}\n\n");
-                }
-                catch
-                {
-                    // 连日志都写不了——放弃（避免递归）
-                }
+                LogPaths.Append("settings_error.log", $"{DateTime.Now:HH:mm:ss} {ex.GetType().Name}");
+                try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                return false;
             }
         }
     }
+
+    internal static bool NeedsSetup => Load().Count == 0;
+    internal static bool SetupDeferred => Get("onboarding", "") == "later";
+    internal static bool Contains(string key) => Load().ContainsKey(key);
 
     public static string Get(string key, string fallback) =>
         Load().TryGetValue(key, out var v) ? v : fallback;
 
-    public static void Set(string key, string value)
-    {
-        lock (Gate)
-        {
-            Load()[key] = value;
-            Save();
-        }
-    }
+    public static void Set(string key, string value) => TrySet((key, value));
 
     /// <summary>OAS 后端地址（默认本机 22288）。</summary>
     public static string BackendAddress

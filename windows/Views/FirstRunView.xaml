@@ -1,0 +1,165 @@
+<UserControl x:Class="OASX.Views.FirstRunView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+             FontFamily="{StaticResource AppFontFamily}"
+             Foreground="{DynamicResource OasTextPrimaryBrush}"
+             Background="{DynamicResource OasSurfaceSecondaryBrush}"
+             UseLayoutRounding="True" SnapsToDevicePixels="True">
+    <UserControl.Resources>
+        <Style x:Key="SetupNote" TargetType="TextBlock" BasedOn="{StaticResource OasSecondary}">
+            <Setter Property="Foreground" Value="{DynamicResource OasTextSecondaryBrush}" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
+        <Style x:Key="SetupLabel" TargetType="TextBlock" BasedOn="{StaticResource OasBody}">
+            <Setter Property="Foreground" Value="{DynamicResource OasTextPrimaryBrush}" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Margin" Value="0,0,0,6" />
+        </Style>
+        <Style x:Key="SetupMode" TargetType="Button">
+            <Setter Property="Margin" Value="6" />
+            <Setter Property="HorizontalAlignment" Value="Stretch" />
+            <Setter Property="AutomationProperties.ItemStatus" Value="未选中" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Card" CornerRadius="{StaticResource RadiusCard}"
+                                BorderThickness="1" BorderBrush="{DynamicResource OasBorderStrongBrush}"
+                                Background="{DynamicResource OasSurfaceBrush}" Padding="16,12">
+                            <DockPanel VerticalAlignment="Center">
+                                <Grid Width="18" Height="18" Margin="0,0,12,0" VerticalAlignment="Center">
+                                    <Ellipse x:Name="Ring" Stroke="{DynamicResource OasTextSecondaryBrush}"
+                                             StrokeThickness="1.5" />
+                                    <Ellipse x:Name="Dot" Margin="4" Fill="{DynamicResource OasAccentBrush}"
+                                             Visibility="Hidden" />
+                                </Grid>
+                                <StackPanel>
+                                    <TextBlock Text="{TemplateBinding Content}" Style="{StaticResource OasCardTitle}"
+                                               Foreground="{DynamicResource OasTextPrimaryBrush}" TextWrapping="Wrap" />
+                                    <TextBlock Text="{TemplateBinding AutomationProperties.HelpText}"
+                                               Style="{StaticResource SetupNote}" Margin="0,4,0,0" />
+                                </StackPanel>
+                            </DockPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Card" Property="Background" Value="{DynamicResource OasSurfaceTertiaryBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource OasAccentBrush}" />
+                            </Trigger>
+                            <Trigger Property="Selector.IsSelected" Value="True">
+                                <Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource OasAccentBrush}" />
+                                <Setter TargetName="Card" Property="BorderThickness" Value="2" />
+                                <Setter TargetName="Card" Property="Padding" Value="15,11" />
+                                <Setter TargetName="Ring" Property="Stroke" Value="{DynamicResource OasAccentBrush}" />
+                                <Setter TargetName="Dot" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Card" Property="Opacity" Value="0.75" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="Selector.IsSelected" Value="True">
+                    <Setter Property="AutomationProperties.ItemStatus" Value="已选中" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+    </UserControl.Resources>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                  Padding="{StaticResource PagePadding}">
+        <StackPanel x:Name="Form" MaxWidth="704" Margin="0,24,0,0" VerticalAlignment="Top"
+                    SizeChanged="Form_SizeChanged">
+            <DockPanel>
+                <Image Source="pack://application:,,,/Assets/appicon.png" Width="56" Height="56"
+                       Margin="0,0,16,0" RenderOptions.BitmapScalingMode="HighQuality" />
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="欢迎使用 OASX" Style="{StaticResource OasPageTitle}" FontSize="28"
+                               Foreground="{DynamicResource OasTextPrimaryBrush}" TextWrapping="Wrap" />
+                    <TextBlock Text="选择 OAS 后端的连接方式，之后可在「设置」中更改。"
+                               Style="{StaticResource SetupNote}" Margin="0,4,0,0" />
+                </StackPanel>
+            </DockPanel>
+
+            <UniformGrid x:Name="Modes" Columns="2" Margin="-6,16,-6,10">
+                <Button x:Name="SetupLocal" Style="{StaticResource SetupMode}" Content="本机联动"
+                        AutomationProperties.Name="本机联动" AutomationProperties.HelpText="由 OASX 启动这台电脑上的后端"
+                        Click="Mode_Click" TabIndex="0" />
+                <Button x:Name="SetupExisting" Style="{StaticResource SetupMode}" Content="连接已有服务"
+                        AutomationProperties.Name="连接已有服务" AutomationProperties.HelpText="连接本机或远端已运行的后端"
+                        Click="Mode_Click" TabIndex="1" />
+            </UniformGrid>
+
+            <Border CornerRadius="{StaticResource RadiusCard}" Padding="{StaticResource Spacing20}"
+                    Background="{DynamicResource OasSurfaceBrush}"
+                    BorderBrush="{DynamicResource OasBorderBrush}" BorderThickness="1">
+                <StackPanel>
+                    <StackPanel x:Name="DirectoryPanel" Margin="0,0,0,16">
+                        <TextBlock Text="本机 OAS 目录" Style="{StaticResource SetupLabel}" />
+                        <DockPanel>
+                            <ui:Button x:Name="SetupBrowse" DockPanel.Dock="Right" Margin="8,0,0,0"
+                                       MinHeight="{StaticResource ControlHeight}" Content="浏览"
+                                       Icon="{ui:SymbolIcon Folder24}" AutomationProperties.Name="浏览本机 OAS 目录"
+                                       Click="Browse_Click" TabIndex="3" />
+                            <ui:TextBox x:Name="SetupDirectory" MinHeight="{StaticResource ControlHeight}"
+                                        FontFamily="{StaticResource AppFontFamily}" HorizontalAlignment="Stretch"
+                                        PlaceholderText="选择包含 server.py 的文件夹" AutomationProperties.Name="本机 OAS 目录"
+                                        ClearButtonEnabled="False" TabIndex="2" />
+                        </DockPanel>
+                    </StackPanel>
+                    <TextBlock Text="后端地址（含端口）" Style="{StaticResource SetupLabel}" />
+                    <ui:TextBox x:Name="SetupAddress" MinHeight="{StaticResource ControlHeight}"
+                                FontFamily="{StaticResource AppFontFamily}" HorizontalAlignment="Stretch"
+                                PlaceholderText="http://127.0.0.1:22288" AutomationProperties.Name="后端地址（含端口）"
+                                ClearButtonEnabled="False" TabIndex="4" />
+
+                    <Border BorderBrush="{DynamicResource OasBorderBrush}" BorderThickness="0,1,0,0"
+                            Margin="0,16,0,0" Padding="0,16,0,0">
+                        <DockPanel>
+                            <ui:SymbolIcon Symbol="Info24" FontSize="18" Margin="0,1,10,0" VerticalAlignment="Top"
+                                           Foreground="{DynamicResource OasAccentBrush}" />
+                            <Grid>
+                                <StackPanel x:Name="LocalNotice">
+                                    <TextBlock Style="{StaticResource OasBody}" TextWrapping="Wrap"
+                                               Foreground="{DynamicResource OasTextPrimaryBrush}"
+                                               Text="点击「启动并连接」即同意运行所选目录下的 server.py。今后打开 OASX 时，若后端未运行，OASX 会自动启动它。" />
+                                    <TextBlock Style="{StaticResource SetupNote}" Margin="0,8,0,0"
+                                               Text="仅当 OASX 确认后端是本次新启动的、且没有配对记录时，才会自动配对。已在运行或曾撤销配对的后端需手动确认。" />
+                                </StackPanel>
+                                <TextBlock x:Name="ExistingNotice" Style="{StaticResource SetupNote}" Visibility="Collapsed"
+                                           Text="OASX 不会启动任何程序，也不会自动配对。下一步请到「设置」中手动配对。" />
+                            </Grid>
+                        </DockPanel>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <TextBlock x:Name="SetupError" Visibility="Collapsed" Margin="0,12,0,0" TextWrapping="Wrap"
+                       Style="{StaticResource OasBody}" Foreground="{DynamicResource OasDangerBrush}"
+                       AutomationProperties.LiveSetting="Assertive" />
+            <Grid Margin="0,16,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <ui:Button x:Name="SetupSkip" Content="稍后设置" MinWidth="100" MinHeight="{StaticResource ControlHeight}"
+                           AutomationProperties.HelpText="仅打开设置，不启动后端，也不授权配对。"
+                           Click="Skip_Click" TabIndex="5" />
+                <TextBlock x:Name="SkipNote" Grid.Column="1" Style="{StaticResource SetupNote}" VerticalAlignment="Center"
+                           Text="仅打开设置，不启动后端，也不授权配对。" />
+                <ui:Button x:Name="SetupContinue" Grid.Column="2" Appearance="Primary"
+                           MinWidth="140" MinHeight="{StaticResource ControlHeight}"
+                           Click="Continue_Click" TabIndex="6" />
+            </Grid>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

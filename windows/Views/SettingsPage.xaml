@@ -6,7 +6,11 @@
     <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="{StaticResource PagePadding}">
         <StackPanel MaxWidth="860" HorizontalAlignment="Stretch">
 
-            <TextBlock Text="设置" FontSize="28" FontWeight="SemiBold" Margin="0,0,0,16" />
+            <DockPanel Margin="0,0,0,16">
+                <ui:Button x:Name="SetupGuideButton" DockPanel.Dock="Right" Content="连接引导"
+                           Margin="0,0,16,0" VerticalAlignment="Center" Click="SetupGuide_Click" />
+                <TextBlock Text="设置" FontSize="28" FontWeight="SemiBold" />
+            </DockPanel>
 
             <!-- ============ OAS 后端 ============ -->
             <TextBlock Text="OAS 后端" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,6" />
@@ -30,7 +34,7 @@
                         </StackPanel>
                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                             <ui:TextBox x:Name="BackendBox" MinWidth="220" MinHeight="32" Margin="0,0,8,0" />
-                            <ui:Button Content="保存" MinWidth="72" MinHeight="32"
+                            <ui:Button x:Name="SaveBackendButton" Content="保存" MinWidth="72" MinHeight="32"
                                        Appearance="{x:Static ui:ControlAppearance.Primary}"
                                        Click="SaveBackend_Click" />
                         </StackPanel>
@@ -43,7 +47,7 @@
                         <TextBlock x:Name="BackendStatusText" Text="未检测" FontSize="12"
                                    VerticalAlignment="Center" Margin="7,0,16,0"
                                    Foreground="{DynamicResource OasTextSecondaryBrush}" />
-                        <ui:Button Content="测试连接" MinWidth="88" MinHeight="30" Click="TestBackend_Click" />
+                        <ui:Button x:Name="TestConnectionButton" Content="测试连接" MinWidth="88" MinHeight="30" Click="TestBackend_Click" />
                         <ui:Button Content="导出诊断包" MinWidth="104" MinHeight="30" Margin="8,0,0,0"
                                    Click="ExportDiagnostic_Click"
                                    ToolTip="调用 /home/export_diagnostic 生成诊断 zip" />
@@ -51,12 +55,48 @@
                                    Click="StopBackend_Click"
                                    ToolTip="调用 /home/kill_server（后端停止后需手动或自动拉起）" />
                     </StackPanel>
+                    <WrapPanel Margin="0,8,0,0">
+                        <ui:Button x:Name="LocalPairButton" Content="本机一键配对" Margin="0,4,8,0"
+                                   Appearance="Primary" Click="LocalPair_Click" />
+                        <ui:Button x:Name="ManualPairButton" Content="其他方式" Margin="0,4,8,0" Click="ManualPair_Click" />
+                        <ui:TextBox x:Name="PairCodeBox" MinWidth="130" MinHeight="32" MaxLength="8"
+                                    AutomationProperties.Name="配对码" PlaceholderText="8 位配对码" Margin="0,4,8,0" />
+                        <ui:Button x:Name="PairButton" Content="配对" MinWidth="64" MinHeight="32" Margin="0,4,8,0"
+                                   Appearance="Primary" Click="Pair_Click" />
+                        <ui:Button x:Name="GenerateCodeButton" Content="添加其他设备" Margin="0,4,8,0"
+                                   ToolTip="生成一次性配对码，原配对码将失效" Click="GenerateCode_Click" />
+                        <ui:Button x:Name="ManageAuthButton" Content="管理授权" Margin="0,4,0,0" Click="ManageAuth_Click" />
+                    </WrapPanel>
+                    <TextBlock x:Name="PairStatusText" FontSize="12" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"
+                               Margin="0,8,0,0" Foreground="{DynamicResource OasTextSecondaryBrush}" />
+                    <TextBlock x:Name="GeneratedCodeText" Visibility="Collapsed" TextWrapping="Wrap"
+                               Margin="0,8,0,0" FontSize="15" FontWeight="SemiBold" />
+                    <Border x:Name="ManageAuthPanel" Visibility="Collapsed" Padding="14,12" Margin="0,12,0,0"
+                            Background="{DynamicResource OasSurfaceSecondaryBrush}" CornerRadius="{StaticResource RadiusControl}">
+                        <StackPanel>
+                            <TextBlock x:Name="AuthDetailsText" Style="{StaticResource OasBody}" TextWrapping="Wrap" />
+                            <TextBlock Margin="0,6,0,0" Style="{StaticResource OasCaption}" TextWrapping="Wrap"
+                                       Text="轮换或撤销会使此客户端的历史凭据一并失效，不影响其他设备。" />
+                            <WrapPanel x:Name="ManageActions" Margin="0,10,0,0">
+                                <ui:Button x:Name="RotateTokenButton" Content="轮换凭据" Margin="0,0,8,0" Click="RotateToken_Click" />
+                                <ui:Button x:Name="RevokeTokenButton" Content="撤销配对" Click="RevokeToken_Click" />
+                            </WrapPanel>
+                            <StackPanel x:Name="RevokeConfirmation" Visibility="Collapsed" Margin="0,10,0,0">
+                                <TextBlock Text="撤销后需要手动重新配对。确定撤销吗？" TextWrapping="Wrap"
+                                           Foreground="{DynamicResource OasDangerBrush}" />
+                                <WrapPanel Margin="0,8,0,0">
+                                    <ui:Button x:Name="CancelRevokeButton" Content="取消" Click="CancelRevoke_Click" Margin="0,0,8,0" />
+                                    <ui:Button x:Name="ConfirmRevokeButton" Content="确认撤销" Appearance="Danger" Click="ConfirmRevoke_Click" />
+                                </WrapPanel>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
             </Border>
 
             <!-- ============ 通知 ============ -->
             <TextBlock Text="通知" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,6" />
-            <Border CornerRadius="6" Padding="16" Margin="0,0,0,20"
+            <Border x:Name="NotifySection" IsEnabled="False" CornerRadius="6" Padding="16" Margin="0,0,0,20"
                     Background="{DynamicResource OasSurfaceBrush}"
                     BorderBrush="{DynamicResource OasBorderBrush}" BorderThickness="1">
                 <StackPanel>
@@ -96,7 +136,7 @@
                                   Margin="0,0,0,8" SelectionChanged="NotifyProvider_Changed" />
                         <StackPanel x:Name="NotifyFieldsPanel" Grid.Row="2" Grid.Column="0"
                                     Grid.ColumnSpan="2" Margin="0,0,0,8" />
-</Grid>
+                    </Grid>
                     <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
                         <ui:Button x:Name="NotifyTestButton" Content="发送测试通知"
                                    Appearance="Primary" Click="NotifyTest_Click" />
@@ -109,7 +149,7 @@
 
             <!-- ============ 绘卷进度提醒 ============ -->
             <TextBlock Text="绘卷进度提醒" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,6" />
-            <Border CornerRadius="6" Padding="16" Margin="0,0,0,20"
+            <Border x:Name="AlertSection" IsEnabled="False" CornerRadius="6" Padding="16" Margin="0,0,0,20"
                     Background="{DynamicResource LayerFillColorDefaultBrush}"
                     BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
                     BorderThickness="1">
@@ -265,7 +305,7 @@
                                        VerticalAlignment="Center" Margin="0,0,14,0" />
                         <StackPanel Grid.Column="1" VerticalAlignment="Center">
                             <TextBlock Text="启动时自动拉起后端" FontSize="14" />
-                            <TextBlock Text="OASX 启动时若后端未运行，自动执行 server.py" FontSize="12"
+                            <TextBlock Text="本机后端未运行时自动启动。首次联动请按连接引导确认。" FontSize="12" TextWrapping="Wrap"
                                        Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                         </StackPanel>
                         <ui:ToggleSwitch Grid.Column="2" x:Name="AutoStartBackendToggle"

@@ -67,25 +67,30 @@ public partial class App : Application
         ThemeService.WatchSystem();
         ThemeService.Apply();
 
-        // 启动链：先确保后端就绪，**再**加载账号上下文。
-        // 早期两行都是 fire-and-forget 并发发出——后端还在启动时账号已加载完，
-        // 结果账号列表为空且不再重试（发布版首次启动必现）。
-        _ = StartServicesAsync();
-
+        if (!OasSettings.NeedsSetup && !OasSettings.SetupDeferred) _ = BeginConnection();
     }
 
-    /// <summary>启动序列：后端就绪 → 账号上下文就绪。</summary>
-    private static async Task StartServicesAsync()
+    internal static Task BackendStartup { get; private set; } = Task.CompletedTask;
+
+    internal static async Task<OasBackendLauncher.LaunchResult> BeginConnection(
+        Task<OasBackendLauncher.LaunchResult>? firstLink = null)
     {
-        try
-        {
-            await OasBackendLauncher.EnsureRunningAsync();
-        }
-        catch
-        {
-            // 后端启动失败不阻塞 UI；账号加载会记录错误
-        }
-        await GlobalAccountContext.Instance.LoadAccountsAsync();
+        // 账号加载也要等 BackendStartup，不能把它纳入同一个任务。
+        var startup = PrepareConnectionAsync(firstLink);
+        BackendStartup = startup;
+        var result = await startup;
+        if (result.Error == null) _ = GlobalAccountContext.Instance.LoadAccountsAsync();
+        return result;
+    }
+
+    private static async Task<OasBackendLauncher.LaunchResult> PrepareConnectionAsync(
+        Task<OasBackendLauncher.LaunchResult>? firstLink)
+    {
+        var result = new OasBackendLauncher.LaunchResult();
+        if (firstLink == null) await OasBackendLauncher.EnsureRunningAsync();
+        else result = await firstLink;
+        if (result.Error == null) await OasAuthApi.RecoverPendingRotationAsync();
+        return result;
     }
 
     /// <summary>把持久化的主题应用到全局（设置页切换时也会调用）。</summary>

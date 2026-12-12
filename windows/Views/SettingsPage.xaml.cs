@@ -26,10 +26,24 @@ public partial class SettingsPage : UserControl
     public SettingsPage()
     {
         InitializeComponent();
-        Loaded += (_, _) =>
+        _codeExpiry.Tick += (_, _) =>
         {
-            _ = LoadNotifyAsync();
-            _ = LoadAlertAsync();
+            HideGeneratedCode();
+            ShowAuthState();
+        };
+        Loaded += async (_, _) =>
+        {
+            RefreshAuthState();
+            ClearProtectedSettings();
+            if (OasSettings.SetupDeferred) return;
+            NotifyStatusText.Text = AlertStatusText.Text = App.BackendStartup.IsCompleted ? "验证中…" : "等待后端启动…";
+            await VerifyConnectionAsync(false);
+        };
+        Unloaded += (_, _) =>
+        {
+            ClearPairCode();
+            _probeVersion++;
+            ClearProtectedSettings();
         };
 
         BackendBox.Text = OasSettings.BackendAddress;
@@ -55,10 +69,9 @@ public partial class SettingsPage : UserControl
         AutoStartBackendToggle.IsChecked = OasBackendLauncher.Enabled;
         OasWorkDirBox.Text = OasBackendLauncher.WorkDir;
         VersionText.Text = $"v{Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "??"}";
+        RefreshAuthState();
         _initializing = false;
     }
-
-    // ==================== OAS 后端 ====================
 
     // ==================== 通知（onepush）====================
 
@@ -67,48 +80,68 @@ public partial class SettingsPage : UserControl
     private bool _loadingNotify;
     private readonly Dictionary<string, string> _paramValues = [];
 
-    private async Task LoadNotifyAsync()
+    private int _settingsVersion;
+
+    private void ClearProtectedSettings()
+    {
+        _settingsVersion++;
+        _loadingNotify = _loadingAlert = true;
+        NotifySection.IsEnabled = AlertSection.IsEnabled = false;
+        _paramValues.Clear();
+        _providers = null;
+        _currentProvider = null;
+        NotifyFieldsPanel.Children.Clear();
+        NotifyProviderBox.Items.Clear();
+        ManualCardBox.SelectedIndex = -1;
+        NotifyEnableSwitch.IsChecked = AlertEnableToggle.IsChecked = false;
+        AlertThresholdBox.Clear();
+        AlertIntervalBox.Clear();
+        NotifyStatusText.Text = AlertStatusText.Text = "请先配对";
+        _loadingNotify = _loadingAlert = false;
+    }
+
+    private void ReloadProtectedSettings()
+    {
+        ClearProtectedSettings();
+        if (!IsLoaded) return;
+        NotifyStatusText.Text = AlertStatusText.Text = "加载中…";
+        _ = LoadNotifyAsync(_settingsVersion);
+        _ = LoadAlertAsync(_settingsVersion);
+    }
+
+    private async Task LoadNotifyAsync(int version)
     {
         _loadingNotify = true;
         try
         {
             var providers = await OasNotifyApi.GetProvidersAsync();
-            if (providers is null)
+            if (version != _settingsVersion) return;
+            var cfg = await OasNotifyApi.GetConfigAsync();
+            if (version != _settingsVersion) return;
+            if (providers is null || cfg is null)
             {
-                NotifyStatusText.Text = "渠道列表加载失败";
+                NotifyStatusText.Text = "通知配置读取失败";
                 return;
             }
             _providers = providers;
-            NotifyProviderBox.Items.Clear();
             NotifyProviderBox.Items.Add(_MakeItem("null", "关闭"));
             foreach (var name in providers.Keys.OrderBy(x => x))
-            {
                 NotifyProviderBox.Items.Add(_MakeItem(name, name));
-            }
-            var cfg = await OasNotifyApi.GetConfigAsync();
-            if (cfg is not null)
-            {
-                NotifyEnableSwitch.IsChecked = cfg.Enable;
-                _SelectProvider(cfg.Provider);
-                foreach (var pair in cfg.Params)
-                {
-                    _paramValues[pair.Key] = pair.Value;
-                }
-                _RefreshParamFields();
-                _SelectManualCard(cfg.ManualCardType);
-            }
-            else
-            {
-                _SelectProvider("null");
-            }
+            NotifyEnableSwitch.IsChecked = cfg.Enable;
+            _SelectProvider(cfg.Provider);
+            foreach (var pair in cfg.Params) _paramValues[pair.Key] = pair.Value;
+            _RefreshParamFields();
+            _SelectManualCard(cfg.ManualCardType);
+            NotifyStatusText.Text = "";
+            NotifySection.IsEnabled = true;
         }
         catch (Exception ex)
         {
-            NotifyStatusText.Text = $"加载失败：{ex.Message}";
+            if (version == _settingsVersion) NotifyStatusText.Text = RequestError(ex, "通知配置读取失败");
         }
         finally
         {
-            _loadingNotify = false;
+            if (version == _settingsVersion) _loadingNotify = false;
         }
     }
 
@@ -268,27 +301,31 @@ public partial class SettingsPage : UserControl
 
     private bool _loadingAlert;
 
-    /// <summary>读绘卷提醒配置回填 UI（后端未重启时如实报错）。</summary>
-    private async Task LoadAlertAsync()
+    private async Task LoadAlertAsync(int version)
     {
         _loadingAlert = true;
         try
         {
             var cfg = await OasNotifyApi.GetAlertConfigAsync();
-            if (cfg is not null)
+            if (version != _settingsVersion) return;
+            if (cfg is not { Success: true })
             {
-                AlertEnableToggle.IsChecked = cfg.Enabled;
-                AlertThresholdBox.Text = cfg.Threshold.ToString();
-                AlertIntervalBox.Text = Math.Max(1, cfg.IntervalSeconds / 60).ToString();
+                AlertStatusText.Text = "提醒配置读取失败";
+                return;
             }
+            AlertEnableToggle.IsChecked = cfg.Enabled;
+            AlertThresholdBox.Text = cfg.Threshold.ToString();
+            AlertIntervalBox.Text = Math.Max(1, cfg.IntervalSeconds / 60).ToString();
+            AlertStatusText.Text = "";
+            AlertSection.IsEnabled = true;
         }
-        catch
+        catch (Exception ex)
         {
-            AlertStatusText.Text = "提醒配置读取失败（请确认后端已更新重启）";
+            if (version == _settingsVersion) AlertStatusText.Text = RequestError(ex, "提醒配置读取失败");
         }
         finally
         {
-            _loadingAlert = false;
+            if (version == _settingsVersion) _loadingAlert = false;
         }
     }
 
@@ -355,28 +392,44 @@ public partial class SettingsPage : UserControl
             return;
         }
         addr = uri.GetLeftPart(UriPartial.Authority) + uri.PathAndQuery.TrimEnd('/');
-        OasSettings.BackendAddress = addr;
+        var changed = addr != OasSettings.BackendAddress || OasSettings.SetupDeferred;
+        var mode = OasSettings.SetupDeferred ? "existing" : OasSettings.Get("onboarding", "existing");
+        if (!OasSettings.TrySet(("backendAddress", addr), ("onboarding", mode)))
+        {
+            SetConnectionStatus("无法保存地址", false);
+            return;
+        }
         BackendBox.Text = addr;
+        _probeVersion++;
+        SetConnectionStatus("地址已保存");
+        if (!changed) return;
+        ClearPairCode();
         OasApi.Reset();
-        BackendStatusText.Text = "地址已保存";
+        RefreshAuthState();
+        var accounts = GlobalAccountContext.Instance;
+        accounts.ResetForAuthChange();
+        ClearProtectedSettings();
+        if (IsLoaded) _ = RefreshBackendAsync();
     }
 
-    // ==================== 后端操作（真实端点） ====================
+    private async Task RefreshBackendAsync()
+    {
+        var version = _settingsVersion;
+        await OasAuthApi.RecoverPendingRotationAsync();
+        if (!IsLoaded || version != _settingsVersion) return;
+        _ = GlobalAccountContext.Instance.LoadAccountsAsync();
+        await VerifyConnectionAsync(false);
+    }
 
     private async void TestBackend_Click(object sender, RoutedEventArgs e)
     {
-        BackendStatusText.Text = "检测中…";
-        try
+        if (_authBusy) return;
+        if (OasSettings.SetupDeferred || BackendBox.Text.Trim() != OasSettings.BackendAddress)
         {
-            _ = await OasApi.GetConfigListAsync();
-            BackendDot.Fill = new SolidColorBrush(Color.FromRgb(0x16, 0xA3, 0x4A));
-            BackendStatusText.Text = "连接正常";
+            SetConnectionStatus("请先保存地址");
+            return;
         }
-        catch
-        {
-            BackendDot.Fill = new SolidColorBrush(Color.FromRgb(0xDC, 0x45, 0x45));
-            BackendStatusText.Text = "不可达";
-        }
+        await VerifyConnectionAsync(true);
     }
 
     /// <summary>导出诊断包：GET /home/export_diagnostic → 打开产物所在目录。</summary>
@@ -413,7 +466,7 @@ public partial class SettingsPage : UserControl
         }
     }
 
-    /// <summary>停止后端：GET /home/kill_server（需确认）。</summary>
+    /// <summary>停止后端：POST /home/kill_server（需确认）。</summary>
     private async void StopBackend_Click(object sender, RoutedEventArgs e)
     {
         var host = (Window.GetWindow(this) as MainWindow)?.DialogHost;
@@ -438,7 +491,7 @@ public partial class SettingsPage : UserControl
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-            await OasApi.Http.GetAsync("/home/kill_server", cts.Token);
+            await OasApi.StopServerAsync(cts.Token);
             BackendStatusText.Text = "已发送停止指令";
             BackendDot.Fill = new SolidColorBrush(Color.FromRgb(0x8A, 0x8A, 0x8A));
         }
@@ -499,21 +552,6 @@ public partial class SettingsPage : UserControl
 
     private static string RunKeyPath =>
         @"Software\Microsoft\Windows\CurrentVersion\Run";
-
-    private void AutoStartBackend_Toggled(object sender, RoutedEventArgs e)
-    {
-        if (_initializing) return;
-        OasSettings.Set("autoStartBackend",
-            AutoStartBackendToggle.IsChecked == true ? "true" : "false");
-    }
-
-    private void SaveWorkDir_Click(object sender, RoutedEventArgs e)
-    {
-        var dir = OasWorkDirBox.Text.Trim();
-        if (string.IsNullOrEmpty(dir)) return;
-        OasSettings.Set("oasWorkDir", dir);
-        OasWorkDirBox.Text = dir;
-    }
 
     private static bool IsStartupRegistered()
     {

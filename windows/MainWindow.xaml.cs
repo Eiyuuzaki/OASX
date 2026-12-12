@@ -92,7 +92,8 @@ public partial class MainWindow : FluentWindow
                     "关于" or "about" => typeof(AboutPage),
                     _ => typeof(DashboardPage),
                 };
-            RootNavigation.Navigate(target);
+            if (OasSettings.NeedsSetup) ShowFirstRun(target);
+            else RootNavigation.Navigate(OasSettings.SetupDeferred ? typeof(SettingsPage) : target);
         };
 
         RestoreWindowBounds();
@@ -265,6 +266,7 @@ public partial class MainWindow : FluentWindow
     private void Window_PreviewKeyDown(object sender,
         System.Windows.Input.KeyEventArgs e)
     {
+        if (FirstRunHost.IsVisible) return;
         var ctrl = System.Windows.Input.Keyboard.Modifiers
                    == System.Windows.Input.ModifierKeys.Control;
         if (e.Key == System.Windows.Input.Key.F5 && !ctrl)
@@ -413,12 +415,8 @@ public partial class MainWindow : FluentWindow
             {
                 try
                 {
-                    using var http = new System.Net.Http.HttpClient
-                    {
-                        BaseAddress = new Uri(OasSettings.BackendAddress),
-                        Timeout = TimeSpan.FromSeconds(3),
-                    };
-                    await http.GetAsync("/home/kill_server");
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    await OasApi.StopServerAsync(cts.Token);
                 }
                 catch
                 {

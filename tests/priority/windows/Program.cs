@@ -56,6 +56,10 @@ internal static class Program
             {
                 await AccountTests.Run();
                 await ResourceTests.Run();
+                await NetworkTests.Run();
+                await AuthTests.Run();
+                await RotationRecoveryTests.Run();
+                await RedirectTests.Run();
                 Console.WriteLine($"通过 {_checks} 个断言，证据目录：{Output}");
             }
             catch (Exception ex)
@@ -97,11 +101,9 @@ internal static class Program
     internal static void Inject(HttpMessageHandler handler)
     {
         OasApi.Reset();
-        Field(typeof(OasApi), "_http", true).SetValue(null, new HttpClient(handler)
-        {
-            BaseAddress = new Uri(OasSettings.BackendAddress),
-            Timeout = TimeSpan.FromSeconds(5),
-        });
+        var factory = typeof(OasApi).GetMethod("CreateClient", StaticPrivate)!;
+        var client = (HttpClient)factory.Invoke(null, [TimeSpan.FromSeconds(5), handler])!;
+        Field(typeof(OasApi), "_http", true).SetValue(null, client);
     }
 
     internal static async Task Until(Func<bool> ready, string label)
