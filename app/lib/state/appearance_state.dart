@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:oasx/l10n/l10n.dart';
+import 'package:oasx/logs/app_log.dart';
 import 'package:oasx/store/store.dart';
 import 'package:oasx/themes/accent.dart';
 import 'package:oasx/themes/appearance_preferences.dart';
@@ -109,19 +110,33 @@ class AppearanceController extends Notifier<AppearanceSettings> {
 
   @override
   AppearanceSettings build() {
+    final log = ref.read(appLogProvider);
     final restored = persist(
       ref.watch(jsonSqlStorageProvider),
       key: AppearancePreferences.appearance,
       encode: (settings) => jsonEncode(settings.toJson()),
-      decode: (encoded) =>
-          AppearanceSettings.fromJson(jsonDecode(encoded) as Object?),
+      decode: (encoded) {
+        try {
+          final settings = AppearanceSettings.fromJson(
+            jsonDecode(encoded) as Object?,
+          );
+          log.record(AppEvent.appearanceLoaded);
+          return settings;
+        } on FormatException catch (error, stack) {
+          log.record(AppEvent.appearanceReadFailed, error: error, stack: stack);
+          return const AppearanceSettings(loaded: true);
+        }
+      },
       options: const StorageOptions(destroyKey: AppearancePreferences.version),
     );
     // 没有可恢复的记录时 decode 不会执行，`loaded` 靠这里放行。
     if (restored.future case final future?) {
       unawaited(
         future.whenComplete(() {
-          if (ref.mounted) state = state.copyWith(loaded: true);
+          if (ref.mounted) {
+            if (!state.loaded) log.record(AppEvent.appearanceLoaded);
+            state = state.copyWith(loaded: true);
+          }
         }),
       );
     }
