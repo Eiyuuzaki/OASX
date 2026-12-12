@@ -252,6 +252,7 @@ class AppearancePage extends ConsumerWidget {
                 }
                 await FilePicker.saveFile(
                   fileName: '${id ?? 'default-glass'}.zip',
+                  allowedExtensions: ['zip'],
                   mimeType: 'application/zip',
                   bytes: bytes,
                 );

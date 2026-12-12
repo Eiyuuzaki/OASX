@@ -6,6 +6,10 @@ OASX 的主题模型、状态、主题库存储和渲染代码移植自 [dsh-go]
 
 dsh-go 移植代码沿用 [AGPL-3.0](docs/licenses/AGPL-3.0.txt)。带有 MIT 文件头的主题代码保留 `Copyright (c) 2026 CikeSeven` 及 MIT 许可。OASX 使用自己的品牌名称和页面布局。上游其他声明见 [dsh-go 的第三方声明](https://github.com/ccch1mneyyy/dsh-go/blob/main/THIRD_PARTY_NOTICES.md)。
 
+## dsh-go 日志脱敏
+
+`app/lib/logs/log_redaction.dart` 和相关测试移植自 [dsh-go](https://github.com/ccch1mneyyy/dsh-go) 的 diagnostics 代码（提交 `3b9fbbbb5`），沿用 [AGPL-3.0](docs/licenses/AGPL-3.0.txt)。其中凭据扫描器来自 DeepSeek Harness，Copyright (c) 2026 DeepSeek，适用下列 MIT 许可。OASX 去掉了 Flutter 渲染和显示遮挡逻辑。
+
 ## 字体及图标
 
 - `OasxIcons.ttf` 及 Dart 字形映射包含来自 Phosphor Icons 2.1.1 的图标轮廓。Copyright (c) 2023 Phosphor Icons。适用下列 MIT 许可。

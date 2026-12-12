@@ -67,7 +67,6 @@ dependencies:
   url_launcher: ^6.3.0 # 超链接
   chinese_font_library: ^1.2.0 # 桌面平台中文字体处理
   yaml: ^3.1.2 # yaml文件处理
-  logger: ^2.6.2 # 日志
   flutter_riverpod: ^3.5.0
   riverpod: 3.5.0
   auto_route: ^11.2.0
