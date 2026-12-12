@@ -6,6 +6,7 @@ windows/obj/
 
 # ---- Android (android/) 预留 ----
 android/.gradle/
+android/.kotlin/
 android/**/build/
 android/local.properties
 android/.idea/
