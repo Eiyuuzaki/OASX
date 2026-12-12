@@ -8,6 +8,8 @@
     <AssemblyName>oasx</AssemblyName>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode Condition="'$(ContinuousIntegrationBuild)' == 'true'">true</RestoreLockedMode>
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
 
