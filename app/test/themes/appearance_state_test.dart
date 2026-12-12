@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:oasx/logs/app_log.dart';
 import 'package:oasx/state/appearance_state.dart';
 import 'package:oasx/state/settings_state.dart';
 import 'package:oasx/store/store.dart';
 import 'package:oasx/themes/accent.dart';
+import 'package:oasx/themes/appearance_preferences.dart';
 import 'package:oasx/themes/theme_pack.dart';
 
 import '../store/support/storage_test_support.dart';
@@ -65,4 +67,55 @@ void main() {
     await pumpEventQueue();
     expect(second.read(settingsProvider).themeMode, ThemeMode.dark);
   });
+
+  test('restores appearance through storage and records the read', () async {
+    await database.store.write(
+      AppearancePreferences.appearance,
+      '{"presetId":"daiqing"}',
+      domain: AppearancePreferences.domain,
+      destroyKey: AppearancePreferences.version,
+    );
+    final lines = <String>[];
+    final c = ProviderContainer(
+      overrides: [
+        structuredStoreProvider.overrideWithValue(database.store),
+        appLogProvider.overrideWithValue(AppLog(console: lines.add)),
+      ],
+    );
+    addTearDown(c.dispose);
+    c.read(appearanceProvider);
+    await pumpEventQueue();
+
+    expect(c.read(appearanceProvider).presetId, 'daiqing');
+    expect(c.read(appearanceProvider).loaded, isTrue);
+    expect(lines.single, contains('appearanceLoaded'));
+  });
+
+  test(
+    'malformed stored appearance logs safely and finishes restoration',
+    () async {
+      const source = '{"value":"fixture-disallowed-plaintext",}';
+      await database.store.write(
+        AppearancePreferences.appearance,
+        source,
+        domain: AppearancePreferences.domain,
+        destroyKey: AppearancePreferences.version,
+      );
+      final lines = <String>[];
+      final c = ProviderContainer(
+        overrides: [
+          structuredStoreProvider.overrideWithValue(database.store),
+          appLogProvider.overrideWithValue(AppLog(console: lines.add)),
+        ],
+      );
+      addTearDown(c.dispose);
+      c.read(appearanceProvider);
+      await pumpEventQueue();
+
+      expect(c.read(appearanceProvider).loaded, isTrue);
+      expect(c.read(appearanceProvider).presetId, 'mist');
+      expect(lines.single, contains('appearanceReadFailed'));
+      expect(lines.single, isNot(contains('fixture-disallowed-plaintext')));
+    },
+  );
 }
