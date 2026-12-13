@@ -19,7 +19,9 @@ object AuthStore {
         val prefs = Prefs.get()
         prefs.getString(ClientIdKey, null)?.takeIf { it.isNotBlank() }?.let { return@synchronized it }
         val created = UUID.randomUUID().toString()
-        prefs.edit().putString(ClientIdKey, created).apply()
+        // commit() 同步落盘：client_id 是服务端授权身份，apply() 异步写盘
+        // 时进程被杀会换新 ID，后端残留孤儿授权。
+        prefs.edit().putString(ClientIdKey, created).commit()
         created
     }
 

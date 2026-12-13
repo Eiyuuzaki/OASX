@@ -54,8 +54,11 @@ fun HuijuanPage(onBack: () -> Unit) {
         error = null
         try {
             board = withContext(Dispatchers.IO) { HuijuanApi.board(acc.config) }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
-            if (!hasStale) error = e.message?.take(120)
+            // stale 模式下失败不能无声：用户看到的旧值必须配上失败原因
+            error = e.message?.take(120)
         }
         loading = false
         refreshing = false
@@ -82,11 +85,11 @@ fun HuijuanPage(onBack: () -> Unit) {
         val bb = board
         if (bb != null && bb.success && HuijuanApi.isActive(bb)) {
             Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                summaryCard("已投", fmt(bb.selfTotal),
+                SummaryCard("已投", fmt(bb.selfTotal),
                     com.oas.oasx.mobile.ui.components.OasCardTone.Primary, Modifier.weight(1f))
-                summaryCard("剩余", fmt(bb.remainScore),
+                SummaryCard("剩余", fmt(bb.remainScore),
                     com.oas.oasx.mobile.ui.components.OasCardTone.Tertiary, Modifier.weight(1f))
-                summaryCard("总拥有", fmt(bb.totalOwned),
+                SummaryCard("总拥有", fmt(bb.totalOwned),
                     com.oas.oasx.mobile.ui.components.OasCardTone.Secondary, Modifier.weight(1f))
             }
         }
@@ -142,7 +145,7 @@ fun HuijuanPage(onBack: () -> Unit) {
 
 /// 汇总小卡：标签 + 大数值（容器色区分 已投/剩余/总拥有）
 @Composable
-private fun summaryCard(
+private fun SummaryCard(
     label: String,
     value: String,
     tone: com.oas.oasx.mobile.ui.components.OasCardTone,

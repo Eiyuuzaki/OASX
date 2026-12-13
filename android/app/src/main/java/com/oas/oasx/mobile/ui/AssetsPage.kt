@@ -71,8 +71,8 @@ fun AssetsPage(backend: String) {
     var collecting by remember(acctKey) { mutableStateOf<Boolean?>(null) }
     var collectMsg by remember(acctKey) { mutableStateOf("") }
     var collectBusy by remember(acctKey) { mutableStateOf(false) }
-    // 点行看趋势：展开该资源的近 30 天折线
-    var chartFor by remember { mutableStateOf<String?>(null) }
+    // 点行看趋势：展开该资源的近 30 天折线（切账号即收起——趋势属于账号）
+    var chartFor by remember(acctKey) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(acctKey, backend) {
         val acc = account ?: return@LaunchedEffect
