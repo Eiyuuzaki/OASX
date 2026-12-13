@@ -165,6 +165,10 @@ internal sealed class FakeBackend(Func<HttpRequestMessage, CancellationToken, Ta
             Writes++;
             throw new InvalidOperationException("测试后端拒绝所有写端点");
         }
+        // /resource/accounts 是新版聚合端点：各测试的响应路由都按旧端点
+        // 写的，这里统一模拟"旧后端没有该端点"（501），让账号加载走回退路径。
+        if (request.RequestUri.AbsolutePath == "/resource/accounts")
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotImplemented));
         return respond(request, token);
     }
 

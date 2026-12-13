@@ -13,10 +13,18 @@ namespace OASX.Services;
 public sealed record AccountEntry(
     string Config, string RoleKey, string Name, int Level,
     string ServerName, string ShortId, List<string> Dates,
-    string LatestDate = "")
+    string LatestDate = "", List<string>? Configs = null)
 {
     /// <summary>展示名：角色 Lv 等级 · 区服（调度器作次要信息由 UI 决定是否带出）。</summary>
     public string DisplayName => $"{Name} Lv{Level} · {ServerName}";
+
+    /// <summary>该角色数据出现过的全部目录（含采集器的 "device"）。</summary>
+    public IReadOnlyList<string> SourceConfigs => Configs ?? [Config];
+
+    /// <summary>第一个真实调度器（排除 "device" 这类非 config 目录）——
+    /// 启停/棋盘等按调度器操作的场景用。</summary>
+    public string PrimaryScheduler =>
+        SourceConfigs.FirstOrDefault(c => c != "device") ?? Config;
 }
 
 /// <summary>
@@ -232,6 +240,35 @@ public sealed class GlobalAccountContext
 
     private async Task<(List<AccountEntry>? Accounts, string? Error)> LoadAccountsCoreAsync(Task flight)
     {
+        // 冷启动纪律：后端就绪前不发任何请求（StartupOrdering 断言）。
+        await App.BackendStartup;
+        if (_loadTask != flight) return (null, null);
+
+        // 账号枚举走聚合端点（含采集器的 device 目录）：采集按设备挂载后
+        // 采样可能落在非 config 目录，按调度器枚举会漏掉今天的数据
+        // （绘卷徽标消失的最后一环）。旧端点仍按调度器枚举，作为聚合
+        // 端点不可用（旧后端）时的回退。
+        OasResourceApi.AccountsResponse? aggregated = null;
+        try
+        {
+            aggregated = await OasResourceApi.GetAccountsAsync();
+        }
+        catch (Exception ex) when (!IsAuthFailure(ex))
+        {
+            // 聚合端点不可用（旧后端）：走逐调度器回退
+        }
+        if (_loadTask != flight) return (null, null);
+
+        if (aggregated is not null)
+        {
+            var aggregatedAccounts = aggregated.Accounts.Select(a => new AccountEntry(
+                a.ConfigName, a.RoleKey, a.Role.Name, a.Role.Level,
+                a.Role.ServerName, a.Role.ShortId, a.Dates ?? [],
+                a.Dates.FirstOrDefault() ?? "", a.Configs ?? [])).ToList();
+            return (aggregatedAccounts, null);
+        }
+
+        // 回退：逐调度器枚举 + 按身份合并 Dates
         var configs = await LoadConfigsWithRetryAsync(flight);
         if (_loadTask != flight) return (null, null);
         var results = await Task.WhenAll(configs.Select(async config =>

@@ -75,8 +75,12 @@ internal static class ResourceTests
         release.SetResult();
         await initial;
         await Task.Delay(40);
-        Check(Control<ComboBox>(page, "AccountSelector").ItemsSource is null &&
-            backend.Requests == 2, "初始化未完成就离页不会重新绑定或渲染");
+        // 聚合端点（/resource/accounts）直接返回空列表：一轮只有 1 个请求
+        var combo = Control<ComboBox>(page, "AccountSelector");
+        // 聚合端点被 FakeBackend 模拟为 501（旧后端）→ 回退：accounts +
+        // config_list + roles = 3 个请求
+        Check(combo.ItemsSource is null && backend.Requests == 3,
+            $"初始化未完成就离页不会重新绑定或渲染 (ItemsSource={combo.ItemsSource?.GetType().Name ?? "null"} Requests={backend.Requests} Paths={string.Join(",", backend.Paths)})");
         var callbacks = (Delegate?)Field(typeof(GlobalAccountContext), "AccountsLoaded").GetValue(ctx);
         Check(callbacks is null || callbacks.GetInvocationList().All(d => !ReferenceEquals(d.Target, page)),
             "离页已解除全局账号完成事件订阅");
@@ -84,10 +88,10 @@ internal static class ResourceTests
         await Until(() => Control<System.Windows.Controls.Button>(page, "ReloadAccountsButton").Visibility ==
             Visibility.Visible, "空初始化后重新入页");
         await Task.Delay(40);
-        Check(backend.Requests == 2, "已完成的空加载不会因重新入页自动再请求");
+        Check(backend.Requests == 3, "已完成的空加载不会因重新入页自动再请求");
         Call(page, "ReloadAccounts_Click", page, new RoutedEventArgs());
-        await Until(() => backend.Requests == 4, "空态手动重新加载");
-        Check(backend.Requests == 4, "空态按钮只发起一轮显式重试");
+        await Until(() => backend.Requests == 6, "空态手动重新加载");
+        Check(backend.Requests == 6, "空态按钮只发起一轮显式重试");
         host.Close();
         await Task.Delay(40);
     }

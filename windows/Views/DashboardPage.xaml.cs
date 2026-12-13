@@ -440,7 +440,7 @@ public partial class DashboardPage : UserControl
         OasHuijuanApi.HuijuanBoard? boardMaybe = null;
         try
         {
-            boardMaybe = await OasHuijuanApi.GetBoardAsync(entry.Config);
+            boardMaybe = await OasHuijuanApi.GetBoardAsync(entry.PrimaryScheduler);
         }
         catch (HttpRequestException ex) when (GlobalAccountContext.IsAuthFailure(ex))
         {
@@ -867,9 +867,10 @@ public partial class DashboardPage : UserControl
     // ==================== 操作（仅真实端点） ====================
 
     /// <summary>启停按钮的目标调度器：跟随对象（粘性目标或正在运行的），
-    /// 未绑定时回退账号 canonical。抽出以便直接单测。</summary>
+    /// 未绑定时回退账号的第一个真实调度器（排除 "device" 这类采集目录——
+    /// 对它 POST start 会让后端创建一个假调度器）。抽出以便直接单测。</summary>
     private static string StartStopTarget(SchedulerFollower follower, AccountEntry entry) =>
-        follower.ActiveConfig.Length > 0 ? follower.ActiveConfig : entry.Config;
+        follower.ActiveConfig.Length > 0 ? follower.ActiveConfig : entry.PrimaryScheduler;
 
     private async void StartBtn_Click(object sender, RoutedEventArgs e)
     {

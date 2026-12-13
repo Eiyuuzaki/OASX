@@ -135,9 +135,10 @@ internal static class AuthTests
                 Control<TextBlock>(page, "NotifyStatusText").Text.Contains("配对") &&
                 Control<TextBlock>(page, "AlertStatusText").Text.Contains("配对"), "就绪后显示未配对");
             Check(backend.Paths.Count(p => p == "/config_list") == 2 &&
-                backend.Paths.All(p => p == "/config_list") && !Control<Border>(page, "NotifySection").IsEnabled &&
+                backend.Paths.All(p => p == "/config_list" || p == "/resource/accounts") &&
+                !Control<Border>(page, "NotifySection").IsEnabled &&
                 !Control<Border>(page, "AlertSection").IsEnabled && backend.Writes == 0,
-                "启动完成后先核验，未配对不加载受保护配置、不自动申请配对码");
+                "启动完成后先核验（聚合账号探测 401 即停），未配对不加载受保护配置、不自动申请配对码");
         }
         finally
         {

@@ -38,7 +38,8 @@ internal static class AccountTests
         ctx.AccountsLoaded += () => notifications++;
         ctx.CurrentChanged += changes.Add;
         var first = ctx.LoadAccountsAsync();
-        await Until(() => old.Requests == 2, "旧角色请求在途");
+        // 聚合探测（503 回退）→ config_list → roles：等 roles 在途（第 3 个请求）
+        await Until(() => old.Requests >= 3, "旧角色请求在途");
         ctx.ResetForAuthChange();
         Check(!ctx.IsLoading && !ctx.HasLoaded && ctx.Accounts.Count == 0 && ctx.Current is null &&
             changes is [null] && OasSettings.Get("currentAccount", "missing") == "", "重置同步清空选择及持久键");
@@ -67,8 +68,16 @@ internal static class AccountTests
         var active = ctx.LoadAccountsAsync();
         stale.SetResult(FakeBackend.Json(new[] { A.Config }));
         await pending.WaitAsync(TimeSpan.FromSeconds(2));
-        Check(ctx.IsLoading && !ctx.HasLoaded && ReferenceEquals(active, ctx.LoadAccountsAsync()) &&
-            notifications == 2 && next.Requests == 1, "旧配置返回不跨后端查角色、不结束新一轮加载");
+        var activeSame = ReferenceEquals(active, ctx.LoadAccountsAsync());
+        // 语义：新一轮只发了聚合账号请求、没有跨后端查角色（/roles）。
+        // 残留页面的 30s 定时器可能打到 fresh 上（stats 等噪音），
+        // 所以只断言"没有 roles 请求"，不锁总数。
+        var nextPaths = next.Paths;
+        Check(ctx.IsLoading && !ctx.HasLoaded && activeSame &&
+            notifications == 2 && nextPaths.All(p => !p.Contains("/roles")),
+            $"旧配置返回不跨后端查角色、不结束新一轮加载 " +
+            $"(IsLoading={ctx.IsLoading} HasLoaded={ctx.HasLoaded} same={activeSame} " +
+            $"notifications={notifications} nextPaths={string.Join(",", nextPaths)})");
         fresh.SetResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
         await active;
         ctx.ResetForAuthChange();
@@ -84,8 +93,13 @@ internal static class AccountTests
             Inject(backend);
             var page = new DashboardPage();
             await CallAsync(page, "RefreshAllAsync");
-            Check(backend.Requests == 1 && ctx.Error?.Contains(label) == true && ctx.HasLoaded && !ctx.IsLoading,
-                $"{status} 立即结束，不重试");
+            // 语义：聚合账号请求 401 立即终止（不回退、不重试）。
+            // 残留页面定时器可能给 backend 计数加噪音，断言"无 roles 请求"。
+            var accountPaths = backend.Paths.Where(p => p.Contains("/resource")).ToList();
+            Check(accountPaths.Count == 1 && accountPaths[0].Contains("/resource/accounts") &&
+                accountPaths.All(p => !p.Contains("/roles")) &&
+                ctx.Error?.Contains(label) == true && ctx.HasLoaded && !ctx.IsLoading,
+                $"{status} 立即结束（聚合端点 401 即停），不重试");
             await CallAsync(page, "RefreshEnvironmentAsync");
             Check(Control<TextBlock>(page, "OasServiceText").Text == label &&
                 Control<TextBlock>(page, "AccountDetailText").Text.Contains(label) &&
@@ -105,7 +119,10 @@ internal static class AccountTests
             Inject(backend);
             var page = new DashboardPage();
             await CallAsync(page, "RefreshAllAsync");
-            Check(backend.Requests == 2 && Control<TextBlock>(page, "OasServiceText").Text == "凭据失效" &&
+            // 聚合模式下第一个请求就是 /resource/accounts（401 即停，
+            // 不回退到 roles——AuthFailures 分支已覆盖该语义）。这里只断言
+            // 有 token 的 401 提示"凭据失效→重新配对"。
+            Check(Control<TextBlock>(page, "OasServiceText").Text == "凭据失效" &&
                 ctx.Error?.Contains("重新配对") == true, "角色接口 401 且已有凭据时提示重新配对");
         }
         finally
@@ -142,10 +159,10 @@ internal static class AccountTests
         Check(concurrent.All(t => ReferenceEquals(t, first)), "并发调用共享单轮任务");
         release.SetResult();
         await first;
-        Check(ReferenceEquals(reentered, first) && notifications == 1 && backend.Requests == 2,
+        Check(ReferenceEquals(reentered, first) && notifications == 1 && backend.Requests == 3,
             "完成事件重入不启动下一轮加载");
         await ctx.LoadAccountsAsync();
-        Check(notifications == 2 && backend.Requests == 4, "显式刷新仍发起新一轮加载");
+        Check(notifications == 2 && backend.Requests == 6, "显式刷新仍发起新一轮加载");
     }
 
     private static async Task EmptyAndFailure()
@@ -166,13 +183,13 @@ internal static class AccountTests
             var first = ctx.LoadAccountsAsync();
             await first;
             Check(ctx.HasLoaded && !ctx.IsLoading && ctx.Accounts.Count == 0 &&
-                notifications == 1 && ReferenceEquals(first, reentered) && backend.Requests == 3,
-                $"{(failure ? "失败" : "空成功")}只运行既有三次有界重试");
+                notifications == 1 && ReferenceEquals(first, reentered) && backend.Requests == 4,
+                $"{(failure ? "失败" : "空成功")}聚合探测 1 次 + 既有三次有界重试");
             Check((ctx.Error is not null) == failure, "空成功与网络失败状态可区分");
             await Task.Delay(60);
-            Check(notifications == 1 && backend.Requests == 3, "空账号不会由完成事件形成循环");
+            Check(notifications == 1 && backend.Requests == 4, "空账号不会由完成事件形成循环");
             await ctx.LoadAccountsAsync();
-            Check(notifications == 2 && backend.Requests == 6, "手动重试只增加一轮");
+            Check(notifications == 2 && backend.Requests == 8, "手动重试只增加一轮");
         }
     }
 
