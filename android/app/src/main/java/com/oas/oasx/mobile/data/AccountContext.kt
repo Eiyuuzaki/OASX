@@ -29,10 +29,18 @@ object AccountContext {
         val serverName: String = "",
         val lastUpdated: String = "",
         val dates: List<String> = emptyList(),
+        /// 该角色数据出现过的全部目录（含采集器的 "device"）。
+        val schedulers: List<String> = emptyList(),
     ) {
         val displayName: String get() = "$name Lv$level · $serverName"
         /// 稳定身份键：切号判断、数据缓存键都用它。
         val key: String get() = "$config|$roleKey"
+        /// 全部真实调度器（排除 "device" 采集目录）——统计等按调度器
+        /// 集合聚合的场景用。
+        val realSchedulers: List<String> get() =
+            (if (schedulers.isEmpty()) listOf(config) else schedulers)
+                .filter { it != "device" }
+                .ifEmpty { listOf(config) }
     }
 
     data class State(
@@ -100,6 +108,7 @@ object AccountContext {
                         serverName = a.role.serverName,
                         lastUpdated = a.lastUpdated,
                         dates = a.dates,
+                        schedulers = a.configs,
                     )
                 }
                 val saved = Prefs.currentConfig

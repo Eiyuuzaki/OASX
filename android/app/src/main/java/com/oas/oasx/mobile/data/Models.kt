@@ -69,6 +69,24 @@ data class StatsDatesResponse(
     val dates: List<String> = emptyList(),
 )
 
+/// 跨调度器合并多天的统计（账号今日 = 全部调度器之和）：
+/// totals 相加；同名任务计数/时长相加、runs 合并按开始时间排序。
+fun mergeStats(days: List<StatsResponse>): StatsResponse = StatsResponse(
+    scriptName = days.map { it.scriptName }.distinct().joinToString("+"),
+    totalRuntimeSeconds = days.sumOf { it.totalRuntimeSeconds },
+    totalTaskRunCount = days.sumOf { it.totalTaskRunCount },
+    totalBattleCount = days.sumOf { it.totalBattleCount },
+    tasks = days.flatMap { it.tasks.entries }.fold(mutableMapOf<String, TaskStats>()) { acc, (name, stat) ->
+        val prev = acc[name]
+        acc[name] = if (prev == null) stat else TaskStats(
+            runCount = prev.runCount + stat.runCount,
+            totalDurationSeconds = prev.totalDurationSeconds + stat.totalDurationSeconds,
+            runs = (prev.runs + stat.runs).sortedBy { it.startTime },
+        )
+        acc
+    },
+)
+
 // ==================== 账号（/role/current + /config_list） ====================
 
 @Serializable

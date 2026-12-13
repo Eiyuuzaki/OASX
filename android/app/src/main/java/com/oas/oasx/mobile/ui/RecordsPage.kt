@@ -91,17 +91,22 @@ fun StatsView(backend: String) {
     var datesLoaded by remember(account?.config) { mutableStateOf(false) }
 
     LaunchedEffect(account?.config, backend) {
-        val script = account?.config ?: return@LaunchedEffect
+        val acc = account ?: return@LaunchedEffect
         datesLoading = true
         datesLoaded = false
         error = null
         try {
-            val resp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                Api.getJsonOrThrow<com.oas.oasx.mobile.data.StatsDatesResponse>(
-                    "/stats/$script/dates")
+            val resp: List<String> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                // 跨调度器取日期并集（旧路径按单调度器会漏掉其它目录的日期）
+                val scripts: List<String> = acc.realSchedulers.distinctBy { s: String -> s.substringBefore('_') }
+                val responses: List<com.oas.oasx.mobile.data.StatsDatesResponse> = scripts.map { script ->
+                    Api.getJsonOrThrow<com.oas.oasx.mobile.data.StatsDatesResponse>(
+                        "/stats/$script/dates")
+                }
+                responses.flatMap { it.dates }.distinct().sortedDescending()
             }
-            dates = resp.dates
-            selected = resp.dates.firstOrNull()
+            dates = resp
+            selected = resp.firstOrNull()
         } catch (e: Exception) {
             error = e.message?.take(100)
         }
@@ -110,7 +115,7 @@ fun StatsView(backend: String) {
     }
 
     LaunchedEffect(account?.config, selected) {
-        val script = account?.config ?: return@LaunchedEffect
+        val acc = account ?: return@LaunchedEffect
         val date = selected ?: run {
             stats = null
             return@LaunchedEffect
@@ -118,7 +123,13 @@ fun StatsView(backend: String) {
         statsLoading = true
         try {
             stats = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                Api.getJsonOrThrow<StatsResponse>("/stats/$script?date=$date")
+                // 按账号聚合：全部真实调度器去重后并行请求再合并
+                // （跑御灵 8 次 + oas1 38 次 = 今日 46，单查 canonical 得子集）
+                val scripts = acc.realSchedulers.distinctBy { s: String -> s.substringBefore('_') }
+                val parts = scripts.map { script ->
+                    Api.getJsonOrThrow<StatsResponse>("/stats/$script?date=$date")
+                }
+                com.oas.oasx.mobile.data.mergeStats(parts)
             }
             error = null
         } catch (e: Exception) {
