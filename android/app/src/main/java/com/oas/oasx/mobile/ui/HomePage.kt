@@ -84,16 +84,35 @@ fun HomePage(
     var queueCount by remember(acctKey) { mutableStateOf(0) }
     // 调度器快捷启停（对齐 WPF 仪表盘的直达操作）
     var schedBusy by remember(acctKey) { mutableStateOf(false) }
+    // 发起启停时的状态；WS 推来不同状态即视为后端已确认。
+    var schedBusyFrom by remember(acctKey) { mutableStateOf<String?>(null) }
+    val schedScope = androidx.compose.runtime.rememberCoroutineScope()
+    // 状态未知（未连接/连接中）时不允许启停，避免把"未知"当成"已停止"。
+    val schedKnown = wsState.isNotBlank() && wsState != "连接中…"
     fun toggleScheduler() {
         val script = account?.config ?: return
+        if (schedBusy || !schedKnown) return
+        val stopping = wsState.equals("running", true)
         schedBusy = true
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+        schedBusyFrom = wsState
+        schedScope.launch {
             try {
-                val path = if (wsState.equals("running", true)) "/$script/stop" else "/$script/start"
-                Api.post(path)
-            } catch (_: Exception) { }
-            kotlinx.coroutines.delay(1500)
-            schedBusy = false
+                val path = if (stopping) "/$script/stop" else "/$script/start"
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    Api.post(path)
+                }
+                // 等 WS 确认新状态，最多 10 秒兜底。
+                kotlinx.coroutines.withTimeoutOrNull(10_000) {
+                    while (wsState == schedBusyFrom) kotlinx.coroutines.delay(100)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                OasSnackbar.show((if (stopping) "停止" else "启动") + "调度器失败：" + (e.message ?: e::class.simpleName))
+            } finally {
+                schedBusy = false
+                schedBusyFrom = null
+            }
         }
     }
     LaunchedEffect(acctKey, backend) {
@@ -281,7 +300,7 @@ fun HomePage(
                         }
                         // 快捷启停：running → 停止；否则 → 启动
                         androidx.compose.material3.FilledTonalButton(
-                            enabled = !schedBusy && account != null,
+                            enabled = !schedBusy && schedKnown && account != null,
                             onClick = { toggleScheduler() },
                         ) {
                             Icon(
