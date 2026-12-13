@@ -150,8 +150,19 @@ public partial class ErrorPage : UserControl
             "删除错误记录", MessageBoxButton.YesNo, MessageBoxImage.Warning);
         if (confirm != MessageBoxResult.Yes) return;
 
-        var res = await OasErrorApi.DeleteAsync(detail.Id);
-        if (res is null || res.Deleted == 0)
+        OasErrorApi.DeleteResult res;
+        try
+        {
+            res = await OasErrorApi.DeleteAsync(detail.Id);
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                $"删除失败：{OasErrorApi.DescribeError(ex)}", "删除错误记录",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+        if (res.Deleted == 0)
         {
             System.Windows.MessageBox.Show("删除失败：后端未确认删除。", "删除错误记录",
                 MessageBoxButton.OK, MessageBoxImage.Error);
@@ -175,20 +186,29 @@ public partial class ErrorPage : UserControl
         if (dlg.DeleteAll)
         {
             // 全部清空不受当前范围筛选影响，必须统计后端全部记录。
-            var counted = await OasErrorApi.CountAllAsync();
-            var scope = counted switch
+            OasErrorApi.DeleteResult all;
+            try
             {
-                null => "全部错误记录（暂时无法获取总数）",
-                { Complete: true } c => $"全部 {c.Count} 条错误记录",
-                { } c => $"全部错误记录（至少 {c.Count} 条）",
-            };
-            var confirm = System.Windows.MessageBox.Show(
-                $"确定要清空{scope}吗？\n\n"
-                + "包含所有脚本、所有日期的日志与截图，删除后不可恢复。",
-                "清空错误记录", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-            if (confirm != MessageBoxResult.Yes) return;
+                var counted = await OasErrorApi.CountAllAsync();
+                var scope = counted switch
+                {
+                    null => "全部错误记录（暂时无法获取总数）",
+                    { Complete: true } c => $"全部 {c.Count} 条错误记录",
+                    { } c => $"全部错误记录（至少 {c.Count} 条）",
+                };
+                var confirm = System.Windows.MessageBox.Show(
+                    $"确定要清空{scope}吗？\n\n"
+                    + "包含所有脚本、所有日期的日志与截图，删除后不可恢复。",
+                    "清空错误记录", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                if (confirm != MessageBoxResult.Yes) return;
 
-            var all = await OasErrorApi.DeleteManyAsync(confirmAll: true);
+                all = await OasErrorApi.DeleteManyAsync(confirmAll: true);
+            }
+            catch (Exception ex)
+            {
+                ReportFailure(ex, "清空");
+                return;
+            }
             ReportDeleted(all, "清空");
         }
         else
@@ -200,10 +220,26 @@ public partial class ErrorPage : UserControl
                 "清理错误记录", MessageBoxButton.YesNo, MessageBoxImage.Question);
             if (confirm != MessageBoxResult.Yes) return;
 
-            var res = await OasErrorApi.DeleteManyAsync(olderThanDays: days);
+            OasErrorApi.DeleteResult res;
+            try
+            {
+                res = await OasErrorApi.DeleteManyAsync(olderThanDays: days);
+            }
+            catch (Exception ex)
+            {
+                ReportFailure(ex, $"清理 {days} 天前");
+                return;
+            }
             ReportDeleted(res, $"清理 {days} 天前");
         }
         await RefreshAsync();
+    }
+
+    private static void ReportFailure(Exception ex, string action)
+    {
+        System.Windows.MessageBox.Show(
+            $"{action}失败：{OasErrorApi.DescribeError(ex)}", "错误记录",
+            MessageBoxButton.OK, MessageBoxImage.Error);
     }
 
     private static void ReportDeleted(OasErrorApi.DeleteResult? res, string action)

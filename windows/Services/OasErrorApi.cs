@@ -127,30 +127,40 @@ public static class OasErrorApi
         _ => $"后端未响应：{ex.Message}",
     };
 
+    /// <summary>把请求异常翻译成用户可读的原因（鉴权失败与网络错误分开）。</summary>
+    public static string DescribeError(Exception ex) => ex switch
+    {
+        HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized } =>
+            "需要重新配对（401）",
+        HttpRequestException { StatusCode: System.Net.HttpStatusCode.Forbidden } =>
+            "无权执行此操作（403）",
+        HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound } =>
+            "记录不存在或已被删除（404）",
+        HttpRequestException { StatusCode: { } code } => $"后端返回 HTTP {(int)code}",
+        InvalidDataException => "响应超过大小上限",
+        OperationCanceledException => "请求超时",
+        _ => $"后端未响应：{ex.Message}",
+    };
+
     public record DeleteResult(int Deleted, List<string> Ids, bool Truncated);
 
-    /// <summary>DELETE /logs/errors/{id} → 删除单条错误记录。</summary>
-    public static async Task<DeleteResult?> DeleteAsync(string id)
+    /// <summary>DELETE /logs/errors/{id} → 删除单条错误记录。
+    /// 失败时抛异常（401/403/404 带状态码），由调用方展示——不可逆操作必须如实报告失败原因。</summary>
+    public static async Task<DeleteResult> DeleteAsync(string id)
     {
-        try
-        {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            var res = await OasApi.Http.DeleteAsync(
-                $"/logs/errors/{Uri.EscapeDataString(id)}", cts.Token);
-            if (!res.IsSuccessStatusCode) return null;
-            return await res.Content.ReadFromJsonAsync<DeleteResult>(JsonOptions, cts.Token);
-        }
-        catch
-        {
-            return null;
-        }
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        return await OasApi.SendJsonAsync<DeleteResult>(OasApi.Http,
+            new HttpRequestMessage(HttpMethod.Delete,
+                $"/logs/errors/{Uri.EscapeDataString(id)}"), JsonOptions, cts.Token)
+            ?? throw new InvalidOperationException("删除响应为空");
     }
 
     /// <summary>DELETE /logs/errors → 按条件批量删除。
     ///
     /// 后端要求至少一个过滤条件，否则须显式 confirmAll=true；
-    /// 无过滤时由调用方先做 UI 确认再传 confirmAll。</summary>
-    public static async Task<DeleteResult?> DeleteManyAsync(
+    /// 无过滤时由调用方先做 UI 确认再传 confirmAll。
+    /// 失败时抛异常（401/403 带状态码），由调用方展示。</summary>
+    public static async Task<DeleteResult> DeleteManyAsync(
         string? date = null, string? scriptName = null,
         int? olderThanDays = null, bool confirmAll = false)
     {
@@ -160,16 +170,9 @@ public static class OasErrorApi
         if (olderThanDays is not null) parts.Add($"older_than_days={olderThanDays.Value}");
         if (confirmAll) parts.Add("confirm_all=true");
         var q = parts.Count > 0 ? "?" + string.Join("&", parts) : "";
-        try
-        {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-            var res = await OasApi.Http.DeleteAsync($"/logs/errors{q}", cts.Token);
-            if (!res.IsSuccessStatusCode) return null;
-            return await res.Content.ReadFromJsonAsync<DeleteResult>(JsonOptions, cts.Token);
-        }
-        catch
-        {
-            return null;
-        }
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        return await OasApi.SendJsonAsync<DeleteResult>(OasApi.Http,
+            new HttpRequestMessage(HttpMethod.Delete, $"/logs/errors{q}"), JsonOptions, cts.Token)
+            ?? throw new InvalidOperationException("删除响应为空");
     }
 }
