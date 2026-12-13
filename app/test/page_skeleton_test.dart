@@ -4,7 +4,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:oasx/app.dart';
+import 'package:oasx/notices/notice_preferences.dart';
 import 'package:oasx/state/appearance_state.dart';
+import 'package:oasx/state/navigation_state.dart';
+import 'package:oasx/state/notifications/notifications_state.dart';
 import 'package:oasx/store/store.dart';
 import 'package:oasx/themes/legacy_preferences.dart';
 import 'package:oasx/themes/theme_library.dart';
@@ -99,6 +102,127 @@ void main() {
       isNot(const Color(0xff4b67b4)),
     );
   });
+
+  testWidgets('modal dialog clears and restores the viewed session target', (
+    tester,
+  ) async {
+    await openApp(tester, const Size(1200, 800));
+    final pageContext = tester.element(find.text('调度器'));
+    final container = ProviderScope.containerOf(pageContext);
+    await container.read(notificationsProvider.future);
+    container.read(navigationProvider.notifier).showDestination((
+      path: '/instances/oas1/tasks/session-1',
+      primaryMenuId: 'oas1',
+      secondaryMenuId: 'session-1',
+      title: '测试会话',
+      instanceId: 'oas1',
+      taskId: 'session-1',
+    ));
+    await tester.pumpAndSettle();
+    expect(
+      container.read(notificationsProvider).requireValue.viewedSessionId,
+      'session-1',
+    );
+
+    final dialog = showDialog<void>(
+      context: pageContext,
+      builder: (context) => const AlertDialog(title: Text('测试弹窗')),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      container.read(notificationsProvider).requireValue.viewedHostId,
+      isNull,
+    );
+    expect(
+      container.read(notificationsProvider).requireValue.viewedSessionId,
+      isNull,
+    );
+
+    Navigator.of(pageContext, rootNavigator: true).pop();
+    await tester.pumpAndSettle();
+    await dialog;
+    expect(
+      container.read(notificationsProvider).requireValue.viewedSessionId,
+      'session-1',
+    );
+
+    await appRouter(tester).navigatePath('/settingsview');
+    await tester.pumpAndSettle();
+    expect(
+      container.read(notificationsProvider).requireValue.viewedHostId,
+      isNull,
+    );
+    expect(
+      container.read(notificationsProvider).requireValue.viewedSessionId,
+      isNull,
+    );
+  });
+
+  testWidgets(
+    'notification test view exercises filtering and unread dispatch',
+    (tester) async {
+      await openApp(
+        tester,
+        const Size(1200, 800),
+        initialPath: '/notificationtestview',
+      );
+      final pageContext = tester.element(find.text('触发任务完成'));
+      final container = ProviderScope.containerOf(pageContext);
+      await container.read(notificationsProvider.future);
+      final notifications = container.read(notificationsProvider.notifier);
+      await notifications.updatePreferences(
+        (_) => const NoticePreferences(complete: false),
+      );
+
+      await tester.tap(find.text('触发任务完成'));
+      await tester.pumpAndSettle();
+      expect(find.text('任务已完成'), findsNothing);
+      expect(container.read(notificationsProvider).requireValue.unreadCount, 0);
+
+      await notifications.updatePreferences((_) => const NoticePreferences());
+      await tester.tap(find.text('模拟正在查看目标会话'));
+      await tester.pumpAndSettle();
+      for (final label in ['触发任务完成', '触发任务失败', '触发待审批', '触发提问']) {
+        await tester.tap(find.text(label));
+        await tester.pumpAndSettle();
+      }
+      expect(container.read(notificationsProvider).requireValue.unreadCount, 0);
+
+      await tester.tap(find.text('模拟正在查看目标会话'));
+      await tester.pumpAndSettle();
+      for (final label in ['触发任务完成', '触发任务失败', '触发待审批', '触发提问']) {
+        await tester.tap(find.text(label));
+        await tester.pumpAndSettle();
+      }
+      expect(container.read(notificationsProvider).requireValue.unreadCount, 4);
+      await tester.tap(find.text('任务已完成'));
+      await tester.pumpAndSettle();
+      expect(appRouter(tester).currentPath, '/instances/oas1/overview');
+      expect(container.read(notificationsProvider).requireValue.unreadCount, 3);
+      await appRouter(tester).navigatePath('/notificationtestview');
+      await tester.pumpAndSettle();
+
+      await notifications.updatePreferences(
+        (_) => const NoticePreferences(enabled: false),
+      );
+      await tester.tap(find.text('触发操作轻提示'));
+      await tester.pumpAndSettle();
+      expect(find.text('操作已保存'), findsOneWidget);
+      await tester.tap(find.text('申请模态许可'));
+      await tester.pumpAndSettle();
+      expect(find.text('模态许可测试'), findsOneWidget);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('申请模态许可'));
+      await tester.pumpAndSettle();
+      expect(find.text('模态许可测试'), findsOneWidget);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('全部已读'));
+      await tester.pumpAndSettle();
+      expect(container.read(notificationsProvider).requireValue.unreadCount, 0);
+    },
+  );
 
   testWidgets('direct task links isolate and restore instance drafts', (
     tester,
