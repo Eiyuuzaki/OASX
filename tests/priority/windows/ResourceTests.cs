@@ -202,12 +202,13 @@ internal static class ResourceTests
     private static async Task NullPinAndErrors()
     {
         var pin = new System.Windows.Controls.Button { Tag = "icon_jinbi" };
+        var requestsBeforePin = PendingRequests.Count;
         Call(_page, "PinButton_Click", pin, new RoutedEventArgs());
-        Check(!ShareEnabled && PendingRequests[^1].Uri.AbsolutePath.EndsWith("/ledger"),
-            "Pin 更新走统一请求且不错误回到单日快照");
-        PendingRequests[^1].Success(500);
-        await Until(() => ShareEnabled, "置顶账本渲染");
-        Check(Cards.Items.Cast<AssetCardVm>().Single().IsPinned, "置顶状态进入新卡片和快照");
+        // 置顶只是展示排序：用 _rendered 缓存重跑聚合管线，不发新请求、不闪空白
+        Check(PendingRequests.Count == requestsBeforePin,
+            "Pin 用缓存重排且不重新请求后端");
+        Check(Cards.Items.Cast<AssetCardVm>().Single().IsPinned, "置顶状态立即进入卡片");
+        Check(ShareEnabled, "缓存重排保持可分享");
         Select(AccountTests.A);
         var oldA = PendingRequests[^1];
         GlobalAccountContext.Instance.SetCurrent(null);
