@@ -21,6 +21,8 @@ public sealed class ScheduleData
     public List<QueueItem> Waiting { get; init; } = [];
 }
 
+public sealed record SchedulerState(string Config, string State, string? Serial);
+
 /// <summary>
 /// 调度器实时状态 WebSocket（/ws/{script}）。
 /// 消息两类：{"state": "..."} 与 {"schedule": {...}}。
@@ -31,7 +33,7 @@ public sealed class OasScriptSocket : IDisposable
     private const int MaxMessageBytes = 1024 * 1024;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
-    public event Action<string>? StateReceived;
+    public event Action<SchedulerState>? StateReceived;
     public event Action<ScheduleData>? ScheduleReceived;
     public event Action<string>? StatusChanged;
 
@@ -205,7 +207,16 @@ public sealed class OasScriptSocket : IDisposable
             {
                 var state = stateEl.ValueKind == JsonValueKind.String
                     ? stateEl.GetString() ?? "" : stateEl.GetRawText();
-                if (state.Length > 0) StateReceived?.Invoke(state);
+                if (state.Length > 0)
+                {
+                    var config = root.TryGetProperty("config", out var configEl) &&
+                        configEl.ValueKind == JsonValueKind.String
+                        ? configEl.GetString() ?? "" : "";
+                    var serial = root.TryGetProperty("serial", out var serialEl) &&
+                        serialEl.ValueKind == JsonValueKind.String
+                        ? serialEl.GetString() : null;
+                    StateReceived?.Invoke(new SchedulerState(config, state, serial));
+                }
             }
             if (root.TryGetProperty("schedule", out var schedEl) &&
                 schedEl.ValueKind == JsonValueKind.Object)

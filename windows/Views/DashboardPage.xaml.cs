@@ -46,6 +46,7 @@ public partial class DashboardPage : UserControl
         StartBtn.IsEnabled = StopBtn.IsEnabled = false;
         _follower.EffectiveConfigChanged += OnEffectiveConfigChanged;
         _follower.StateReceived += state => OnStateReceived(_follower.ActiveSocket, state);
+        _follower.ConflictChanged += conflicts => Dispatcher.InvokeAsync(() => SetConflictState(conflicts));
         _follower.ScheduleReceived += sched => OnScheduleReceived(_follower.ActiveSocket, sched);
         // ⚠️ InvokeAsync 而非 Invoke：WS 重连失败会在线程池上同步回调 StatusChanged，
         // 而 Loaded/RaiseEvent 的同步初始化链可能尚未让出 UI 线程——
@@ -702,6 +703,22 @@ public partial class DashboardPage : UserControl
             _lastState = state;
             SetScheduler(state, null);
         });
+    }
+
+    private void SetConflictState(IReadOnlyList<string> conflicts)
+    {
+        if (conflicts.Count == 0)
+        {
+            SetScheduler(_lastState, null);
+            return;
+        }
+        _schedulerRunning = false;
+        SchedulerDot.Fill = new SolidColorBrush(Color.FromRgb(0xD9, 0x77, 0x06));
+        SchedulerStateText.Text = $"设备冲突：{string.Join("、", conflicts)}";
+        StartBtn.IsEnabled = false;
+        StopBtn.IsEnabled = false;
+        CurrentTaskName.Text = "检测到多个调度器运行";
+        CurrentTaskDetail.Text = "同一模拟器只允许一个调度器执行";
     }
 
     private void OnScheduleReceived(OasScriptSocket? source, ScheduleData sched)

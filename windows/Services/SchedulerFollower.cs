@@ -23,6 +23,8 @@ public sealed class SchedulerFollower : IDisposable
     private readonly object _gate = new();
     private Dictionary<string, OasScriptSocket> _sockets = [];
     private readonly HashSet<string> _running = [];
+    private readonly Dictionary<string, string?> _serials = [];
+    private IReadOnlyList<string> _conflicts = [];
     private string? _sticky;
     private string _canonical = "";
     private string _active = "";
@@ -57,6 +59,13 @@ public sealed class SchedulerFollower : IDisposable
 
     /// <summary>active 调度器的 {"state":…} 消息。</summary>
     public event Action<string>? StateReceived;
+    public event Action<IReadOnlyList<string>>? ConflictChanged;
+
+    /// <summary>当前同设备冲突的调度器。</summary>
+    public IReadOnlyList<string> Conflicts
+    {
+        get { lock (_gate) return _conflicts; }
+    }
 
     /// <summary>active 调度器的 {"schedule":…} 消息。</summary>
     public event Action<ScheduleData>? ScheduleReceived;
@@ -83,6 +92,8 @@ public sealed class SchedulerFollower : IDisposable
             retire = _sockets.Values.ToList();
             _sockets = [];
             _running.Clear();
+            _serials.Clear();
+            _conflicts = [];
             _canonical = canonical;
             _active = "";
             if (_sticky is not { Length: > 0 } || !ordered.Contains(_sticky)) _sticky = null;
@@ -117,11 +128,14 @@ public sealed class SchedulerFollower : IDisposable
             retire = _sockets.Values.ToList();
             _sockets = [];
             _running.Clear();
+            _serials.Clear();
+            _conflicts = [];
             _sticky = null;
             _canonical = "";
             _active = "";
         }
         foreach (var socket in retire) socket.Stop();
+        ConflictChanged?.Invoke([]);
         EffectiveConfigChanged?.Invoke();
     }
 
@@ -137,21 +151,37 @@ public sealed class SchedulerFollower : IDisposable
         get { lock (_gate) return _sockets.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList(); }
     }
 
-    private void OnState(string config, string state)
+    private void OnState(string config, SchedulerState state)
     {
-        var isRunning = state.Contains("RUNNING", StringComparison.OrdinalIgnoreCase);
+        var isRunning = state.State.Contains("RUNNING", StringComparison.OrdinalIgnoreCase);
+        IReadOnlyList<string> conflicts;
         lock (_gate)
         {
             if (!_sockets.ContainsKey(config)) return;
+            _serials[config] = state.Serial;
             if (isRunning) _running.Add(config); else _running.Remove(config);
+            conflicts = ComputeConflictsLocked();
         }
-        Log($"OnState {config} state={state} isRunning={isRunning}");
+        Log($"OnState {config} state={state.State} serial={state.Serial ?? "?"} isRunning={isRunning}");
         ComputeActive();
+        bool changed;
         lock (_gate)
         {
-            if (_active == config) StateReceived?.Invoke(state);
+            changed = !_conflicts.SequenceEqual(conflicts);
+            _conflicts = conflicts;
+            if (_active == config) StateReceived?.Invoke(state.State);
         }
+        if (changed) ConflictChanged?.Invoke(conflicts);
     }
+
+    private IReadOnlyList<string> ComputeConflictsLocked() =>
+        _running
+            .Where(config => _serials.TryGetValue(config, out var serial) && !string.IsNullOrWhiteSpace(serial))
+            .GroupBy(config => _serials[config]!, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() > 1)
+            .SelectMany(group => group.OrderBy(config => config, StringComparer.OrdinalIgnoreCase))
+            .OrderBy(config => config, StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
     /// <summary>跟随器诊断日志（account_follower.log，LogPaths 同目录）。</summary>
     private static void Log(string msg)
