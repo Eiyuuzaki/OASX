@@ -9,7 +9,18 @@ def main():
     socket = (mobile / "data/SchedulerSocket.kt").read_text(encoding="utf-8")
     transfer = (mobile / "ui/TransferPage.kt").read_text(encoding="utf-8")
 
-    assert 'requestUrl.scheme !in setOf("https", "wss") && !backend.allowInsecureBackend' in api
+    assert '!requestTransportIsSecure && !backend.allowInsecureBackend' in api
+    # ws/wss scheme 判断是死代码（OkHttp 已规范成 http/https），必须用 Upgrade 头识别。
+    # 请求侧的 ws/wss scheme 判断是死代码（OkHttp 已规范成 http/https），
+    # 配置侧对 scheme 的白名单校验（configured.scheme）仍需保留。
+    assert 'requestUrl.scheme !in setOf("http", "https", "ws", "wss")' not in api
+    assert 'isWebSocket(request)' in api
+    assert 'request.url.scheme in setOf("ws", "wss")' not in api
+    assert 'header("Upgrade")?.equals("websocket", ignoreCase = true)' in api
+    # WS 凭据在子协议头：不叠加 Bearer，且握手必须直连、服务端须回显子协议。
+    assert 'java.net.Proxy.NO_PROXY' in api
+    assert 'subprotocol not confirmed' in socket
+    assert 'expectedProtocol' in socket
     assert '.callTimeout(30, TimeUnit.SECONDS)' in api
     assert 'val client = newClient { backendConfig }' in api
     assert 'private val restClient = newRestClient { backendConfig }' in api

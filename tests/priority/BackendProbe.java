@@ -48,12 +48,31 @@ public final class BackendProbe {
                 }
                 json(exchange, "{\"token\":\"issued-token\",\"client_id\":\"stable-client-id\"}");
             });
-            candidate.createContext("/ok/auth/rotate", exchange -> {
-                if (!authorizedEmptyPost(exchange, "candidate-token")) {
+            candidate.createContext("/ok/auth/rotate/commit", exchange -> {
+                // commit 流程：当前 token 鉴权 + JSON 只允许 next_hash（64 位 hex）；
+                // 合法 commit 后旧 token 立即作废（currentToken 切换为 retired 哨兵）。
+                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                String auth = exchange.getRequestHeaders().getFirst("Authorization");
+                if (!"POST".equals(exchange.getRequestMethod()) ||
+                    !("Bearer " + currentToken.get()).equals(auth) ||
+                    !body.matches("\\{\"next_hash\":\"[0-9a-f]{64}\"\\}")) {
+                    text(exchange, 400, "bad commit");
+                    return;
+                }
+                currentToken.set("retired:" + body);
+                json(exchange, "{\"success\":true,\"client_id\":\"stable-client-id\"}");
+            });
+            candidate.createContext("/ok/auth/status", exchange -> {
+                // commit 已发生后旧 token 一律 401，任何其它凭据视为生效的新 token
+                //（probe 无法从 next_hash 还原客户端随机生成的候选值）。
+                String auth = exchange.getRequestHeaders().getFirst("Authorization");
+                boolean oldRetired = currentToken.get().startsWith("retired:");
+                if (!oldRetired || ("Bearer candidate-token".equals(auth))) {
                     text(exchange, 401, "unauthorized");
                     return;
                 }
-                json(exchange, "{\"token\":\"rotated-token\",\"client_id\":\"stable-client-id\"}");
+                json(exchange, "{\"auth_required\":true,\"paired\":true,\"authenticated\":true," +
+                    "\"client_id\":\"stable-client-id\"}");
             });
             candidate.createContext("/ok/auth/revoke", exchange -> {
                 if (!authorizedEmptyPost(exchange, "rotated-token")) {
@@ -126,11 +145,53 @@ public final class BackendProbe {
 
             Api.INSTANCE.updateBackend(root + "/ok", true);
             assertCurrent(root + "/ok", true);
-            Api.AuthToken rotated = Api.INSTANCE.rotateToken();
-            check(rotated.getToken().equals("rotated-token") &&
-                rotated.getClientId().equals("stable-client-id"), "rotate response mismatch");
-            currentToken.set("rotated-token");
-            check(Api.INSTANCE.revokeToken(), "revoke was not accepted");
+            // commit 流程（真实编排 + 内存存储）：注入 RotationStore 后
+            // performRotation 内部生成候选、提交 next_hash、用候选核验
+            // /auth/status（probe 在 commit 后作废旧 token）再转正。
+            // tokenProvider 跟随内存 store，模拟 AuthStore 的真实行为。
+            java.util.Map<String, String> tokens = new java.util.concurrent.ConcurrentHashMap<>();
+            java.util.Map<String, String> pending = new java.util.concurrent.ConcurrentHashMap<>();
+            tokens.put(root + "/ok", "candidate-token");
+            AtomicReference<String> lastCandidate = new AtomicReference<>(null);
+            Api.RotationStore memStore = new Api.RotationStore() {
+                @Override public String pendingToken(String base) { return pending.get(base); }
+                @Override public void stagePending(String base, String token) {
+                    pending.put(base, token);
+                    lastCandidate.set(token);
+                }
+                @Override public void commitPending(String base, String expected) {
+                    if (expected.equals(pending.get(base))) {
+                        tokens.put(base, expected);
+                        pending.remove(base);
+                    }
+                }
+                @Override public void clearPending(String base) { pending.remove(base); }
+                @Override public String currentToken(String base) { return tokens.get(base); }
+                @Override public void replaceToken(String base, String token) { tokens.put(base, token); }
+                @Override public String clientId() { return "stable-client-id"; }
+            };
+            Api.INSTANCE.setTokenProvider(base -> tokens.getOrDefault(base, tokens.get(root + "/ok")));
+            Api.INSTANCE.setRotationStore(memStore);
+
+            Api.RotationOutcome outcome = Api.INSTANCE.performRotation(root + "/ok");
+            check(outcome == Api.RotationOutcome.Committed, "rotation did not commit: " + outcome);
+            check(lastCandidate.get() != null && lastCandidate.get().equals(tokens.get(root + "/ok")),
+                "candidate was staged but not promoted");
+            check(pending.isEmpty(), "pending slot was not cleared after commit");
+
+            // Pending 分支：把 /auth/status 保持在"commit 未生效"状态不可行
+            //（probe 已作废旧 token），改为验证恢复分支——预置 pending 后
+            // 直接核验转正（Recovered）。
+            pending.put(root + "/ok", "staged-candidate");
+            Api.RotationOutcome recovered = Api.INSTANCE.performRotation(root + "/ok");
+            check(recovered == Api.RotationOutcome.Recovered, "pending was not recovered: " + recovered);
+            check("staged-candidate".equals(tokens.get(root + "/ok")), "recovery promoted the wrong token");
+
+            Api.INSTANCE.setTokenProvider(base -> {
+                if (base.equals(OLD_BASE)) return "old-token";
+                return "rotated-token";
+            });
+            Api.INSTANCE.setRotationStore(Api.INSTANCE.getDefaultRotationStore());            check(Api.INSTANCE.revokeToken(), "revoke was not accepted");
             Api.INSTANCE.killServer();
             Api.INSTANCE.executeUpdate();
             System.out.println("PASS: real Api auth, pair/rotate/revoke, POST, redirects, and bounds");

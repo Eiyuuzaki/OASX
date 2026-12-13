@@ -66,13 +66,22 @@ class SchedulerSocket {
 
         fun dial() {
             if (closed) return
+            var expectedProtocol: String? = null
             val request = Request.Builder().url(wsUrl).apply {
                 Api.tokenProvider(baseUrl)?.takeIf { it.isNotBlank() }?.let { token ->
-                    header("Sec-WebSocket-Protocol", "oas.$token")
+                    expectedProtocol = "oas.$token"
+                    header("Sec-WebSocket-Protocol", expectedProtocol)
                 }
             }.build()
             client.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    // 凭据在子协议里：服务端必须原样回显。剥离或替换都意味着
+                    // 握手对象不可信（代理拦截/非本后端），立即断开降级重连。
+                    val echoed = response.header("Sec-WebSocket-Protocol")
+                    if (expectedProtocol != null && echoed != expectedProtocol) {
+                        webSocket.close(1008, "subprotocol not confirmed")
+                        return
+                    }
                     currentWs = webSocket
                 }
                 override fun onMessage(webSocket: WebSocket, text: String) {

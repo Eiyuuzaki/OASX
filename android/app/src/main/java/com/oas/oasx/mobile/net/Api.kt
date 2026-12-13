@@ -64,6 +64,11 @@ object Api {
     @Volatile
     var tokenProvider: (String) -> String? = { AuthStore.tokenFor(it) }
 
+    /// OkHttp 在 Request.Builder.url() 阶段就把 ws/wss 规范成 http/https，
+    /// 按 scheme 判断 WebSocket 永远不成立；升级请求用 Upgrade 头识别。
+    private fun isWebSocket(request: Request): Boolean =
+        request.header("Upgrade")?.equals("websocket", ignoreCase = true) == true
+
     private fun backendPolicy(config: () -> BackendConfig) = Interceptor { chain ->
         val backend = config()
         val configured = backend.baseUrl.toHttpUrlOrNull()
@@ -72,16 +77,16 @@ object Api {
             throw java.io.IOException("后端地址仅支持 HTTP 或 HTTPS")
         }
         val requestUrl = chain.request().url
-        val requestTransportIsSecure = requestUrl.scheme in setOf("https", "wss")
+        val requestTransportIsSecure = requestUrl.scheme == "https"
         val configuredTransportIsSecure = configured.scheme == "https"
         if (configured.username.isNotEmpty() || configured.password.isNotEmpty() ||
             configured.host != requestUrl.host || configured.port != requestUrl.port ||
             requestTransportIsSecure != configuredTransportIsSecure ||
-            requestUrl.scheme !in setOf("http", "https", "ws", "wss")
+            requestUrl.scheme !in setOf("http", "https")
         ) {
             throw java.io.IOException("请求地址必须与已配置的 OAS 后端一致")
         }
-        if (requestUrl.scheme !in setOf("https", "wss") && !backend.allowInsecureBackend) {
+        if (!requestTransportIsSecure && !backend.allowInsecureBackend) {
             throw java.io.IOException("HTTP 未启用：请在设置中明确允许不安全连接")
         }
         chain.proceed(chain.request())
@@ -90,8 +95,10 @@ object Api {
     private fun authInterceptor(config: () -> BackendConfig) = Interceptor { chain ->
         val request = chain.request()
         val token = tokenProvider(config().baseUrl)?.takeIf { it.isNotBlank() }
-        if (token == null || request.url.scheme in setOf("ws", "wss") ||
+        if (token == null || isWebSocket(request) ||
             request.url.encodedPath.endsWith("/auth/pair")) {
+            // WS 凭据走 Sec-WebSocket-Protocol（SchedulerSocket 负责），
+            // 不再叠加 Bearer——避免令牌同时出现在两个头里。
             chain.proceed(request)
         } else {
             chain.proceed(
@@ -103,6 +110,8 @@ object Api {
     private fun newClient(config: () -> BackendConfig): OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        // WS 握手与长连接不能经过系统代理：凭据在子协议头里，代理会看到并记录。
+        .proxy(java.net.Proxy.NO_PROXY)
         .addNetworkInterceptor(backendPolicy(config))
         .addNetworkInterceptor(authInterceptor(config))
         .build()
@@ -256,19 +265,46 @@ object Api {
     /// 不丢弃候选——服务端可能仍在处理。
     enum class RotationOutcome { Committed, Recovered, Pending }
 
+    /// 候选凭据存取 abstraction：默认走 AuthStore（KeyStore 加密），
+    /// probe/JVM 测试注入内存实现。
+    interface RotationStore {
+        fun pendingToken(baseUrl: String): String?
+        fun stagePending(baseUrl: String, token: String)
+        fun commitPending(baseUrl: String, expected: String)
+        fun clearPending(baseUrl: String)
+        fun currentToken(baseUrl: String): String?
+        fun replaceToken(baseUrl: String, token: String)
+        fun clientId(): String
+    }
+
+    val defaultRotationStore: RotationStore = object : RotationStore {
+        private val store get() = com.oas.oasx.mobile.data.AuthStore
+        override fun pendingToken(baseUrl: String) = store.pendingToken(baseUrl)
+        override fun stagePending(baseUrl: String, token: String) = store.stagePending(baseUrl, token)
+        override fun commitPending(baseUrl: String, expected: String) = store.commitPending(baseUrl, expected)
+        override fun clearPending(baseUrl: String) = store.clearPending(baseUrl)
+        override fun currentToken(baseUrl: String) = store.tokenFor(baseUrl)
+        override fun replaceToken(baseUrl: String, token: String) = store.saveToken(baseUrl, token)
+        override fun clientId() = store.clientId()
+    }
+
+    @Volatile
+    var rotationStore: RotationStore = defaultRotationStore
+
     fun performRotation(baseUrl: String): RotationOutcome {
-        val pending = com.oas.oasx.mobile.data.AuthStore.pendingToken(baseUrl)
+        val store = rotationStore
+        val pending = store.pendingToken(baseUrl)
         if (pending != null) {
             // 上次 commit 的结果未确认：临时改用候选凭据核验，成功即转正。
-            val previous = com.oas.oasx.mobile.data.AuthStore.tokenFor(baseUrl)
+            val previous = store.currentToken(baseUrl)
             if (previous != null) {
-                com.oas.oasx.mobile.data.AuthStore.saveToken(baseUrl, pending)
+                store.replaceToken(baseUrl, pending)
                 try {
                     verifyToken()
-                    com.oas.oasx.mobile.data.AuthStore.commitPending(baseUrl, pending)
+                    store.commitPending(baseUrl, pending)
                     return RotationOutcome.Recovered
                 } catch (e: Exception) {
-                    com.oas.oasx.mobile.data.AuthStore.saveToken(baseUrl, previous)
+                    store.replaceToken(baseUrl, previous)
                     if (isUnauthorized(e)) {
                         return RotationOutcome.Pending
                     }
@@ -276,18 +312,18 @@ object Api {
                 }
             }
             // 当前凭据已丢失（KeyStore 损坏等）：直接用候选核验。
-            com.oas.oasx.mobile.data.AuthStore.saveToken(baseUrl, pending)
+            store.replaceToken(baseUrl, pending)
             verifyToken()
-            com.oas.oasx.mobile.data.AuthStore.commitPending(baseUrl, pending)
+            store.commitPending(baseUrl, pending)
             return RotationOutcome.Recovered
         }
         val candidate = generateCandidateToken()
-        com.oas.oasx.mobile.data.AuthStore.stagePending(baseUrl, candidate)
+        store.stagePending(baseUrl, candidate)
         try {
             val clientId = rotateCommit(candidate)
-            val expected = com.oas.oasx.mobile.data.AuthStore.clientId()
+            val expected = store.clientId()
             if (clientId.isNotEmpty() && clientId != expected) {
-                com.oas.oasx.mobile.data.AuthStore.clearPending(baseUrl)
+                store.clearPending(baseUrl)
                 throw IllegalStateException("服务端返回的客户端身份不一致")
             }
         } catch (e: Exception) {
@@ -295,10 +331,10 @@ object Api {
             if (isUnauthorized(e)) {
                 return RotationOutcome.Pending
             }
-            com.oas.oasx.mobile.data.AuthStore.clearPending(baseUrl)
+            store.clearPending(baseUrl)
             throw e
         }
-        com.oas.oasx.mobile.data.AuthStore.commitPending(baseUrl, candidate)
+        store.commitPending(baseUrl, candidate)
         return RotationOutcome.Committed
     }
 

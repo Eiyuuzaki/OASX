@@ -263,6 +263,9 @@ internal static class OriginLockedWebSocket
         AllowAutoRedirect = false,
         UseCookies = false,
         MaxResponseHeadersLength = 16,
+        // WS 握手凭据在 Sec-WebSocket-Protocol 头里：系统代理未绕过回环时会
+        // 看到并记录它，必须直连（与 ProbeAsync、启动客户端的 UseProxy=false 一致）。
+        UseProxy = false,
     });
 
     internal static async Task<WebSocket> ConnectAsync(Uri uri, CancellationToken cancellationToken)

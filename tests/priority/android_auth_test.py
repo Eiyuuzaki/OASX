@@ -62,7 +62,8 @@ def main():
                   "paired = false", "pairCode.length == 8", "AuthStore.saveToken"]:
         assert token in settings, token
     assert '无需重复轮换' in settings
-    assert 'header("Sec-WebSocket-Protocol", "oas.$token")' in socket
+    assert '"oas.$token"' in socket or 'expectedProtocol = "oas.$token"' in socket
+    assert 'subprotocol not confirmed' in socket
     assert 'Api.postJsonOrThrow<NotifyTestResp>("/notify/test")' in (mobile / 'ui/NotifyPage.kt').read_text(encoding='utf-8')
     assert "Api.post(path)" in home and "Api.get(path)" not in home
     assert 'Api.post("/$script/start")' in tasks and 'Api.post("/$script/stop")' in tasks
