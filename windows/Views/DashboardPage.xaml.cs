@@ -98,7 +98,7 @@ public partial class DashboardPage : UserControl
             var entry = GlobalAccountContext.Instance.Current;
             if (entry is null) return;
             SetScheduler(null, null);
-            await RefreshTodayStatsAsync(FollowedConfig(entry));
+            await RefreshTodayStatsAsync(ExecConfig(entry));
             SetDevice(await TryGetDeviceAsync());
         });
     }
@@ -386,7 +386,7 @@ public partial class DashboardPage : UserControl
         if (IsLoaded) _ = LoadFosterDashAsync();
         if (entry is null) return;
         await LoadScrollBadgeAsync(entry);
-        if (refresh == _refresh && version == ctx.AuthVersion) await RefreshTodayStatsAsync(entry.Config);
+        if (refresh == _refresh && version == ctx.AuthVersion) await RefreshTodayStatsAsync(ExecConfig(entry));
     }
 
     /// <summary>绘卷碎片贡献分值：大=100 / 中=20 / 小=10，其余 1:1。
@@ -647,8 +647,12 @@ public partial class DashboardPage : UserControl
         _follower.Rebind(schedulers, canonical);
     }
 
-    /// <summary>跟随目标 config：当前账号的 canonical（资产/日期数据源）。</summary>
-    private static string FollowedConfig(AccountEntry entry) => entry.Config;
+    /// <summary>执行口径 config：跟随器的 active（正在运行/粘性的调度器），
+    /// 未绑定时回退 canonical。任务执行统计（今日次数/时长）跟
+    /// "今天哪个调度器在跑"绑定——跑御灵时 38 次任务记在御灵名下，
+    /// 按 canonical 查只能得到 0。</summary>
+    private string ExecConfig(AccountEntry entry) =>
+        _follower.ActiveConfig.Length > 0 ? _follower.ActiveConfig : entry.Config;
 
     /// <summary>设备状态（跟随器所在后端、当前账号的 canonical）。</summary>
     private async Task<DeviceCurrent?> TryGetDeviceAsync()
