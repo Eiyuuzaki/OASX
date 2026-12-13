@@ -139,6 +139,18 @@ public static class OasApi
         }
     }
 
+    /// <summary>GET 二进制内容（走带凭据的客户端，有大小上限）。非 2xx 抛出带 StatusCode 的 HttpRequestException。</summary>
+    internal static async Task<byte[]> GetBytesAsync(HttpClient client, string url,
+        CancellationToken cancellationToken = default, int maxBytes = MaxResponseBytes)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        return await ReadContentBoundedAsync(response.Content, cancellationToken, maxBytes)
+            .ConfigureAwait(false);
+    }
+
     internal static async Task<byte[]> ReadContentBoundedAsync(HttpContent content,
         CancellationToken cancellationToken = default, int maxBytes = MaxResponseBytes)
     {

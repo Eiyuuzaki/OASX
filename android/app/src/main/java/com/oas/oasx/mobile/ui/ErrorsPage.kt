@@ -208,7 +208,8 @@ fun ErrorsPage(onBack: () -> Unit) {
                 ) {
                     items(d.images) { img ->
                         RemoteImage(
-                            url = ErrorsApi.imageUrl(d.id, img.name),
+                            id = d.id,
+                            name = img.name,
                             modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp),
                         )
                     }
@@ -290,33 +291,31 @@ fun ErrorsPage(onBack: () -> Unit) {
 
 /// 远程图片（错误截图）。
 @Composable
-fun RemoteImage(url: String, modifier: Modifier = Modifier) {
-    var bmp by remember(url) { mutableStateOf<android.graphics.Bitmap?>(null) }
-    var failed by remember(url) { mutableStateOf(false) }
-    LaunchedEffect(url) {
+fun RemoteImage(id: String, name: String, modifier: Modifier = Modifier) {
+    var bmp by remember(id, name) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var failure by remember(id, name) { mutableStateOf<String?>(null) }
+    LaunchedEffect(id, name) {
         try {
-            val bytes = withContext(Dispatchers.IO) {
-                com.oas.oasx.mobile.net.Api.client.newCall(
-                    okhttp3.Request.Builder().url(url).build(),
-                ).execute().use { resp ->
-                    if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
-                    resp.body?.bytes() ?: ByteArray(0)
-                }
+            val decoded = withContext(Dispatchers.IO) {
+                val bytes = ErrorsApi.imageBytes(id, name)
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
             }
-            bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            if (bmp == null) failed = true
+            if (decoded == null) failure = "图片解码失败" else bmp = decoded
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
-            failed = true
+            failure = ErrorsApi.describeImageError(e)
         }
     }
     val b = bmp
+    val f = failure
     when {
         b != null -> Image(
             bitmap = b.asImageBitmap(),
             contentDescription = null,
             modifier = modifier,
         )
-        failed -> OasError("截图加载失败")
+        f != null -> OasError("截图 $name 加载失败：$f")
         else -> OasCaption("加载中…")
     }
 }

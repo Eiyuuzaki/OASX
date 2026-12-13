@@ -1,4 +1,5 @@
 using System.IO;
+using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -74,9 +75,29 @@ public static class OasErrorApi
         }
     }
 
-    /// <summary>截图 URL（交给 Image 控件直接绑定）。</summary>
-    public static string ImageUrl(string id, string name) =>
-        $"{OasSettings.BackendAddress.TrimEnd('/')}/logs/errors/{Uri.EscapeDataString(id)}/images/{Uri.EscapeDataString(name)}";
+    /// <summary>截图相对路径（必须经 OasApi.Http 请求，才能带上 Bearer 凭据）。</summary>
+    public static string ImagePath(string id, string name) =>
+        $"/logs/errors/{Uri.EscapeDataString(id)}/images/{Uri.EscapeDataString(name)}";
+
+    /// <summary>下载单张截图字节。失败时抛异常，由调用方展示原因。</summary>
+    public static async Task<byte[]> ImageBytesAsync(string id, string name)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        return await OasApi.GetBytesAsync(OasApi.Http, ImagePath(id, name), cts.Token);
+    }
+
+    /// <summary>把截图下载异常翻译成用户可读的原因（鉴权失败与网络错误分开）。</summary>
+    public static string DescribeImageError(Exception ex) => ex switch
+    {
+        HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized } =>
+            "需要重新配对（401）",
+        HttpRequestException { StatusCode: System.Net.HttpStatusCode.Forbidden } =>
+            "无权访问截图（403）",
+        HttpRequestException { StatusCode: { } code } => $"后端返回 HTTP {(int)code}",
+        InvalidDataException => "截图超过大小上限",
+        OperationCanceledException => "请求超时",
+        _ => $"后端未响应：{ex.Message}",
+    };
 
     public record DeleteResult(int Deleted, List<string> Ids, bool Truncated);
 

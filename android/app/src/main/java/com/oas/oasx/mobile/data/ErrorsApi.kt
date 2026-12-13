@@ -103,9 +103,27 @@ object ErrorsApi {
         return Api.deleteJsonOrThrow(path)
     }
 
-    /// 截图的下载地址（交给图片加载库直接用）。
-    fun imageUrl(id: String, name: String): String =
-        Api.baseUrl.trimEnd('/') + "/logs/errors/" + enc(id) + "/images/" + enc(name)
+    /// 截图相对路径（必须经 Api 请求，才能带上凭据并受大小上限约束）。
+    fun imagePath(id: String, name: String): String =
+        "/logs/errors/" + enc(id) + "/images/" + enc(name)
+
+    /// 下载单张截图字节（阻塞调用，须在 IO 线程执行）。
+    fun imageBytes(id: String, name: String): ByteArray = Api.getBytes(imagePath(id, name))
+
+    private val httpCode = Regex("HTTP (\\d{3})")
+
+    /// 把截图下载异常翻译成用户可读的原因（鉴权失败与网络错误分开）。
+    fun describeImageError(e: Throwable): String {
+        val msg = e.message.orEmpty()
+        val code = httpCode.find(msg)?.groupValues?.get(1)
+        return when {
+            code == "401" -> "需要重新配对（401）"
+            code == "403" -> "无权访问截图（403）"
+            code != null -> "后端返回 HTTP $code"
+            e is java.io.IOException -> "网络错误：$msg"
+            else -> "加载失败：$msg"
+        }
+    }
 
     private fun enc(s: String): String = java.net.URLEncoder.encode(s, "UTF-8")
 }

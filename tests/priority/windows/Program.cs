@@ -60,6 +60,7 @@ internal static class Program
                 await AuthTests.Run();
                 await RotationRecoveryTests.Run();
                 await RedirectTests.Run();
+                await ErrorImageTests.Run();
                 Console.WriteLine($"通过 {_checks} 个断言，证据目录：{Output}");
             }
             catch (Exception ex)

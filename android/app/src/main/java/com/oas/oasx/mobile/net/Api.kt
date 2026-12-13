@@ -138,6 +138,25 @@ object Api {
     private fun fail(method: String, path: String, code: Int, body: String): Nothing =
         throw RuntimeException("$method $path -> HTTP $code: ${body.take(160)}")
 
+    /// GET 二进制内容（走带凭据的客户端，16 MiB 上限）。非 2xx 抛异常，消息里带状态码。
+    fun getBytes(path: String): ByteArray {
+        val req = Request.Builder().url(url(baseUrl, path)).build()
+        restClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) fail("GET", path, resp.code, readBoundedBody(resp))
+            val body = resp.body ?: return ByteArray(0)
+            if (body.contentLength() > MaxResponseBytes) {
+                throw java.io.IOException("响应超过 16 MiB 上限")
+            }
+            body.source().use { source ->
+                source.request(MaxResponseBytes + 1)
+                if (source.buffer.size > MaxResponseBytes) {
+                    throw java.io.IOException("响应超过 16 MiB 上限")
+                }
+                return source.buffer.readByteArray()
+            }
+        }
+    }
+
     /// GET 原始文本（失败抛异常，由页面捕获显示）。
     fun get(path: String): String = get(restClient, baseUrl, path)
 

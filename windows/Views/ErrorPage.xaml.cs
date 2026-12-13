@@ -112,8 +112,19 @@ public partial class ErrorPage : UserControl
         // 截图：逐张加载
         foreach (var img in detail.Images)
         {
-            var bmp = await LoadImageAsync(OasErrorApi.ImageUrl(detail.Id, img.Name));
-            if (bmp is null) continue;
+            var (bmp, err) = await LoadImageAsync(detail.Id, img.Name);
+            if (bmp is null)
+            {
+                ImagePanel.Children.Add(new TextBlock
+                {
+                    Text = $"截图 {img.Name} 加载失败：{err}",
+                    Margin = new Thickness(0, 0, 0, 8),
+                    TextWrapping = TextWrapping.Wrap,
+                    Foreground = (System.Windows.Media.Brush)Application.Current
+                        .FindResource("OasTextTertiaryBrush"),
+                });
+                continue;
+            }
             ImagePanel.Children.Add(new Border
             {
                 CornerRadius = new CornerRadius(6),
@@ -128,7 +139,6 @@ public partial class ErrorPage : UserControl
         }
     }
 
-    /// <summary>下载并解码一张截图（失败返回 null，不抛）。</summary>
     /// <summary>删除当前选中的错误记录。</summary>
     private async void Delete_Click(object sender, RoutedEventArgs e)
     {
@@ -280,22 +290,32 @@ public partial class ErrorPage : UserControl
         }
     }
 
-    private static async Task<BitmapImage?> LoadImageAsync(string url)
+    /// <summary>经带凭据的客户端下载并解码一张截图；失败时返回可读原因，不抛。</summary>
+    private static async Task<(BitmapImage? Image, string? Error)> LoadImageAsync(string id, string name)
     {
+        byte[] bytes;
         try
         {
-            var bytes = await OasApi.Http.GetByteArrayAsync(url);
+            bytes = await OasErrorApi.ImageBytesAsync(id, name);
+        }
+        catch (Exception ex)
+        {
+            return (null, OasErrorApi.DescribeImageError(ex));
+        }
+        try
+        {
+            using var ms = new System.IO.MemoryStream(bytes);
             var bmp = new BitmapImage();
             bmp.BeginInit();
-            bmp.StreamSource = new System.IO.MemoryStream(bytes);
+            bmp.StreamSource = ms;
             bmp.CacheOption = BitmapCacheOption.OnLoad;
             bmp.EndInit();
             bmp.Freeze();
-            return bmp;
+            return (bmp, null);
         }
-        catch
+        catch (Exception ex)
         {
-            return null;
+            return (null, $"图片解码失败：{ex.Message}");
         }
     }
 
@@ -353,12 +373,12 @@ public partial class ErrorPage : UserControl
 
         var ok = 0;
         var fail = 0;
+        string? firstError = null;
         foreach (var img in detail.Images)
         {
             try
             {
-                var bytes = await OasApi.Http.GetByteArrayAsync(
-                    OasErrorApi.ImageUrl(detail.Id, img.Name));
+                var bytes = await OasErrorApi.ImageBytesAsync(detail.Id, img.Name);
                 var safe = img.Name;
                 foreach (var ch in new[] { '<', '>', ':', '"', '/', '\\', '|', '?', '*' })
                     safe = safe.Replace(ch, '_');
@@ -366,13 +386,16 @@ public partial class ErrorPage : UserControl
                 await System.IO.File.WriteAllBytesAsync(path, bytes);
                 ok++;
             }
-            catch
+            catch (Exception ex)
             {
                 fail++;
+                firstError ??= ex is System.IO.IOException or UnauthorizedAccessException
+                    ? $"写入失败：{ex.Message}"
+                    : OasErrorApi.DescribeImageError(ex);
             }
         }
         DetailMeta.Text = fail == 0
             ? $"已保存 {ok} 张截图到 {dlg.FolderName}"
-            : $"已保存 {ok} 张，{fail} 张失败";
+            : $"已保存 {ok} 张，{fail} 张失败（{firstError}）";
     }
 }
