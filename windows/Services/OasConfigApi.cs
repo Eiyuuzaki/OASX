@@ -19,8 +19,8 @@ public static class OasConfigApi
     public static async Task<string> GetNewNameAsync()
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var name = await OasApi.Http.GetFromJsonAsync<string>(
-            "/config_new_name", JsonOptions, cts.Token);
+        var name = await OasApi.GetJsonAsync<string>(
+            OasApi.Http, "/config_new_name", JsonOptions, cts.Token);
         return name ?? "";
     }
 
@@ -29,11 +29,11 @@ public static class OasConfigApi
     public static async Task<List<string>> CopyAsync(string file, string template = "template")
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var res = await OasApi.Http.PostAsync(
+        var (ok, body) = await OasApi.PostTextAsync(OasApi.Http,
             $"/config_copy?file={Uri.EscapeDataString(file)}&template={Uri.EscapeDataString(template)}",
-            null, cts.Token);
-        res.EnsureSuccessStatusCode();
-        return await res.Content.ReadFromJsonAsync<List<string>>(JsonOptions, cts.Token) ?? [];
+            cts.Token);
+        if (!ok) throw new HttpRequestException($"复制配置失败：{body[..Math.Min(body.Length, 160)]}");
+        return JsonSerializer.Deserialize<List<string>>(body, JsonOptions) ?? [];
     }
 
     /// <summary>PUT /config?old_name=&amp;new_name= → 重命名（运行中会先停脚本）。</summary>
@@ -77,8 +77,8 @@ public static class OasDeviceApi
     public static async Task<DeviceCurrent?> GetCurrentAsync(string config)
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        return await OasApi.Http.GetFromJsonAsync<DeviceCurrent>(
-            $"/device/current?config_name={Uri.EscapeDataString(config)}",
+        return await OasApi.GetJsonAsync<DeviceCurrent>(
+            OasApi.Http, $"/device/current?config_name={Uri.EscapeDataString(config)}",
             JsonOptions, cts.Token);
     }
 
@@ -96,8 +96,8 @@ public static class OasDeviceApi
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            return await OasApi.Http.GetFromJsonAsync<DeviceInstancesResponse>(
-                "/device/instances", JsonOptions, cts.Token);
+            return await OasApi.GetJsonAsync<DeviceInstancesResponse>(
+                OasApi.Http, "/device/instances", JsonOptions, cts.Token);
         }
         catch
         {
@@ -114,11 +114,11 @@ public static class OasDeviceApi
             var body = JsonSerializer.Serialize(
                 new SwitchBody(configName, serial), JsonOptions);
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            var res = await OasApi.Http.PutAsync(
-                "/device/current",
-                new StringContent(body, Encoding.UTF8, "application/json"),
-                cts.Token);
-            return (res.IsSuccessStatusCode, await res.Content.ReadAsStringAsync(cts.Token));
+            var request = new HttpRequestMessage(HttpMethod.Put, "/device/current")
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            };
+            return await OasApi.SendForTextAsync(OasApi.Http, request, cts.Token);
         }
         catch (Exception ex)
         {

@@ -50,8 +50,8 @@ public static class OasErrorApi
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            var res = await OasApi.Http.GetFromJsonAsync<ErrorListResponse>(
-                $"/logs/errors{q}", JsonOptions, cts.Token);
+            var res = await OasApi.GetJsonAsync<ErrorListResponse>(
+                OasApi.Http, $"/logs/errors{q}", JsonOptions, cts.Token);
             return res?.Items ?? [];
         }
         catch
@@ -73,8 +73,8 @@ public static class OasErrorApi
                 var q = "?limit=500";
                 if (cursor is not null) q += $"&cursor={Uri.EscapeDataString(cursor)}";
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                var res = await OasApi.Http.GetFromJsonAsync<ErrorListResponse>(
-                    $"/logs/errors{q}", JsonOptions, cts.Token);
+                var res = await OasApi.GetJsonAsync<ErrorListResponse>(
+                    OasApi.Http, $"/logs/errors{q}", JsonOptions, cts.Token);
                 if (res is null) return null;
                 count += res.Items.Count;
                 if (!res.HasMore || string.IsNullOrEmpty(res.NextCursor)) return (count, true);
@@ -94,8 +94,8 @@ public static class OasErrorApi
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            return await OasApi.Http.GetFromJsonAsync<ErrorDetail>(
-                $"/logs/errors/{Uri.EscapeDataString(id)}", JsonOptions, cts.Token);
+            return await OasApi.GetJsonAsync<ErrorDetail>(
+                OasApi.Http, $"/logs/errors/{Uri.EscapeDataString(id)}", JsonOptions, cts.Token);
         }
         catch
         {

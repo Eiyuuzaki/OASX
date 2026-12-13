@@ -50,6 +50,6 @@ public static class OasActivityApi
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         var url = $"/activity/{Uri.EscapeDataString(config)}" + (force ? "?force=true" : "");
-        return await OasApi.Http.GetFromJsonAsync<ActivityBoard>(url, JsonOptions, cts.Token);
+        return await OasApi.GetJsonAsync<ActivityBoard>(OasApi.Http, url, JsonOptions, cts.Token);
     }
 }

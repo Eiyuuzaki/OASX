@@ -13,8 +13,8 @@ public static class OasArgsApi
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var url = $"/{Uri.EscapeDataString(script)}/{Uri.EscapeDataString(task)}/args";
-        var d = await OasApi.Http.GetFromJsonAsync<Dictionary<string, List<JsonElement>>>(
-            url, OasApi.JsonOptions, cts.Token);
+        var d = await OasApi.GetJsonAsync<Dictionary<string, List<JsonElement>>>(
+            OasApi.Http, url, OasApi.JsonOptions, cts.Token);
         return d ?? [];
     }
 

@@ -30,8 +30,8 @@ public static class OasStatsApi
     public static async Task<List<string>> GetDatesAsync(string script)
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var res = await OasApi.Http.GetFromJsonAsync<DatesResponse>(
-            $"/stats/{Uri.EscapeDataString(script)}/dates", JsonOptions, cts.Token);
+        var res = await OasApi.GetJsonAsync<DatesResponse>(
+            OasApi.Http, $"/stats/{Uri.EscapeDataString(script)}/dates", JsonOptions, cts.Token);
         return res?.Dates ?? [];
     }
 
@@ -39,7 +39,8 @@ public static class OasStatsApi
     public static async Task<StatsDay?> GetDayAsync(string script, string date)
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        return await OasApi.Http.GetFromJsonAsync<StatsDay>(
+        return await OasApi.GetJsonAsync<StatsDay>(
+            OasApi.Http,
             $"/stats/{Uri.EscapeDataString(script)}?date={Uri.EscapeDataString(date)}",
             JsonOptions, cts.Token);
     }

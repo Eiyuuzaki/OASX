@@ -27,7 +27,7 @@ public static class OasRoleApi
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             var url = $"/role/current/{Uri.EscapeDataString(config)}";
-            var role = await OasApi.Http.GetFromJsonAsync<LiveRole>(url, JsonOptions, cts.Token);
+            var role = await OasApi.GetJsonAsync<LiveRole>(OasApi.Http, url, JsonOptions, cts.Token);
             if (role is { Success: true } && !string.IsNullOrEmpty(role.AvatarId))
             {
                 Cached = role;

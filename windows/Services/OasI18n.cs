@@ -25,8 +25,8 @@ public static class OasI18n
         _loading = true;
         try
         {
-            var data = await OasApi.Http.GetFromJsonAsync<Dictionary<string, string>>(
-                "/home/i18n_full", OasApi.JsonOptions);
+            var data = await OasApi.GetJsonAsync<Dictionary<string, string>>(
+                OasApi.Http, "/home/i18n_full", OasApi.JsonOptions);
             if (data is not null && data.Count > 0)
             {
                 _map = new Dictionary<string, string>(data, StringComparer.Ordinal);

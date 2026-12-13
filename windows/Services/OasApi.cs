@@ -45,7 +45,7 @@ public static class OasApi
     }
 
     private static HttpClient CreateClient(TimeSpan timeout, HttpMessageHandler? innerHandler = null) => new(
-        new BearerAuthHandler(new BoundedResponseHandler(CreateTransportHandler(innerHandler))))
+        new BearerAuthHandler(CreateTransportHandler(innerHandler)))
     {
         BaseAddress = new Uri(OasSettings.BackendAddress),
         Timeout = timeout,

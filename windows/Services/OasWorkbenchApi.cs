@@ -17,8 +17,8 @@ public static class OasWorkbenchApi
     /// <summary>GET /script_menu → { 分组名: [任务名, …] }（保序字典）。</summary>
     public static async Task<Dictionary<string, List<string>>> GetScriptMenuAsync()
     {
-        var d = await OasApi.Http.GetFromJsonAsync<Dictionary<string, List<string>>>(
-            "/script_menu", JsonOptions);
+        var d = await OasApi.GetJsonAsync<Dictionary<string, List<string>>>(
+            OasApi.Http, "/script_menu", JsonOptions);
         return d ?? [];
     }
 

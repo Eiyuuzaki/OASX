@@ -447,9 +447,10 @@ public partial class SettingsPage : UserControl
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            var res = await OasApi.Http.GetAsync("/home/export_diagnostic", cts.Token);
-            res.EnsureSuccessStatusCode();
-            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(cts.Token));
+            var (ok0, body) = await OasApi.GetTextAsync(OasApi.Http, "/home/export_diagnostic", cts.Token);
+            if (!ok0) throw new System.Net.Http.HttpRequestException(
+                $"后端返回错误：{body[..Math.Min(body.Length, 160)]}");
+            using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
             var ok = root.TryGetProperty("success", out var sEl) && sEl.GetBoolean();
             var path = root.TryGetProperty("path", out var pEl) ? pEl.GetString() ?? "" : "";
