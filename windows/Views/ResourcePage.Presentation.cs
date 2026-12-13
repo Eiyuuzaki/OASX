@@ -6,12 +6,12 @@ namespace OASX.Views;
 
 public sealed class AssetCardVm
 {
-    private static readonly Brush PinnedBrush = Freeze(Color.FromRgb(0x00, 0x78, 0xD4));
-    private static readonly Brush IdlePinBrush = Freeze(Color.FromRgb(0x8A, 0x8A, 0x8A));
-    private static readonly Brush UpBrush = Freeze(Color.FromRgb(0x4C, 0xAF, 0x50));
-    private static readonly Brush DownBrush = Freeze(Color.FromRgb(0xE5, 0x53, 0x53));
+    internal static readonly Brush PinnedBrush = Freeze(Color.FromRgb(0x00, 0x78, 0xD4));
+    internal static readonly Brush IdlePinBrush = Freeze(Color.FromRgb(0x8A, 0x8A, 0x8A));
+    internal static readonly Brush UpBrush = Freeze(Color.FromRgb(0x4C, 0xAF, 0x50));
+    internal static readonly Brush DownBrush = Freeze(Color.FromRgb(0xE5, 0x53, 0x53));
 
-    private static Brush Freeze(Color color)
+    internal static Brush Freeze(Color color)
     {
         var brush = new SolidColorBrush(color);
         brush.Freeze();
@@ -29,27 +29,6 @@ public sealed class AssetCardVm
     public bool IsPinned { get; init; }
     /// <summary>图钉色：置顶 accent / 未置顶中性灰（模板里 SymbolIcon 直接绑定）。</summary>
     public Brush PinBrush { get; init; } = IdlePinBrush;
-
-    public static AssetCardVm Build(OasResourceApi.ResourceItem item, bool pinned,
-        IReadOnlyDictionary<string, long>? firstByName = null)
-    {
-        var baseline = firstByName is not null && firstByName.TryGetValue(item.Name, out var first)
-            ? $"起 {FormatCount(first)}" : "";
-        return new AssetCardVm
-        {
-            Name = item.Name,
-            CountText = FormatCount(item.Count),
-            DeltaText = item.Delta is { } d && d != 0
-                ? FormatDelta(d) : firstByName is null ? "" : "持平",
-            DeltaBrush = (item.Delta ?? 0) >= 0 ? UpBrush : DownBrush,
-            BaselineText = baseline,
-            BaselineVisibility = baseline.Length > 0 ? Visibility.Visible : Visibility.Collapsed,
-            IconImage = LoadIcon(item.Icon),
-            PinKey = CurrencyIconRegistry.BaseName(item.Icon),
-            IsPinned = pinned,
-            PinBrush = pinned ? PinnedBrush : IdlePinBrush,
-        };
-    }
 }
 
 public partial class ResourcePage
@@ -99,8 +78,26 @@ public partial class ResourcePage
 
     private List<AssetCardVm> BuildCards(IEnumerable<OasResourceApi.ResourceItem> items,
         IReadOnlyDictionary<string, long>? firstByName = null) => items.Select(item =>
-        AssetCardVm.Build(item, _pinned.Contains(CurrencyIconRegistry.BaseName(item.Icon)), firstByName))
-        .ToList();
+    {
+        var pinned = _pinned.Contains(CurrencyIconRegistry.BaseName(item.Icon));
+        var baseline = firstByName is not null && firstByName.TryGetValue(item.Name, out var first)
+            ? $"起 {FormatCount(first)}" : "";
+        return new AssetCardVm
+        {
+            Name = item.Name,
+            CountText = FormatCount(item.Count),
+            DeltaText = item.Delta is { } d && d != 0
+                ? FormatDelta(d) : firstByName is null ? "" : "持平",
+            DeltaBrush = (item.Delta ?? 0) >= 0
+                ? AssetCardVm.UpBrush : AssetCardVm.DownBrush,
+            BaselineText = baseline,
+            BaselineVisibility = baseline.Length > 0 ? Visibility.Visible : Visibility.Collapsed,
+            IconImage = LoadIcon(item.Icon),
+            PinKey = CurrencyIconRegistry.BaseName(item.Icon),
+            IsPinned = pinned,
+            PinBrush = pinned ? AssetCardVm.PinnedBrush : AssetCardVm.IdlePinBrush,
+        };
+    }).ToList();
 
     private static Brush FindBrush(string key) =>
         Application.Current.TryFindResource(key) as Brush ?? Brushes.Transparent;
