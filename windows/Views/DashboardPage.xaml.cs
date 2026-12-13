@@ -86,15 +86,21 @@ public partial class DashboardPage : UserControl
         DisconnectScheduler();
     }
 
-    /// <summary>active 调度器变化（跟随切换 / 空闲粘性变化）→ 重载按 config 的数据。</summary>
-    private async void OnEffectiveConfigChanged()
+    /// <summary>active 调度器变化（跟随切换 / 空闲粘性变化）→ 重载按 config 的数据。
+    /// ⚠️ 跟随器在线程池线程上触发本事件（ComputeActive 的锁外通知），
+    /// 必须 InvokeAsync 切回 UI 线程——直接读 IsLoaded 等 UI 属性会跨线程
+    /// 崩溃（async void 的异常直冲 AppDomain，实测闪退）。</summary>
+    private void OnEffectiveConfigChanged()
     {
-        if (!IsLoaded) return;
-        var entry = GlobalAccountContext.Instance.Current;
-        if (entry is null) return;
-        SetScheduler(null, null);
-        await RefreshTodayStatsAsync(FollowedConfig(entry));
-        SetDevice(await TryGetDeviceAsync());
+        Dispatcher.InvokeAsync(async () =>
+        {
+            if (!IsLoaded) return;
+            var entry = GlobalAccountContext.Instance.Current;
+            if (entry is null) return;
+            SetScheduler(null, null);
+            await RefreshTodayStatsAsync(FollowedConfig(entry));
+            SetDevice(await TryGetDeviceAsync());
+        });
     }
 
     private void DisconnectScheduler()
