@@ -11,6 +11,7 @@ import 'package:oasx/store/store.dart';
 import 'package:oasx/themes/appearance_preferences.dart';
 import 'package:oasx/themes/theme_pack_validator.dart';
 import 'package:oasx/ui/themes/legacy_theme.dart';
+import 'package:oasx/ui/themes/platform_fonts.dart';
 import 'package:oasx/ui/themes/theme.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -24,7 +25,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
-  test('legacy pages apply the theme font while keeping their text sizes', () {
+  test('legacy pages keep baseline sizes and use the platform font', () {
     const pack = ThemePack(
       id: 'custom-font',
       name: 'Custom font',
@@ -32,9 +33,76 @@ void main() {
     );
     final base = legacyPageTheme(buildLightTheme()).textTheme;
     final themed = legacyPageTheme(buildLightTheme(themePack: pack)).textTheme;
-    expect(themed.bodyMedium!.fontFamily, AppType.monoFamily);
+    final platform = AppPlatformFonts.current;
+    expect(themed.bodyMedium!.fontFamily, platform.uiFamily);
+    expect(themed.bodyMedium!.fontFamilyFallback, platform.cjkFallback);
     expect(themed.bodyMedium!.fontSize, base.bodyMedium!.fontSize);
     expect(themed.headlineMedium!.fontSize, base.headlineMedium!.fontSize);
+  });
+
+  test('legacy pages only request the 400 and 700 weights', () {
+    final text = legacyPageTheme(buildLightTheme()).textTheme;
+    for (final style in [
+      text.displayLarge,
+      text.headlineMedium,
+      text.titleLarge,
+      text.titleMedium,
+      text.bodyLarge,
+      text.bodyMedium,
+      text.labelLarge,
+      text.labelSmall,
+    ]) {
+      expect(
+        style!.fontWeight,
+        anyOf(isNull, FontWeight.w400, FontWeight.w700),
+        reason: '${style.fontSize}',
+      );
+    }
+  });
+
+  test(
+    'retired typography tokens are ignored on import and dropped on export',
+    () {
+      final pack = ThemePack.parse(const <String, Object?>{
+        'schema': 1,
+        'id': 'retired',
+        'name': 'Retired',
+        'typography': <String, Object?>{
+          'readingFont': 'serif',
+          'readingLineHeight': 1.68,
+          'headingWeight': 700,
+          'codeScale': 0.9,
+        },
+      });
+      expect(pack.typography.readingFont, 'serif');
+      expect(pack.typography.toJson(), {'readingFont': 'serif'});
+    },
+  );
+
+  testWidgets('legacy text buttons use the same font as body text', (
+    tester,
+  ) async {
+    TextTheme? textTheme;
+    ButtonStyle? buttonStyle;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: legacyPageTheme(buildLightTheme()),
+        home: Builder(
+          builder: (context) {
+            final theme = Theme.of(context);
+            textTheme = theme.textTheme;
+            buttonStyle = theme.textButtonTheme.style;
+            return Center(
+              child: TextButton(onPressed: () {}, child: const Text('重启')),
+            );
+          },
+        ),
+      ),
+    );
+    final style = buttonStyle!.textStyle!.resolve({})!;
+    expect(style.fontFamily, textTheme!.bodyMedium!.fontFamily);
+    expect(style.fontFamilyFallback, textTheme!.bodyMedium!.fontFamilyFallback);
+    expect(style.fontSize, textTheme!.labelLarge!.fontSize);
   });
 
   test('built-in theme packs round-trip through JSON and project distinct theme styles', () {
@@ -113,12 +181,7 @@ void main() {
           'backdropAlign': 'bottom',
           'backdropAnimate': false,
         },
-        'typography': {
-          'readingLetterSpacing': 0.3,
-          'headingLetterSpacing': -0.5,
-          'headingWeight': 700,
-          'codeScale': 0.9,
-        },
+        'typography': {'uiFont': 'serif'},
         'shapes': {
           'cornerStyle': 'bevel',
           'bubbleCorners': 'tail',
@@ -156,7 +219,7 @@ void main() {
       expect(pack.palette.light.link, 0xFF1A5FB4);
       expect(pack.palette.light.rule, 0x802B6A58);
       expect(pack.surfaces.pattern, ThemeBackdropPattern.grid);
-      expect(pack.typography.headingWeight, 700);
+      expect(pack.typography.uiFont, 'serif');
       expect(pack.shapes.cardRadius, 0);
       expect(pack.components.turnDivider, ThemeTurnDivider.dashed);
       expect(pack.emptyState.heroGlyph, '竹韵');
@@ -224,7 +287,7 @@ void main() {
           'surfaces': {'backdropImage': 'photo.jpg'},
         },
         {
-          'typography': {'headingWeight': 650},
+          'typography': {'uiFont': 12},
         },
         {
           'shapes': {'bubbleRadius': 37},

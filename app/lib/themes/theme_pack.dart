@@ -871,34 +871,18 @@ class ThemeTypographySpec {
     this.readingFont = 'system',
     this.headingFont = 'system',
     this.codeFont = 'JetBrainsMono',
-    this.readingScale = 1.0,
-    this.readingLineHeight = 1.55,
-    this.headingScale = 1.0,
-    this.readingLetterSpacing = 0.0,
-    this.headingLetterSpacing = 0.0,
-    this.headingWeight,
-    this.codeScale = 1.0,
   });
 
   final String uiFont;
   final String readingFont;
   final String headingFont;
   final String codeFont;
-  final double readingScale;
-  final double readingLineHeight;
-  final double headingScale;
-  final double readingLetterSpacing;
-  final double headingLetterSpacing;
 
-  /// A FontWeight value (300..900); null keeps each heading's own weight.
-  final int? headingWeight;
-  final double codeScale;
+  static const _keys = {'uiFont', 'readingFont', 'headingFont', 'codeFont'};
 
-  static const _keys = {
-    'uiFont',
-    'readingFont',
-    'headingFont',
-    'codeFont',
+  /// 已退役的排版数值字段（design.md 第 7 节）。旧主题包仍可能带这些键，
+  /// 解析时直接跳过；它们不再参与模型、导出与渲染。
+  static const _retiredKeys = {
     'readingScale',
     'readingLineHeight',
     'headingScale',
@@ -931,7 +915,11 @@ class ThemeTypographySpec {
       throw const FormatException('typography must be an object');
     }
     for (final key in raw.keys) {
-      if (key is! String || !_keys.contains(key)) {
+      if (key is! String) {
+        throw FormatException('typography.$key is not supported');
+      }
+      if (_retiredKeys.contains(key)) continue;
+      if (!_keys.contains(key)) {
         throw FormatException('typography.$key is not supported');
       }
     }
@@ -948,70 +936,24 @@ class ThemeTypographySpec {
       );
     }
 
-    double bounded(String key, double min, double max, double fallback) {
-      final v = raw[key];
-      if (v == null) return fallback;
-      if (v is! num || !v.isFinite || v < min || v > max) {
-        throw FormatException('typography.$key must be between $min and $max');
-      }
-      return v.toDouble();
-    }
-
-    int? headingWeight;
-    final weight = raw['headingWeight'];
-    if (weight != null) {
-      if (weight is! num ||
-          !weight.isFinite ||
-          weight < 300 ||
-          weight > 900 ||
-          weight % 100 != 0) {
-        throw const FormatException(
-          'typography.headingWeight must be a multiple of 100 between 300 and 900',
-        );
-      }
-      headingWeight = weight.toInt();
-    }
-
     return ThemeTypographySpec(
       uiFont: fontRole('uiFont', 'system'),
       readingFont: fontRole('readingFont', 'system'),
       headingFont: fontRole('headingFont', 'system'),
       codeFont: fontRole('codeFont', 'JetBrainsMono'),
-      readingScale: bounded('readingScale', 0.85, 1.25, 1.0),
-      readingLineHeight: bounded('readingLineHeight', 1.2, 2.0, 1.55),
-      headingScale: bounded('headingScale', 0.85, 1.35, 1.0),
-      readingLetterSpacing: bounded('readingLetterSpacing', -0.5, 2.0, 0.0),
-      headingLetterSpacing: bounded('headingLetterSpacing', -1.0, 4.0, 0.0),
-      headingWeight: headingWeight,
-      codeScale: bounded('codeScale', 0.85, 1.2, 1.0),
     );
   }
 
-  /// Nullable fields take a getter so they can be set back to null.
   ThemeTypographySpec copyWith({
     String? uiFont,
     String? readingFont,
     String? headingFont,
     String? codeFont,
-    double? readingScale,
-    double? readingLineHeight,
-    double? headingScale,
-    double? readingLetterSpacing,
-    double? headingLetterSpacing,
-    ValueGetter<int?>? headingWeight,
-    double? codeScale,
   }) => ThemeTypographySpec(
     uiFont: uiFont ?? this.uiFont,
     readingFont: readingFont ?? this.readingFont,
     headingFont: headingFont ?? this.headingFont,
     codeFont: codeFont ?? this.codeFont,
-    readingScale: readingScale ?? this.readingScale,
-    readingLineHeight: readingLineHeight ?? this.readingLineHeight,
-    headingScale: headingScale ?? this.headingScale,
-    readingLetterSpacing: readingLetterSpacing ?? this.readingLetterSpacing,
-    headingLetterSpacing: headingLetterSpacing ?? this.headingLetterSpacing,
-    headingWeight: headingWeight != null ? headingWeight() : this.headingWeight,
-    codeScale: codeScale ?? this.codeScale,
   );
 
   Map<String, Object?> toJson() => {
@@ -1019,15 +961,6 @@ class ThemeTypographySpec {
     if (readingFont != 'system') 'readingFont': readingFont,
     if (headingFont != 'system') 'headingFont': headingFont,
     if (codeFont != 'JetBrainsMono') 'codeFont': codeFont,
-    if (readingScale != 1.0) 'readingScale': readingScale,
-    if (readingLineHeight != 1.55) 'readingLineHeight': readingLineHeight,
-    if (headingScale != 1.0) 'headingScale': headingScale,
-    if (readingLetterSpacing != 0.0)
-      'readingLetterSpacing': readingLetterSpacing,
-    if (headingLetterSpacing != 0.0)
-      'headingLetterSpacing': headingLetterSpacing,
-    if (headingWeight != null) 'headingWeight': headingWeight,
-    if (codeScale != 1.0) 'codeScale': codeScale,
   };
 
   @override
@@ -1036,29 +969,10 @@ class ThemeTypographySpec {
       other.uiFont == uiFont &&
       other.readingFont == readingFont &&
       other.headingFont == headingFont &&
-      other.codeFont == codeFont &&
-      other.readingScale == readingScale &&
-      other.readingLineHeight == readingLineHeight &&
-      other.headingScale == headingScale &&
-      other.readingLetterSpacing == readingLetterSpacing &&
-      other.headingLetterSpacing == headingLetterSpacing &&
-      other.headingWeight == headingWeight &&
-      other.codeScale == codeScale;
+      other.codeFont == codeFont;
 
   @override
-  int get hashCode => Object.hash(
-    uiFont,
-    readingFont,
-    headingFont,
-    codeFont,
-    readingScale,
-    readingLineHeight,
-    headingScale,
-    readingLetterSpacing,
-    headingLetterSpacing,
-    headingWeight,
-    codeScale,
-  );
+  int get hashCode => Object.hash(uiFont, readingFont, headingFont, codeFont);
 }
 
 @immutable
@@ -2159,15 +2073,7 @@ class ThemePack {
       pattern: ThemeBackdropPattern.grain,
       patternOpacity: 0.05,
     ),
-    typography: ThemeTypographySpec(
-      readingFont: 'serif',
-      headingFont: 'serif',
-      readingLineHeight: 1.72,
-      readingLetterSpacing: 0.2,
-      headingScale: 1.12,
-      headingLetterSpacing: 0.6,
-      headingWeight: 600,
-    ),
+    typography: ThemeTypographySpec(readingFont: 'serif', headingFont: 'serif'),
     shapes: ThemeShapeSpec(cornerScale: 0.7, borderWidth: 1.0, turnGap: 30.0),
     components: ThemeComponentSpec(
       headerStyle: ThemeHeaderStyle.ghost,
@@ -2259,14 +2165,7 @@ class ThemePack {
       hairlineWidth: 0.8,
       glowLayout: ThemeGlowLayout.center,
     ),
-    typography: ThemeTypographySpec(
-      readingFont: 'serif',
-      headingFont: 'serif',
-      readingLineHeight: 1.66,
-      readingLetterSpacing: 0.1,
-      headingScale: 1.08,
-      headingLetterSpacing: 1.0,
-    ),
+    typography: ThemeTypographySpec(readingFont: 'serif', headingFont: 'serif'),
     shapes: ThemeShapeSpec(
       cornerScale: 1.05,
       borderWidth: 0.8,
@@ -2365,7 +2264,6 @@ class ThemePack {
       uiFont: 'mono',
       readingFont: 'mono',
       headingFont: 'mono',
-      readingLineHeight: 1.5,
     ),
     shapes: ThemeShapeSpec(
       cornerScale: 0.5,
@@ -2475,7 +2373,6 @@ class ThemePack {
       patternOpacity: 0.12,
       patternScale: 0.8,
     ),
-    typography: ThemeTypographySpec(readingLineHeight: 1.6),
     shapes: ThemeShapeSpec(
       cornerScale: 1.32,
       borderWidth: 0.6,
@@ -2570,12 +2467,7 @@ class ThemePack {
       hairlineWidth: 0.8,
       glowLayout: ThemeGlowLayout.top,
     ),
-    typography: ThemeTypographySpec(
-      readingFont: 'serif',
-      headingFont: 'serif',
-      readingLineHeight: 1.64,
-      headingWeight: 700,
-    ),
+    typography: ThemeTypographySpec(readingFont: 'serif', headingFont: 'serif'),
     shapes: ThemeShapeSpec(cornerScale: 1.1, borderWidth: 0.8, turnGap: 24.0),
     components: ThemeComponentSpec(
       headerStyle: ThemeHeaderStyle.minimal,

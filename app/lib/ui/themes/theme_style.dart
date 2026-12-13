@@ -251,41 +251,6 @@ class OasxThemeStyle extends ThemeExtension<OasxThemeStyle> {
     return base;
   }
 
-  TextStyle readingTextStyle(TextStyle base) {
-    final spec = typography;
-    final withFont = applyFontRole(base, spec.readingFont);
-    final baseSize = withFont.fontSize ?? 16.0;
-    return withFont.copyWith(
-      fontSize: baseSize * spec.readingScale,
-      height: spec.readingLineHeight,
-      letterSpacing: spec.readingLetterSpacing == 0
-          ? null
-          : spec.readingLetterSpacing,
-    );
-  }
-
-  /// The heading role's weight and tracking; unset fields keep [base]'s.
-  TextStyle _headingTraits(TextStyle base) {
-    final spec = typography;
-    final weight = spec.headingWeight;
-    if (weight == null && spec.headingLetterSpacing == 0) return base;
-    return base.copyWith(
-      fontWeight: weight == null ? null : FontWeight.values[weight ~/ 100 - 1],
-      letterSpacing: spec.headingLetterSpacing == 0
-          ? null
-          : spec.headingLetterSpacing,
-    );
-  }
-
-  TextStyle headingTextStyle(TextStyle base) {
-    final spec = typography;
-    final withFont = applyFontRole(base, spec.headingFont);
-    final baseSize = withFont.fontSize ?? 28.0;
-    return _headingTraits(
-      withFont.copyWith(fontSize: baseSize * spec.headingScale),
-    );
-  }
-
   /// The chat header's title in the role the pack picked for it.
   TextStyle headerTitleTextStyle(TextStyle base) =>
       switch (components.headerTitleFont) {
@@ -294,34 +259,8 @@ class OasxThemeStyle extends ThemeExtension<OasxThemeStyle> {
           base,
           typography.headingFont,
         ),
-        ThemeHeaderTitleFont.code => codeTextStyle(
-          applyFontRole(base, 'mono'),
-          scale: false,
-        ),
+        ThemeHeaderTitleFont.code => applyFontRole(base, 'mono'),
       };
-
-  TextStyle codeTextStyle(TextStyle input, {bool scale = true}) {
-    final codeScale = typography.codeScale;
-    final base = scale && codeScale != 1.0
-        ? input.copyWith(fontSize: (input.fontSize ?? 13.0) * codeScale)
-        : input;
-    final role = typography.codeFont;
-    if (role == 'JetBrainsMono') return base;
-    if (role == 'monospace' || role == 'mono') {
-      return base.copyWith(
-        fontFamily: 'monospace',
-        fontFamilyFallback: AppType.monoFallback,
-      );
-    }
-    final customFamily = loadedFonts[role];
-    if (customFamily != null) {
-      return base.copyWith(
-        fontFamily: customFamily,
-        fontFamilyFallback: const [AppType.monoFamily, ...AppType.monoFallback],
-      );
-    }
-    return base;
-  }
 
   @override
   OasxThemeStyle copyWith({
@@ -659,39 +598,13 @@ OasxSurfaces applyThemePackSurfaces(
   );
 }
 
+/// 字体角色暂不参与渲染，见 docs/openspec/changes/theme/design.md 第 7.4 节。
+/// 保留签名与调用点，启用时在此把角色映射回字阶即可。
 TextTheme applyThemePackTypography(
   TextTheme base,
   ThemePack? pack,
   Map<String, String> loadedFonts,
-) {
-  if (pack == null) return base;
-  final style = OasxThemeStyle(pack: pack, loadedFonts: loadedFonts);
-  final uiRole = pack.typography.uiFont;
-  final headingRole = pack.typography.headingFont;
-  TextStyle? mapUi(TextStyle? s) =>
-      s == null ? null : style.applyFontRole(s, uiRole);
-  TextStyle? mapHeading(TextStyle? s) => s == null
-      ? null
-      : style._headingTraits(style.applyFontRole(mapUi(s)!, headingRole));
-
-  return base.copyWith(
-    displayLarge: mapHeading(base.displayLarge),
-    displayMedium: mapHeading(base.displayMedium),
-    displaySmall: mapHeading(base.displaySmall),
-    headlineLarge: mapHeading(base.headlineLarge),
-    headlineMedium: mapHeading(base.headlineMedium),
-    headlineSmall: mapHeading(base.headlineSmall),
-    titleLarge: mapUi(base.titleLarge),
-    titleMedium: mapUi(base.titleMedium),
-    titleSmall: mapUi(base.titleSmall),
-    bodyLarge: mapUi(base.bodyLarge),
-    bodyMedium: mapUi(base.bodyMedium),
-    bodySmall: mapUi(base.bodySmall),
-    labelLarge: mapUi(base.labelLarge),
-    labelMedium: mapUi(base.labelMedium),
-    labelSmall: mapUi(base.labelSmall),
-  );
-}
+) => base;
 
 OasxThemeStyle buildOasxThemeStyle(
   ThemePack? pack,
