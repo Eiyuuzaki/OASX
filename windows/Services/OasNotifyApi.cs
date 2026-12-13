@@ -1,4 +1,6 @@
+using System.Net.Http;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -50,9 +52,8 @@ public static class OasNotifyApi
     public static async Task<FosterState?> GetFosterAsync()
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        var resp = await OasApi.Http.PostAsync("notify/foster/refresh", null, cts.Token);
-        var text = await resp.Content.ReadAsStringAsync(cts.Token);
-        return JsonSerializer.Deserialize<FosterState>(text, JsonOptions);
+        return await OasApi.SendJsonAsync<FosterState>(OasApi.Http,
+            new HttpRequestMessage(HttpMethod.Post, "/notify/foster/refresh"), JsonOptions, cts.Token);
     }
 
     /// <summary>GET /notify/config → 当前通知配置（解析 YAML 为 provider+params）。</summary>
@@ -63,8 +64,8 @@ public static class OasNotifyApi
     public static async Task<ConfigSnapshot?> GetConfigAsync()
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var state = await OasApi.Http.GetFromJsonAsync<NotifyConfigState>(
-            "notify/config", JsonOptions, cts.Token);
+        var state = await OasApi.GetJsonAsync<NotifyConfigState>(
+            OasApi.Http, "/notify/config", JsonOptions, cts.Token);
         if (state is null || !state.Success)
         {
             return null;
@@ -120,16 +121,21 @@ public static class OasNotifyApi
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var body = new ConfigBody(enable, provider,
             @params.Count > 0 ? @params : null, cycleHours, manualCardType);
-        var resp = await OasApi.Http.PutAsJsonAsync("notify/config", body, JsonOptions, cts.Token);
-        return resp.IsSuccessStatusCode;
+        var request = new HttpRequestMessage(HttpMethod.Put, "/notify/config")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(body, JsonOptions), Encoding.UTF8, "application/json"),
+        };
+        await OasApi.SendJsonAsync<JsonElement>(OasApi.Http, request, JsonOptions, cts.Token);
+        return true;
     }
 
     /// <summary>GET /notify/providers → 渠道参数表。</summary>
     public static async Task<Dictionary<string, ProviderInfo>?> GetProvidersAsync()
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var wrap = await OasApi.Http.GetFromJsonAsync<ProvidersWrap>(
-            "notify/providers", JsonOptions, cts.Token);
+        var wrap = await OasApi.GetJsonAsync<ProvidersWrap>(
+            OasApi.Http, "/notify/providers", JsonOptions, cts.Token);
         return wrap?.Providers;
     }
 
@@ -140,21 +146,9 @@ public static class OasNotifyApi
     public static async Task<string> TestAsync()
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        var resp = await OasApi.Http.PostAsync("notify/test", null, cts.Token);
-        var text = await resp.Content.ReadAsStringAsync(cts.Token);
-        try
-        {
-            using var doc = JsonDocument.Parse(text);
-            if (doc.RootElement.TryGetProperty("result", out var r))
-            {
-                return r.GetString() ?? "";
-            }
-        }
-        catch
-        {
-            // 原样返回
-        }
-        return text;
+        var (ok, text) = await OasApi.PostTextAsync(OasApi.Http, "/notify/test",
+            cts.Token);
+        return ExtractResult(ok, text);
     }
 
     // ==================== 绘卷进度提醒 ====================
@@ -171,39 +165,58 @@ public static class OasNotifyApi
     public static async Task<AlertConfigState?> GetAlertConfigAsync()
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        return await OasApi.Http.GetFromJsonAsync<AlertConfigState>(
-            "huijuan/alert/config", JsonOptions, cts.Token);
+        return await OasApi.GetJsonAsync<AlertConfigState>(
+            OasApi.Http, "/huijuan/alert/config", JsonOptions, cts.Token);
     }
 
-    /// <summary>PUT /huijuan/alert/config → 保存提醒配置（阈值/间隔由后端钳制）。</summary>
-    public static async Task<bool> SaveAlertConfigAsync(
+    /// <summary>PUT /huijuan/alert/config → 保存提醒配置。
+    /// 返回后端钳制后的实际状态（阈值/间隔/目标脚本），UI 应据此回填。
+    /// script 回读现有配置原样传回——这里不决定监控哪个调度器，
+    /// 硬编码 "oas1" 会把多调度器用户的配置悄悄改错对象。</summary>
+    public static async Task<AlertConfigState> SaveAlertConfigAsync(
         bool enabled, int threshold, int intervalSeconds)
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var body = new AlertConfigBody(enabled, threshold, intervalSeconds, "oas1");
-        var resp = await OasApi.Http.PutAsJsonAsync(
-            "huijuan/alert/config", body, JsonOptions, cts.Token);
-        return resp.IsSuccessStatusCode;
+        var current = await GetAlertConfigAsync()
+            ?? throw new InvalidOperationException("无法读取当前提醒配置");
+        var body = new AlertConfigBody(enabled, threshold, intervalSeconds,
+            string.IsNullOrWhiteSpace(current.Script) ? "oas1" : current.Script);
+        var request = new HttpRequestMessage(HttpMethod.Put, "/huijuan/alert/config")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(body, JsonOptions), Encoding.UTF8, "application/json"),
+        };
+        return await OasApi.SendJsonAsync<AlertConfigState>(
+            OasApi.Http, request, JsonOptions, cts.Token)
+            ?? throw new InvalidOperationException("保存响应为空");
     }
 
-    /// <summary>POST /huijuan/alert/test → 与真实提醒同链路的测试消息。</summary>
+    /// <summary>POST /huijuan/alert/test → 与真实提醒同链路的测试消息。
+    /// 非 2xx 抛出（EnsureSuccessStatusCode），错误体不再被当成测试结果展示。</summary>
     public static async Task<string> TestAlertAsync()
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        var resp = await OasApi.Http.PostAsync("huijuan/alert/test", null, cts.Token);
-        var text = await resp.Content.ReadAsStringAsync(cts.Token);
+        var (ok, text) = await OasApi.PostTextAsync(OasApi.Http, "/huijuan/alert/test",
+            cts.Token);
+        return ExtractResult(ok, text);
+    }
+
+    /// <summary>从测试响应提取 result 字段；失败响应原文返回（调用方带状态提示）。</summary>
+    private static string ExtractResult(bool ok, string text)
+    {
+        var prefix = ok ? "" : "失败：";
         try
         {
             using var doc = JsonDocument.Parse(text);
             if (doc.RootElement.TryGetProperty("result", out var r))
             {
-                return r.GetString() ?? "";
+                return prefix + (r.GetString() ?? "");
             }
         }
-        catch
+        catch (JsonException)
         {
-            // 原样返回
+            // 非 JSON 原样返回
         }
-        return text;
+        return prefix + text;
     }
 }

@@ -344,15 +344,24 @@ public partial class SettingsPage : UserControl
             ? Math.Clamp(m, 5, 60) : 10;
         try
         {
-            var ok = await OasNotifyApi.SaveAlertConfigAsync(
+            var saved = await OasNotifyApi.SaveAlertConfigAsync(
                 AlertEnableToggle.IsChecked == true, threshold, minutes * 60);
-            AlertStatusText.Text = ok
-                ? $"已保存 {DateTime.Now:HH:mm:ss}"
-                : "保存失败";
+            // 后端钳制值回填：用户输入 30 会被悄悄抬到 50，不回填就没人知道
+            var savedMinutes = Math.Max(1, saved.IntervalSeconds / 60);
+            if (saved.Threshold != threshold) AlertThresholdBox.Text = saved.Threshold.ToString();
+            if (savedMinutes != minutes) AlertIntervalBox.Text = savedMinutes.ToString();
+            if (AlertEnableToggle.IsChecked == true != saved.Enabled)
+            {
+                _loadingAlert = true;
+                AlertEnableToggle.IsChecked = saved.Enabled;
+                _loadingAlert = false;
+            }
+            AlertStatusText.Text = $"已保存 {DateTime.Now:HH:mm:ss}" +
+                (saved.Script.Length > 0 ? $"（目标调度器 {saved.Script}）" : "");
         }
         catch (Exception ex)
         {
-            AlertStatusText.Text = $"保存失败：{ex.Message}";
+            AlertStatusText.Text = $"保存失败：{GlobalAccountContext.DescribeOpFailure(ex)}";
         }
     }
 

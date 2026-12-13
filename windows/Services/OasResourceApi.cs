@@ -1,5 +1,4 @@
 using System.IO;
-using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -25,8 +24,8 @@ public static class OasResourceApi
     public static async Task<List<RoleInfo>> GetRolesAsync(string config)
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var res = await OasApi.Http.GetFromJsonAsync<RolesResponse>(
-            $"/resource/{Uri.EscapeDataString(config)}/roles", JsonOptions, cts.Token);
+        var res = await OasApi.GetJsonAsync<RolesResponse>(
+            OasApi.Http, $"/resource/{Uri.EscapeDataString(config)}/roles", JsonOptions, cts.Token);
         return res?.Roles ?? [];
     }
 
@@ -49,7 +48,7 @@ public static class OasResourceApi
         if (!string.IsNullOrEmpty(roleKey)) q.Add($"role_key={Uri.EscapeDataString(roleKey)}");
         var url = $"/resource/{Uri.EscapeDataString(config)}" +
                   (q.Count > 0 ? "?" + string.Join("&", q) : "");
-        return await OasApi.Http.GetFromJsonAsync<ResourceDay>(url, JsonOptions, cts.Token);
+        return await OasApi.GetJsonAsync<ResourceDay>(OasApi.Http, url, JsonOptions, cts.Token);
     }
     public record LedgerItem(
         string Id, string Name, string Icon, long Count,
@@ -70,8 +69,8 @@ public static class OasResourceApi
         cts.CancelAfter(TimeSpan.FromSeconds(20));
         var url = $"/resource/{Uri.EscapeDataString(config)}/ledger" +
                   $"?days={days}&role_key={Uri.EscapeDataString(roleKey)}";
-        return await OasApi.Http.GetFromJsonAsync<LedgerResponse>(
-            url, JsonOptions, cts.Token);
+        return await OasApi.GetJsonAsync<LedgerResponse>(
+            OasApi.Http, url, JsonOptions, cts.Token);
     }
 
     public record HistoryPoint(string Date, long Count);
@@ -89,8 +88,8 @@ public static class OasResourceApi
         var url = $"/resource/{Uri.EscapeDataString(config)}/history" +
                   $"?item_name={Uri.EscapeDataString(itemName)}" +
                   $"&role_key={Uri.EscapeDataString(roleKey)}&days={days}";
-        var res = await OasApi.Http.GetFromJsonAsync<HistoryResponse>(
-            url, JsonOptions, cts.Token);
+        var res = await OasApi.GetJsonAsync<HistoryResponse>(
+            OasApi.Http, url, JsonOptions, cts.Token);
         return res?.Points ?? [];
     }
     // ==================== 采集控制（对齐 Flutter resource_controller） ====================
@@ -103,8 +102,10 @@ public static class OasResourceApi
     {
         try
         {
-            return await OasApi.Http.GetFromJsonAsync<CollectorStatus>(
-                $"/resource/{Uri.EscapeDataString(config)}/status", OasApi.JsonOptions);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            return await OasApi.GetJsonAsync<CollectorStatus>(
+                OasApi.Http, $"/resource/{Uri.EscapeDataString(config)}/status",
+                JsonOptions, cts.Token);
         }
         catch
         {
@@ -113,27 +114,21 @@ public static class OasResourceApi
     }
 
     /// <summary>POST /resource/{config}/collect → 立即采集一次。</summary>
-    public static async Task<(bool Ok, string Body)> CollectNowAsync(string config)
-    {
-        var res = await OasApi.Http.PostAsync(
-            $"/resource/{Uri.EscapeDataString(config)}/collect", null);
-        return (res.IsSuccessStatusCode, await res.Content.ReadAsStringAsync());
-    }
+    public static Task<(bool Ok, string Body)> CollectNowAsync(string config) =>
+        CollectPostAsync($"/resource/{Uri.EscapeDataString(config)}/collect");
 
     /// <summary>POST /resource/{config}/start → 启动周期采集。</summary>
-    public static async Task<(bool Ok, string Body)> StartCollectAsync(string config)
-    {
-        var res = await OasApi.Http.PostAsync(
-            $"/resource/{Uri.EscapeDataString(config)}/start", null);
-        return (res.IsSuccessStatusCode, await res.Content.ReadAsStringAsync());
-    }
+    public static Task<(bool Ok, string Body)> StartCollectAsync(string config) =>
+        CollectPostAsync($"/resource/{Uri.EscapeDataString(config)}/start");
 
     /// <summary>POST /resource/{config}/stop → 停止周期采集。</summary>
-    public static async Task<(bool Ok, string Body)> StopCollectAsync(string config)
+    public static Task<(bool Ok, string Body)> StopCollectAsync(string config) =>
+        CollectPostAsync($"/resource/{Uri.EscapeDataString(config)}/stop");
+
+    private static async Task<(bool Ok, string Body)> CollectPostAsync(string url)
     {
-        var res = await OasApi.Http.PostAsync(
-            $"/resource/{Uri.EscapeDataString(config)}/stop", null);
-        return (res.IsSuccessStatusCode, await res.Content.ReadAsStringAsync());
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        return await OasApi.PostTextAsync(OasApi.Http, url, cts.Token);
     }
 }
 
