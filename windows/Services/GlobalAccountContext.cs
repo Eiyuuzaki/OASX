@@ -248,7 +248,7 @@ public sealed class GlobalAccountContext
         // 采样可能落在非 config 目录，按调度器枚举会漏掉今天的数据
         // （绘卷徽标消失的最后一环）。旧端点仍按调度器枚举，作为聚合
         // 端点不可用（旧后端）时的回退。
-        OasResourceApi.AccountsResponse? aggregated = null;
+        List<OasResourceApi.AggregatedRole>? aggregated = null;
         try
         {
             aggregated = await OasResourceApi.GetAccountsAsync();
@@ -261,7 +261,7 @@ public sealed class GlobalAccountContext
 
         if (aggregated is not null)
         {
-            var aggregatedAccounts = aggregated.Accounts.Select(a => new AccountEntry(
+            var aggregatedAccounts = aggregated.Select(a => new AccountEntry(
                 a.ConfigName, a.RoleKey, a.Role.Name, a.Role.Level,
                 a.Role.ServerName, a.Role.ShortId, a.Dates ?? [],
                 a.Dates.FirstOrDefault() ?? "", a.Configs ?? [])).ToList();

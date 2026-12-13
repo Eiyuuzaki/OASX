@@ -21,19 +21,16 @@ public static class OasResourceApi
     public record RolesResponse(string ConfigName, List<RoleInfo> Roles);
 
     /// <summary>GET /resource/accounts → 跨目录聚合的角色列表（含 device 目录）。
-    /// role 字段结构与 RoleInfo 一致（name/level/server_name/short_id/…）。</summary>
+    /// 后端返回裸数组；role 字段结构与 RoleInfo 一致。</summary>
     public record AggregatedRole(
         string ConfigName, string RoleKey, RoleInfo Role,
         List<string> Dates, List<string> Configs, string LastUpdated);
 
-    public record AccountsResponse(List<AggregatedRole> Accounts);
-
-    public static async Task<AccountsResponse?> GetAccountsAsync()
+    public static async Task<List<AggregatedRole>?> GetAccountsAsync()
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var res = await OasApi.GetJsonAsync<AccountsResponse>(
+        return await OasApi.GetJsonAsync<List<AggregatedRole>>(
             OasApi.Http, "/resource/accounts", JsonOptions, cts.Token);
-        return res;
     }
 
     /// <summary>GET /resource/{config}/roles → 角色列表（含可用日期）。</summary>
