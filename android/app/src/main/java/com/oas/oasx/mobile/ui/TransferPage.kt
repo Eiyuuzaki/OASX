@@ -30,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,7 +39,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.oas.oasx.mobile.data.TransferApi
 import com.oas.oasx.mobile.net.Api
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -110,6 +113,8 @@ fun TransferPage(onBack: () -> Unit, context: Context) {
     var pickTask by remember { mutableStateOf(false) }
     var importTarget by remember { mutableStateOf<ImportTarget?>(null) }
     var pendingImport by remember { mutableStateOf<PendingImport?>(null) }
+    // 导出/预览与导入同款页面作用域协程：离开页面即取消，不再开裸线程
+    val exportScope = rememberCoroutineScope()
 
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val target = importTarget
@@ -271,28 +276,28 @@ fun TransferPage(onBack: () -> Unit, context: Context) {
                     }
                     busy = true
                     status = "生成中…"
-                    Thread {
+                    exportScope.launch {
                         try {
-                            val raw = kotlinx.coroutines.runBlocking {
-                                if (selectedTask != null) {
+                            var written = ""
+                            val path = withContext(Dispatchers.IO) {
+                                val raw = if (selectedTask != null) {
                                     TransferApi.exportTask(cfg, selectedTask, selectedMode)
                                 } else {
                                     TransferApi.exportConfig(cfg, selectedMode)
                                 }
+                                written = raw
+                                saveToDownloads(context, name, raw)
                             }
-                            val path = saveToDownloads(context, name, raw)
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                status = "已导出：$path"
-                                preview = raw.take(2000)
-                                busy = false
-                            }
+                            status = "已导出：$path"
+                            preview = written.take(2000)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                status = "导出失败：${e.message?.take(80)}"
-                                busy = false
-                            }
+                            status = "导出失败：${e.message?.take(80)}"
+                        } finally {
+                            busy = false
                         }
-                    }.start()
+                    }
                 },
             ) { Text("导出到文件", style = MaterialTheme.typography.bodyMedium) }
 
@@ -301,24 +306,22 @@ fun TransferPage(onBack: () -> Unit, context: Context) {
                 onClick = {
                     val cfg = config ?: return@TextButton
                     busy = true
-                    Thread {
+                    exportScope.launch {
                         try {
-                            val raw = kotlinx.coroutines.runBlocking {
+                            val raw = withContext(Dispatchers.IO) {
                                 if (byTask == 1) TransferApi.exportTask(cfg, task ?: "", mode)
                                 else TransferApi.exportConfig(cfg, mode)
                             }
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                preview = raw.take(2000)
-                                status = "预览（前 2000 字符）"
-                                busy = false
-                            }
+                            preview = raw.take(2000)
+                            status = "预览（前 2000 字符）"
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                status = "预览失败：${e.message?.take(80)}"
-                                busy = false
-                            }
+                            status = "预览失败：${e.message?.take(80)}"
+                        } finally {
+                            busy = false
                         }
-                    }.start()
+                    }
                 },
             ) { Text("预览", style = MaterialTheme.typography.bodyMedium) }
         }
