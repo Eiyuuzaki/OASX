@@ -57,6 +57,7 @@ internal static class Program
                 await AccountTests.Run();
                 await ResourceTests.Run();
                 await FollowerTests.Run();
+                await DashboardFollowTests.Run();
                 await NetworkTests.Run();
                 await AuthTests.Run();
                 await RotationRecoveryTests.Run();
