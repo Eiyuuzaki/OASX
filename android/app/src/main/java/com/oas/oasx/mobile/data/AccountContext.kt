@@ -122,11 +122,23 @@ object AccountContext {
             }
             val pairs = successful.flatMap { it.getOrThrow() }
 
+            // Dates 合并为该角色跨 config 的并集（资产属于角色而非调度器）：
+            // 游戏跑御灵时今天的采样在御灵下，canonical 条目只看自己的 Dates
+            // 会误判"今天没采样"。按身份（shortId@server，role_key 跨 config
+            // 格式可能不同）分组合并；lastUpdated 取组内最新以保留 canonical 判定。
+            val merged = pairs
+                .groupBy { it.serverName + "@" + it.name }
+                .flatMap { (_, group) ->
+                    val dates = group.flatMap { it.dates }.distinct().sortedDescending()
+                    val latest = group.maxByOrNull { it.lastUpdated }
+                    group.map { it.copy(dates = dates, lastUpdated = latest?.lastUpdated ?: it.lastUpdated) }
+                }
+
             val saved = Prefs.currentConfig
-            val current = pairs.firstOrNull { it.key == saved } ?: pairs.firstOrNull()
+            val current = merged.firstOrNull { it.key == saved } ?: merged.firstOrNull()
             if (current != null) Prefs.currentConfig = current.key
             _state.value = State(
-                accounts = pairs,
+                accounts = merged,
                 current = current,
                 error = null,
                 loading = false,

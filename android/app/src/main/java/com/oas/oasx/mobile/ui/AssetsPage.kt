@@ -39,7 +39,6 @@ import com.oas.oasx.mobile.data.CollectApi
 import com.oas.oasx.mobile.data.ResourceAggregator
 import com.oas.oasx.mobile.net.Api
 import com.oas.oasx.mobile.net.LedgerResp
-import com.oas.oasx.mobile.net.ResourceDatesResp
 import com.oas.oasx.mobile.net.ResourceDay
 import com.oas.oasx.mobile.ui.components.OasBody
 import com.oas.oasx.mobile.ui.components.OasCaption
@@ -113,12 +112,10 @@ fun AssetsPage(backend: String) {
         try {
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 if (mode == 0) {
-                    val dates = Api.getJsonOrThrow<ResourceDatesResp>(
-                        "/resource/${enc(acc.config)}/dates?role_key=" + enc(acc.roleKey))
-                    val d = dates.dates.firstOrNull() ?: ""
-                    if (d.isEmpty()) null else loadDay(context, acc.config, acc.roleKey, d)
+                    val d = acc.dates.firstOrNull() ?: ""
+                    if (d.isEmpty()) null else loadDay(context, acc.roleKey, d)
                 } else {
-                    loadLedger(context, acc.config, acc.roleKey, if (mode == 1) 7 else 30)
+                    loadLedger(context, acc.roleKey, if (mode == 1) 7 else 30)
                 }
             }
             if (result == null) {
@@ -304,9 +301,9 @@ fun AssetsPage(backend: String) {
                             try {
                                 hist = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                                     Api.getJsonOrThrow<com.oas.oasx.mobile.net.HistoryResp>(
-                                        "/resource/" + java.net.URLEncoder.encode(acc.config, "UTF-8") +
+                                        "/resource/role/" + java.net.URLEncoder.encode(acc.roleKey, "UTF-8") +
                                             "/history?item_name=" + java.net.URLEncoder.encode(row.name, "UTF-8") +
-                                            "&days=30&role_key=" + java.net.URLEncoder.encode(acc.roleKey, "UTF-8")
+                                            "&days=30"
                                     )
                                 }
                             } catch (e: Exception) {
@@ -365,14 +362,15 @@ data class RowModel(
 
 private fun enc(s: String): String = java.net.URLEncoder.encode(s, "UTF-8")
 
+/// 资产属于角色而非调度器：按 roleKey 走 /resource/role/* 聚合端点，
+/// 游戏跑哪个调度器都能读到该角色完整的日期与历史。
 private fun loadDay(
     context: android.content.Context,
-    config: String,
     roleKey: String,
     date: String,
 ): Pair<List<RowModel>, String> {
     val day = Api.getJsonOrThrow<ResourceDay>(
-        "/resource/${enc(config)}?date=$date&role_key=" + enc(roleKey))
+        "/resource/role/" + enc(roleKey) + "?date=$date")
     val cards = ResourceAggregator.aggregate(
         context = context,
         raw = day.items.map { Triple(it.id, it.name, it.count) },
@@ -385,12 +383,11 @@ private fun loadDay(
 
 private fun loadLedger(
     context: android.content.Context,
-    config: String,
     roleKey: String,
     days: Int,
 ): Pair<List<RowModel>, String> {
     val ledger = Api.getJsonOrThrow<LedgerResp>(
-        "/resource/${enc(config)}/ledger?days=$days&role_key=" + enc(roleKey))
+        "/resource/role/" + enc(roleKey) + "/ledger?days=$days")
     val cards = ResourceAggregator.aggregate(
         context = context,
         raw = ledger.items.map { Triple(it.id, it.name, it.count) },
