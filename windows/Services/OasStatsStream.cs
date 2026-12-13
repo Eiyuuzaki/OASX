@@ -1,6 +1,7 @@
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using OASX.Services;
 
@@ -21,110 +22,165 @@ public sealed class StatsUpdate
 /// <summary>
 /// 当日统计 SSE 流（/stats/{script}/stream?date=today）。
 /// 事件：snapshot（全天数据）/ update（增量）/ heartbeat。
-/// ⚠️ 与 OasLogStream 同款纪律：Task.Run 启动（不占 UI 线程同步上下文），
-/// 只用 await ReadLineAsync（EndOfStream 会同步阻塞挂死 UI），
-/// 断线指数退避重连 ≤5s。
+/// 与 OasLogStream 同款纪律：Task.Run 启动（不占 UI 线程同步上下文）、
+/// 只用 await ReadLineAsync（EndOfStream 会同步阻塞挂死 UI）、
+/// 断线指数退避重连 ≤5s、generation 防过期回调、有界行/事件读取。
 /// </summary>
 public sealed class OasStatsStream : IAsyncDisposable
 {
+    internal const int MaxEventBytes = 1024 * 1024;
+
     public event Action<OasStatsApi.StatsDay>? SnapshotReceived;
     public event Action<StatsUpdate>? UpdateReceived;
     public event Action<string>? StatusChanged;
 
     public bool IsRunning { get; private set; }
 
+    private readonly object _lifecycleGate = new();
     private CancellationTokenSource? _cts;
+    private long _generation;
     private string _script = "";
     private string _date = "";
 
     public void Start(string script, string date)
     {
         Stop();
-        _script = script;
-        _date = date;
-        _cts = new CancellationTokenSource();
-        IsRunning = true;
-        _ = Task.Run(() => RunAsync(_cts.Token));
+        CancellationTokenSource cts;
+        long generation;
+        lock (_lifecycleGate)
+        {
+            _script = script;
+            _date = date;
+            cts = new CancellationTokenSource();
+            _cts = cts;
+            generation = ++_generation;
+            IsRunning = true;
+        }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await RunAsync(script, date, cts.Token, generation);
+            }
+            finally
+            {
+                cts.Dispose();
+            }
+        });
     }
 
     public void Stop()
     {
-        if (!IsRunning) return;
-        IsRunning = false;
-        _cts?.Cancel();
+        CancellationTokenSource? cts;
+        lock (_lifecycleGate)
+        {
+            ++_generation;
+            cts = _cts;
+            _cts = null;
+            IsRunning = false;
+        }
+        if (cts is not null)
+        {
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
     }
 
-    private async Task RunAsync(CancellationToken ct)
+    private async Task RunAsync(string script, string date, CancellationToken ct, long generation)
     {
         var backoff = TimeSpan.FromMilliseconds(500);
-        while (!ct.IsCancellationRequested)
+        try
         {
-            try
+            while (IsCurrent(generation, ct))
             {
-                StatusChanged?.Invoke("实时连接中…");
-                using var http = OasApi.CreateStreamingClient();
-                using var req = new HttpRequestMessage(HttpMethod.Get,
-                    $"/stats/{Uri.EscapeDataString(_script)}/stream?date={Uri.EscapeDataString(_date)}");
-                req.Headers.Accept.ParseAdd("text/event-stream");
-                using var res = await http.SendAsync(req,
-                    HttpCompletionOption.ResponseHeadersRead, ct);
-                res.EnsureSuccessStatusCode();
-
-                await using var stream = await res.Content.ReadAsStreamAsync(ct);
-                using var reader = new StreamReader(stream);
-                StatusChanged?.Invoke("实时已连接");
-
-                backoff = TimeSpan.FromMilliseconds(500);
-                var eventName = "";
-                var dataLines = new List<string>();
-                while (await reader.ReadLineAsync(ct) is { } line)
+                try
                 {
-                    if (line.Length == 0)
+                    ReportStatus(generation, ct, "实时连接中…");
+                    using var http = OasApi.CreateStreamingClient();
+                    using var req = new HttpRequestMessage(HttpMethod.Get,
+                        $"/stats/{Uri.EscapeDataString(script)}/stream?date={Uri.EscapeDataString(date)}");
+                    req.Headers.Accept.ParseAdd("text/event-stream");
+                    using var res = await http.SendAsync(req,
+                        HttpCompletionOption.ResponseHeadersRead, ct);
+                    res.EnsureSuccessStatusCode();
+
+                    await using var stream = await res.Content.ReadAsStreamAsync(ct);
+                    using var reader = new BoundedSseLineReader(stream);
+                    ReportStatus(generation, ct, "实时已连接");
+
+                    backoff = TimeSpan.FromMilliseconds(500);
+                    var eventName = "";
+                    var eventBytes = 0;
+                    var dataLines = new List<string>();
+                    while (IsCurrent(generation, ct) &&
+                           await reader.ReadLineAsync(ct) is { } line)
                     {
-                        Dispatch(eventName, dataLines);
-                        eventName = "";
-                        dataLines.Clear();
-                        continue;
-                    }
-                    if (line.StartsWith("event:", StringComparison.Ordinal))
-                    {
-                        eventName = line["event:".Length..].Trim();
-                    }
-                    else if (line.StartsWith("data:", StringComparison.Ordinal))
-                    {
-                        dataLines.Add(line["data:".Length..].TrimStart());
+                        if (line.Length == 0)
+                        {
+                            Dispatch(eventName, dataLines, generation, ct);
+                            eventName = "";
+                            eventBytes = 0;
+                            dataLines.Clear();
+                            continue;
+                        }
+                        eventBytes += Encoding.UTF8.GetByteCount(line) + 1;
+                        if (eventBytes > MaxEventBytes)
+                            throw new InvalidDataException("SSE 事件超过允许上限");
+                        if (line.StartsWith("event:", StringComparison.Ordinal))
+                        {
+                            eventName = line["event:".Length..].Trim();
+                        }
+                        else if (line.StartsWith("data:", StringComparison.Ordinal))
+                        {
+                            dataLines.Add(line["data:".Length..].TrimStart());
+                        }
                     }
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                StatusChanged?.Invoke($"实时断开：{ex.Message}");
-            }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    ReportStatus(generation, ct, $"实时断开：{ex.Message}");
+                }
 
-            if (ct.IsCancellationRequested) break;
-            StatusChanged?.Invoke("实时重连中…");
-            try
-            {
-                await Task.Delay(backoff, ct);
+                if (!IsCurrent(generation, ct)) break;
+                ReportStatus(generation, ct, "实时重连中…");
+                try
+                {
+                    await Task.Delay(backoff, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                backoff = TimeSpan.FromMilliseconds(
+                    Math.Min(backoff.TotalMilliseconds * 2, 5000));
             }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            backoff = TimeSpan.FromMilliseconds(
-                Math.Min(backoff.TotalMilliseconds * 2, 5000));
         }
-        IsRunning = false;
-        StatusChanged?.Invoke("实时已停止");
+        finally
+        {
+            lock (_lifecycleGate)
+            {
+                if (_generation == generation) IsRunning = false;
+            }
+        }
+        ReportStatus(generation, ct, "实时已停止");
     }
 
-    private void Dispatch(string eventName, List<string> dataLines)
+    private bool IsCurrent(long generation, CancellationToken ct) =>
+        Volatile.Read(ref _generation) == generation && !ct.IsCancellationRequested;
+
+    private void ReportStatus(long generation, CancellationToken ct, string status)
     {
-        if (dataLines.Count == 0) return;
+        if (IsCurrent(generation, ct)) StatusChanged?.Invoke(status);
+    }
+
+    private void Dispatch(string eventName, List<string> dataLines,
+        long generation, CancellationToken ct)
+    {
+        if (!IsCurrent(generation, ct) || dataLines.Count == 0) return;
         var data = string.Join("\n", dataLines);
         try
         {
@@ -138,7 +194,8 @@ public sealed class OasStatsStream : IAsyncDisposable
                             PropertyNameCaseInsensitive = true,
                             PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
                         });
-                    if (day is not null) SnapshotReceived?.Invoke(day);
+                    if (day is not null && IsCurrent(generation, ct))
+                        SnapshotReceived?.Invoke(day);
                     break;
                 }
                 case "update":
@@ -149,7 +206,8 @@ public sealed class OasStatsStream : IAsyncDisposable
                             PropertyNameCaseInsensitive = true,
                             PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
                         });
-                    if (upd is not null) UpdateReceived?.Invoke(upd);
+                    if (upd is not null && IsCurrent(generation, ct))
+                        UpdateReceived?.Invoke(upd);
                     break;
                 }
                 case "heartbeat":
@@ -166,7 +224,6 @@ public sealed class OasStatsStream : IAsyncDisposable
     public ValueTask DisposeAsync()
     {
         Stop();
-        _cts?.Dispose();
         return ValueTask.CompletedTask;
     }
 }
