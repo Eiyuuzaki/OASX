@@ -382,21 +382,15 @@ public partial class SettingsPage : UserControl
 
     private void SaveBackend_Click(object sender, RoutedEventArgs e)
     {
-        var addr = BackendBox.Text.Trim().TrimEnd('/');
-        if (string.IsNullOrEmpty(addr))
+        // 与首次引导共用同一套校验（TryAddress）：拒绝 UserInfo/Query/Fragment，
+        // 只接受 HTTP/HTTPS。旧写法允许带路径和查询串，而凭据按
+        // scheme://host:port 隔离、WebSocket 拼接路径——两套规则会让
+        // 同一端口不同路径的地址共用凭据，串到别的服务上。
+        if (!OasBackendLauncher.TryAddress(BackendBox.Text, local: false, out var addr))
         {
-            BackendStatusText.Text = "请输入后端地址";
+            BackendStatusText.Text = "地址无效：请输入 HTTP/HTTPS 地址，不包含账号、路径或参数";
             return;
         }
-        if (!addr.Contains("://", StringComparison.Ordinal)) addr = "http://" + addr;
-        if (!Uri.TryCreate(addr, UriKind.Absolute, out var uri) ||
-            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
-            string.IsNullOrWhiteSpace(uri.Host))
-        {
-            BackendStatusText.Text = "地址无效：请输入有效的 HTTP/HTTPS 地址";
-            return;
-        }
-        addr = uri.GetLeftPart(UriPartial.Authority) + uri.PathAndQuery.TrimEnd('/');
         var changed = addr != OasSettings.BackendAddress || OasSettings.SetupDeferred;
         var mode = OasSettings.SetupDeferred ? "existing" : OasSettings.Get("onboarding", "existing");
         if (!OasSettings.TrySet(("backendAddress", addr), ("onboarding", mode)))
