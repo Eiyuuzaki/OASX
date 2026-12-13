@@ -400,6 +400,9 @@ public partial class DashboardPage : UserControl
     /// </remarks>
     private static readonly TimeSpan ScrollGracePeriod = TimeSpan.FromMinutes(10);
     private DateTime _lastScrollBoardOk = DateTime.MinValue;
+    /// <summary>上次成功读取的棋盘缓存：宽限期内整体沿用（数值冻结），
+    /// 保证总分/剩余与碎片库存来自同一时点——一半新一半旧比全部旧更误导。</summary>
+    private OasHuijuanApi.HuijuanBoard? _lastScrollBoard;
 
     private async Task LoadScrollBadgeAsync(AccountEntry? entry)
     {
@@ -420,6 +423,14 @@ public partial class DashboardPage : UserControl
         {
             boardMaybe = await OasHuijuanApi.GetBoardAsync(entry.Config);
         }
+        catch (HttpRequestException ex) when (GlobalAccountContext.IsAuthFailure(ex))
+        {
+            // 凭据失效不该静默冻结 10 分钟：直接展示失败并隐藏徽标。
+            if (refresh != _refresh) return;
+            ShowAuthFailure(GlobalAccountContext.DescribeAuthFailure(ex));
+            ScrollBadge.Visibility = Visibility.Collapsed;
+            return;
+        }
         catch
         {
             // 网络失败/超时：走宽限期逻辑，不当场隐藏
@@ -430,15 +441,21 @@ public partial class DashboardPage : UserControl
         if (boardOk)
         {
             _lastScrollBoardOk = DateTime.Now;
+            _lastScrollBoard = board;
+        }
+        else
+        {
+            // 宽限期沿用上次成功棋盘；没有缓存就无事可展示
+            board = _lastScrollBoard;
         }
         var anyActive = boardOk && (
             board!.Active ||
             board.Scrolls.Any(sc => TryParseDate(sc.EndText) is { } end && end > DateTime.Now));
         if (!anyActive)
         {
-            if (boardOk || DateTime.Now - _lastScrollBoardOk >= ScrollGracePeriod)
+            if (boardOk || board is null || DateTime.Now - _lastScrollBoardOk >= ScrollGracePeriod)
             {
-                // 活动确实结束，或超过宽限期仍读不到 → 隐藏
+                // 活动确实结束、无缓存，或超过宽限期仍读不到 → 隐藏
                 ScrollBadge.Visibility = Visibility.Collapsed;
                 return;
             }
@@ -460,7 +477,14 @@ public partial class DashboardPage : UserControl
                 ScrollRemainPanel.Visibility = Visibility.Visible;
                 ScrollRemainText.Text = FormatCount(remainScore);
             }
-            // board 读不到（宽限期内）：保留上次成功读取的总分/剩余显示
+
+            // 宽限期（棋盘来自缓存）：当日明细一并沿用旧口径，
+            // 不再刷新——避免顶部旧分 + 底部新碎片的混合时点展示。
+            if (!boardOk)
+            {
+                ScrollBadge.Visibility = Visibility.Visible;
+                return;
+            }
 
             var day = await OasResourceApi.GetResourceDayAsync(
                 entry.Config, date, entry.RoleKey);
