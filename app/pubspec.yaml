@@ -79,6 +79,8 @@ dependencies:
   drift_flutter: 0.3.1
   flutter_secure_storage: ^11.2.0
   web: ^1.1.2
+  oas_platform:
+    path: ../packages/oas_platform
 
 flutter_launcher_icons:
   android: true
