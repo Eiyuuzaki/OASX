@@ -2,6 +2,7 @@ package com.oas.oasx.mobile
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -120,6 +121,11 @@ fun OasxApp(
     var tab by remember { mutableIntStateOf(0) }
     // 二级页栈：MorePage 的工具页。BackKey 优先退二级页。
     var tool by rememberSaveable { mutableStateOf<ToolPage?>(null) }
+    // 工具网格（MorePage）是否打开；工具页返回时回到网格。
+    var showMore by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = tool != null || showMore) {
+        if (tool != null) tool = null else showMore = false
+    }
     val effectiveTab = if (Prefs.backend.isBlank()) 4 else tab
     val snackbar = remember { SnackbarHostState() }
 
@@ -134,9 +140,10 @@ fun OasxApp(
             NavigationBar {
                 tabs.forEach { (label, icon, index) ->
                     NavigationBarItem(
-                        selected = effectiveTab == index && tool == null,
+                        selected = effectiveTab == index && tool == null && !showMore,
                         onClick = {
                             tool = null
+                            showMore = false
                             tab = index
                         },
                         icon = { Icon(icon, contentDescription = label) },
@@ -158,11 +165,14 @@ fun OasxApp(
                     onBack = { tool = null },
                     context = context,
                 )
-                null -> when (effectiveTab) {
+                null -> if (showMore) MorePage(
+                    backend = Prefs.backend,
+                    onOpen = { tool = it },
+                ) else when (effectiveTab) {
                     0 -> HomePage(
                         backend = Prefs.backend,
-                        onOpenTools = { tool = ToolPage.Huijuan },
-                        onOpenMore = { tool = null },
+                        onOpenTools = { showMore = true },
+                        onOpenMore = { showMore = true },
                     )
                     1 -> AssetsPage(Prefs.backend)
                     2 -> TasksPage(Prefs.backend)
