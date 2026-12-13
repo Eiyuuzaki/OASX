@@ -29,13 +29,13 @@ public sealed class RunRecordVm
 /// </summary>
 public partial class DashboardPage : UserControl
 {
-    private OasScriptSocket? _socket;
+    /// <summary>调度器跟随器：该角色全部调度器各一条 WS，跟随正在运行的那个。</summary>
+    private readonly SchedulerFollower _follower = new();
 
     private static string TodayKey => DateTime.Today.ToString("yyyy-MM-dd");
     private bool _schedulerRunning;
     private DeviceCurrent? _lastDevice;
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(30) };
-    private string _currentConfig = "";
     private int _refresh;
     private bool _serviceOk;
     private string? _authMessage;
@@ -44,6 +44,16 @@ public partial class DashboardPage : UserControl
     {
         InitializeComponent();
         StartBtn.IsEnabled = StopBtn.IsEnabled = false;
+        _follower.EffectiveConfigChanged += OnEffectiveConfigChanged;
+        _follower.StateReceived += state => OnStateReceived(_follower.ActiveSocket, state);
+        _follower.ScheduleReceived += sched => OnScheduleReceived(_follower.ActiveSocket, sched);
+        // ⚠️ InvokeAsync 而非 Invoke：WS 重连失败会在线程池上同步回调 StatusChanged，
+        // 而 Loaded/RaiseEvent 的同步初始化链可能尚未让出 UI 线程——
+        // Invoke 会在这里与 awaiting continuation 互相等待（死锁实测踩过）。
+        _follower.StatusChanged += status => Dispatcher.InvokeAsync(() =>
+        {
+            if (!_schedulerRunning) SchedulerStateText.Text = status;
+        });
         Loaded += (_, _) =>
         {
             var ctx = GlobalAccountContext.Instance;
@@ -76,11 +86,20 @@ public partial class DashboardPage : UserControl
         DisconnectScheduler();
     }
 
+    /// <summary>active 调度器变化（跟随切换 / 空闲粘性变化）→ 重载按 config 的数据。</summary>
+    private async void OnEffectiveConfigChanged()
+    {
+        if (!IsLoaded) return;
+        var entry = GlobalAccountContext.Instance.Current;
+        if (entry is null) return;
+        SetScheduler(null, null);
+        await RefreshTodayStatsAsync(FollowedConfig(entry));
+        SetDevice(await TryGetDeviceAsync());
+    }
+
     private void DisconnectScheduler()
     {
-        _socket?.Stop();
-        _socket = null;
-        _currentConfig = "";
+        _follower.Unbind();
         _lastState = null;
         _serviceOk = false;
         SetScheduler(null, null);
@@ -574,19 +593,9 @@ public partial class DashboardPage : UserControl
             }
             AccountNameText.Text = entry.Name;
             AccountDetailText.Text = $"Lv{entry.Level} · {entry.ServerName} · 调度器 {entry.Config}";
-            if (entry.Config != _currentConfig)
-            {
-                DisconnectScheduler();
-                _currentConfig = entry.Config;
-                var socket = _socket = new OasScriptSocket();
-                socket.StateReceived += state => OnStateReceived(socket, state);
-                socket.ScheduleReceived += sched => OnScheduleReceived(socket, sched);
-                socket.Start(entry.Config);
-            }
+            RebindFollower(entry);
             SetOasService(true, "正常");
-            DeviceCurrent? device = null;
-            try { device = await OasDeviceApi.GetCurrentAsync(entry.Config); }
-            catch (Exception ex) when (!GlobalAccountContext.IsAuthFailure(ex)) { }
+            DeviceCurrent? device = await TryGetDeviceAsync();
             if (Stale()) return false;
             SetDevice(device);
             return true;
@@ -603,6 +612,43 @@ public partial class DashboardPage : UserControl
             SetOasService(false, "不可达");
         }
         return false;
+    }
+
+    /// <summary>按当前账号身份取回它所属的调度器组并绑定跟随器。
+    /// 列表未变化时 Rebind 幂等（不重建 socket）。</summary>
+    private void RebindFollower(AccountEntry entry)
+    {
+        var ctx = GlobalAccountContext.Instance;
+        var canonical = entry.Config;
+        List<string> schedulers;
+        try
+        {
+            var identity = GlobalAccountContext.IdentityKey(entry);
+            var option = ctx.BuildOptions().FirstOrDefault(o =>
+                GlobalAccountContext.IdentityKey(o.Entry) == identity);
+            // 身份组里按绑定顺序排列：canonical 优先，其余按名字序（选择状态机按序取第一个 RUNNING）
+            var others = (option?.Schedulers ?? [])
+                .Where(c => c != canonical)
+                .OrderBy(c => c, StringComparer.Ordinal);
+            schedulers = [canonical, .. others];
+        }
+        catch
+        {
+            schedulers = [canonical];
+        }
+        _follower.Rebind(schedulers, canonical);
+    }
+
+    /// <summary>跟随目标 config：当前账号的 canonical（资产/日期数据源）。</summary>
+    private static string FollowedConfig(AccountEntry entry) => entry.Config;
+
+    /// <summary>设备状态（跟随器所在后端、当前账号的 canonical）。</summary>
+    private async Task<DeviceCurrent?> TryGetDeviceAsync()
+    {
+        var entry = GlobalAccountContext.Instance.Current;
+        if (entry is null) return null;
+        try { return await OasDeviceApi.GetCurrentAsync(entry.Config); }
+        catch (Exception ex) when (!GlobalAccountContext.IsAuthFailure(ex)) { return null; }
     }
 
     private void SetOasService(bool ok, string label)
@@ -635,21 +681,21 @@ public partial class DashboardPage : UserControl
 
     // ==================== 调度器（WS 实时） ====================
 
-    private void OnStateReceived(OasScriptSocket source, string state)
+    private void OnStateReceived(OasScriptSocket? source, string state)
     {
-        Dispatcher.Invoke(() =>
+        Dispatcher.InvokeAsync(() =>
         {
-            if (source != _socket) return;
+            if (source is null || source != _follower.ActiveSocket) return;
             _lastState = state;
             SetScheduler(state, null);
         });
     }
 
-    private void OnScheduleReceived(OasScriptSocket source, ScheduleData sched)
+    private void OnScheduleReceived(OasScriptSocket? source, ScheduleData sched)
     {
-        Dispatcher.Invoke(() =>
+        Dispatcher.InvokeAsync(() =>
         {
-            if (source != _socket) return;
+            if (source is null || source != _follower.ActiveSocket) return;
             SetScheduler(_lastState, sched);
 
             // 今日待执行 = pending + waiting
@@ -702,16 +748,21 @@ public partial class DashboardPage : UserControl
         // ★ state 为 null（schedule 消息）时用缓存的上次权威状态；
         //   绝不能从 sched.Running 推断——后端 running 槽位语义是
         //   「下一个要跑的任务」，停止时也有值，会导致停止后仍显示运行中。
+        var active = _follower.ActiveConfig;
         var effectiveState = state ?? _lastState;
         var running = effectiveState is not null
             ? effectiveState.Contains("RUNNING", StringComparison.OrdinalIgnoreCase)
             : sched?.Running is not null && sched.Running.Name.Length > 0
-              && _socket?.IsRunning == true;
+              && _follower.ActiveSocket?.IsRunning == true;
         _schedulerRunning = running;
 
         SchedulerDot.Fill = new SolidColorBrush(running
             ? Color.FromRgb(0x16, 0xA3, 0x4A) : Color.FromRgb(0x8A, 0x8A, 0x8A));
-        SchedulerStateText.Text = running ? "运行中" : (state ?? "空闲/停止");
+        // 把跟随对象亮出来：显示的是"当前在跑的调度器"，
+        // 空闲时是粘性目标（本次会话最后在跑的）或 canonical。
+        SchedulerStateText.Text = active.Length > 0
+            ? $"{active} · {(running ? "运行中" : "空闲")}"
+            : (state ?? "空闲/停止");
         StartBtn.IsEnabled = _serviceOk && !running;
         StopBtn.IsEnabled = _serviceOk && running;
 
@@ -720,7 +771,9 @@ public partial class DashboardPage : UserControl
         if (!running)
         {
             CurrentTaskName.Text = "当前没有执行任务";
-            CurrentTaskDetail.Text = "调度器未运行——在工作台启动后开始执行";
+            CurrentTaskDetail.Text = active.Length > 0
+                ? $"调度器 {active} 未运行——在工作台启动后开始执行"
+                : "调度器未运行——在工作台启动后开始执行";
         }
         RecomputeReminders();
     }
@@ -798,7 +851,8 @@ public partial class DashboardPage : UserControl
         }
         else if (!_schedulerRunning)
         {
-            var config = GlobalAccountContext.Instance.Current?.Config ?? "";
+            var config = _follower.ActiveConfig;
+            config = config.Length > 0 ? config : GlobalAccountContext.Instance.Current?.Config ?? "";
             reminders.Add($"调度器 {config} 未运行——在工作台启动后开始执行任务");
         }
         if (_lastDevice is { Online: false } dev)
@@ -812,16 +866,22 @@ public partial class DashboardPage : UserControl
 
     // ==================== 操作（仅真实端点） ====================
 
+    /// <summary>启停按钮的目标调度器：跟随对象（粘性目标或正在运行的），
+    /// 未绑定时回退账号 canonical。抽出以便直接单测。</summary>
+    private static string StartStopTarget(SchedulerFollower follower, AccountEntry entry) =>
+        follower.ActiveConfig.Length > 0 ? follower.ActiveConfig : entry.Config;
+
     private async void StartBtn_Click(object sender, RoutedEventArgs e)
     {
         if (!_serviceOk || GlobalAccountContext.Instance.Current is not { } entry) return;
+        var target = StartStopTarget(_follower, entry);
         var refresh = _refresh;
         StartBtn.IsEnabled = false;
         try
         {
-            var (ok, body) = await OasApi.StartScriptAsync(entry.Config);
+            var (ok, body) = await OasApi.StartScriptAsync(target);
             if (refresh != _refresh) return;
-            StateTextFromOp(ok, ok ? "已发送启动" : $"启动失败：{body}");
+            StateTextFromOp(ok, ok ? $"已发送启动（{target}）" : $"启动失败：{body}");
             await Task.Delay(1200);   // 等后端状态传播
             if (refresh == _refresh) await RefreshAllAsync();
         }
@@ -838,13 +898,15 @@ public partial class DashboardPage : UserControl
     private async void StopBtn_Click(object sender, RoutedEventArgs e)
     {
         if (!_serviceOk || GlobalAccountContext.Instance.Current is not { } entry) return;
+        // 与启动同目标：停止的是当前跟随（正在运行）的调度器
+        var target = StartStopTarget(_follower, entry);
         var refresh = _refresh;
         StopBtn.IsEnabled = false;
         try
         {
-            var (ok, body) = await OasApi.StopScriptAsync(entry.Config);
+            var (ok, body) = await OasApi.StopScriptAsync(target);
             if (refresh != _refresh) return;
-            StateTextFromOp(ok, ok ? "已发送停止" : $"停止失败：{body}");
+            StateTextFromOp(ok, ok ? $"已发送停止（{target}）" : $"停止失败：{body}");
             await Task.Delay(1200);
             if (refresh == _refresh) await RefreshAllAsync();
         }
