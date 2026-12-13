@@ -101,7 +101,8 @@ public sealed class SchedulerFollower : IDisposable
             {
                 var socket = new OasScriptSocket();
                 var captured = config;
-                socket.StateReceived += state => OnState(captured, state);
+                socket.StateReceived += state => OnState(captured, new SchedulerState(captured, state, null));
+                socket.StructuredStateReceived += state => OnState(captured, state);
                 socket.ScheduleReceived += sched => OnSchedule(captured, sched);
                 socket.StatusChanged += status => OnStatus(captured, status);
                 _sockets[config] = socket;

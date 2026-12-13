@@ -33,7 +33,8 @@ public sealed class OasScriptSocket : IDisposable
     private const int MaxMessageBytes = 1024 * 1024;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
-    public event Action<SchedulerState>? StateReceived;
+    public event Action<string>? StateReceived;
+    public event Action<SchedulerState>? StructuredStateReceived;
     public event Action<ScheduleData>? ScheduleReceived;
     public event Action<string>? StatusChanged;
 
@@ -215,7 +216,8 @@ public sealed class OasScriptSocket : IDisposable
                     var serial = root.TryGetProperty("serial", out var serialEl) &&
                         serialEl.ValueKind == JsonValueKind.String
                         ? serialEl.GetString() : null;
-                    StateReceived?.Invoke(new SchedulerState(config, state, serial));
+                    StateReceived?.Invoke(state);
+                    StructuredStateReceived?.Invoke(new SchedulerState(config, state, serial));
                 }
             }
             if (root.TryGetProperty("schedule", out var schedEl) &&
