@@ -32,6 +32,12 @@ final secondaryMenuProvider = Provider.autoDispose
                 (id: 'home', label: '主页', path: '/homeview'),
                 (id: 'updater', label: '更新器', path: '/updaterview'),
                 (id: 'tools', label: '工具', path: '/toolview'),
+                (
+                  id: 'notification_test',
+                  label: '通知测试',
+                  path: '/notificationtestview',
+                ),
+                (id: 'notifications', label: '通知', path: '/notificationsview'),
               ],
             ),
           ];

@@ -9,8 +9,10 @@ import 'package:oasx/ui/common/navigator/menu_view.dart';
 import 'package:oasx/ui/config/args_view.dart';
 import 'package:oasx/ui/connection/login_page.dart';
 import 'package:oasx/ui/home/home_view.dart';
+import 'package:oasx/ui/home/notification_test_view.dart';
 import 'package:oasx/ui/home/tool_view.dart';
 import 'package:oasx/ui/home/updater_view.dart';
+import 'package:oasx/ui/notifications/notifications_view.dart';
 import 'package:oasx/ui/onboarding/setup_page.dart';
 import 'package:oasx/ui/overview/overview_view.dart';
 import 'package:oasx/ui/settings/appearance_page.dart';
@@ -89,6 +91,16 @@ class AppRouter extends RootStackRouter {
           path: HomeView.path,
           page: HomeRoute.page,
           meta: HomeView.routeMeta,
+        ),
+        AutoRoute(
+          path: NotificationTestView.path,
+          page: NotificationTestRoute.page,
+          meta: NotificationTestView.routeMeta,
+        ),
+        AutoRoute(
+          path: NotificationsView.path,
+          page: NotificationsRoute.page,
+          meta: NotificationsView.routeMeta,
         ),
         AutoRoute(
           path: ToolView.path,
