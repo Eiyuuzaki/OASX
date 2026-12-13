@@ -56,7 +56,7 @@ app/lib/
 
 数据流：`主题相关状态 + ThemePack → 强调色与明暗视觉计算 → ThemeData / ThemeExtension → 页面和部件`。默认玻璃沿用 dsh-go 的未选择主题包状态，不通过额外的 default 主题包替代其原有语义。
 
-保留 buildLightTheme、buildDarkTheme、applyThemePackScheme、applyThemePackColors、applyThemePackSurfaces、applyThemePackTypography 和 buildDshThemeStyle 的计算及调用关系；含品牌名的函数对应改为 OASX 命名。页面和弹层通过当前 Theme 及扩展读取结果，不再并行维护另一套配色和默认值。
+排版字段退役、字体应用暂停及两档字重按 [design.md](design.md) 第 6–9 节执行。其余保留 buildLightTheme、buildDarkTheme、applyThemePackScheme、applyThemePackColors、applyThemePackSurfaces、applyThemePackTypography 和 buildDshThemeStyle 的计算及调用关系；含品牌名的函数对应改为 OASX 命名。页面和弹层通过当前 Theme 及扩展读取结果，不再并行维护另一套配色和默认值。
 
 ## 允许的适配
 
