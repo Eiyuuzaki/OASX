@@ -98,7 +98,7 @@ public partial class DashboardPage : UserControl
             var entry = GlobalAccountContext.Instance.Current;
             if (entry is null) return;
             SetScheduler(null, null);
-            await RefreshTodayStatsAsync(ExecConfig(entry));
+            await RefreshTodayStatsAsync(StatsSchedulers(entry));
             SetDevice(await TryGetDeviceAsync());
         });
     }
@@ -386,7 +386,7 @@ public partial class DashboardPage : UserControl
         if (IsLoaded) _ = LoadFosterDashAsync();
         if (entry is null) return;
         await LoadScrollBadgeAsync(entry);
-        if (refresh == _refresh && version == ctx.AuthVersion) await RefreshTodayStatsAsync(ExecConfig(entry));
+        if (refresh == _refresh && version == ctx.AuthVersion) await RefreshTodayStatsAsync(StatsSchedulers(entry));
     }
 
     /// <summary>绘卷碎片贡献分值：大=100 / 中=20 / 小=10，其余 1:1。
@@ -647,12 +647,13 @@ public partial class DashboardPage : UserControl
         _follower.Rebind(schedulers, canonical);
     }
 
-    /// <summary>执行口径 config：跟随器的 active（正在运行/粘性的调度器），
-    /// 未绑定时回退 canonical。任务执行统计（今日次数/时长）跟
-    /// "今天哪个调度器在跑"绑定——跑御灵时 38 次任务记在御灵名下，
-    /// 按 canonical 查只能得到 0。</summary>
-    private string ExecConfig(AccountEntry entry) =>
-        _follower.ActiveConfig.Length > 0 ? _follower.ActiveConfig : entry.Config;
+    /// <summary>执行统计的调度器集合：跟随器绑定的全部真实调度器
+    /// （账号 SourceConfigs 排除 device，截断去重在请求前做），
+    /// 未绑定时回退 canonical。</summary>
+    private IReadOnlyList<string> StatsSchedulers(AccountEntry entry) =>
+        _follower.BoundSchedulers.Count > 0
+            ? _follower.BoundSchedulers
+            : [entry.PrimaryScheduler];
 
     /// <summary>设备状态（跟随器所在后端、当前账号的 canonical）。</summary>
     private async Task<DeviceCurrent?> TryGetDeviceAsync()
@@ -792,14 +793,22 @@ public partial class DashboardPage : UserControl
 
     // ==================== 今日统计 + 执行记录 ====================
 
-    private async Task RefreshTodayStatsAsync(string config)
+    private async Task RefreshTodayStatsAsync(IReadOnlyList<string> schedulers)
     {
         var refresh = _refresh;
         try
         {
             var today = DateTime.Today.ToString("yyyy-MM-dd");
-            var day = await OasStatsApi.GetDayAsync(config, today);
+            // 按账号聚合：截断去重后并行请求全部调度器，合并为一份
+            // （跑御灵 8 次 + oas1 38 次 = 今日 46 次，单查 canonical 只得子集）
+            var distinct = schedulers
+                .DistinctBy(OasStatsApi.StatsKey)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            var days = await Task.WhenAll(distinct.Select(config =>
+                OasStatsApi.GetDayAsync(config, today)));
             if (refresh != _refresh) return;
+            var day = OasStatsApi.MergeDays(days);
             if (day is null || day.TotalTaskRunCount == 0)
             {
                 TodayDoneText.Text = "0";
