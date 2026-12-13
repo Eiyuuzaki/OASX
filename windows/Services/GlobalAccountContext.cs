@@ -47,6 +47,7 @@ public sealed class GlobalAccountContext
 
     public void ResetForAuthChange()
     {
+        bool clearSelection;
         lock (_loadGate)
         {
             AuthVersion++;
@@ -60,16 +61,17 @@ public sealed class GlobalAccountContext
             {
                 if (Current is null && !OasSettings.Set(CurrentAccountKey, ""))
                     Diag("ResetForAuthChange: 清除账号键落盘失败，重启后可能恢复旧账号");
-                else if (Current is not null) SetCurrent(null);
             }
             finally
             {
                 _loadTask = null;
             }
+            clearSelection = Current is not null;
         }
-    }
-
-    internal static bool IsAuthFailure(Exception ex) => ex is HttpRequestException
+        // SetCurrent 会触发 CurrentChanged 订阅者（页面同步回调），
+        // 必须在锁外执行——回调可能重入 LoadAccountsAsync。
+        if (clearSelection) SetCurrent(null);
+    }    internal static bool IsAuthFailure(Exception ex) => ex is HttpRequestException
         { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden };
 
     internal static (string Label, string Message) DescribeAuthFailure(HttpRequestException ex) =>
@@ -157,6 +159,16 @@ public sealed class GlobalAccountContext
             error = $"账号加载失败：{ex.Message}";
         }
 
+        // 锁内只做状态提交，回调一律收集后在锁外发——
+        // AccountsLoaded/CurrentChanged 的订阅者（页面）会重入
+        // LoadAccountsAsync/ResetForAuthChange，在锁内执行会自锁或半更新。
+        // ⚠️ _loadTask 在通知全部发完前保持占位：回调里的
+        // LoadAccountsAsync 看到 _loadTask 非空就共享本轮而不是开新一轮，
+        // 否则通知 → 回调 → 重载 → 再通知会无限递归（旧版锁内执行的
+        // 隐式保护，移出锁后必须显式保留）。
+        List<Action>? notifications = null;
+        AccountEntry? reconcileTarget = null;
+        Exception? commitFailure = null;
         lock (_loadGate)
         {
             try
@@ -169,23 +181,50 @@ public sealed class GlobalAccountContext
                 if (accounts is not null)
                 {
                     _accounts = accounts;
-                    ReconcileCurrent();
+                    // 锁内只算出目标；SetCurrent（触发 CurrentChanged 订阅者）
+                    // 在锁外执行。
+                    reconcileTarget = ComputeReconcileTarget();
                 }
-                // 选择变化或完成通知本身也可能重入重置。
-                foreach (Action notify in AccountsLoaded?.GetInvocationList() ?? [])
-                {
-                    if (_loadTask != flight) break;
-                    notify();
-                }
+                notifications = [.. AccountsLoaded?.GetInvocationList().Cast<Action>() ?? []];
             }
             catch (Exception ex)
             {
+                commitFailure = ex;
                 completion.TrySetException(ex);
             }
             finally
             {
-                if (_loadTask == flight) _loadTask = null;
                 completion.TrySetResult();
+            }
+        }
+        if (commitFailure is not null)
+        {
+            lock (_loadGate)
+            {
+                if (_loadTask == flight) _loadTask = null;
+            }
+            return;
+        }
+        var versionAtNotify = AuthVersion;
+        // 先提交账号选择（若目标与当前不同会触发一次 CurrentChanged），
+        // 再发完成通知；AuthVersion 变化说明期间发生了重置，全部作废。
+        if (reconcileTarget is not null && AuthVersion == versionAtNotify)
+            SetCurrent(reconcileTarget);
+        try
+        {
+            foreach (var notify in notifications)
+            {
+                if (AuthVersion != versionAtNotify) break;
+                notify();
+            }
+        }
+        finally
+        {
+            // 通知链结束才释放占位；期间 ResetForAuthChange 已把
+            // _loadTask 换成 CompletedTask，此处不得覆盖新一轮的占位。
+            lock (_loadGate)
+            {
+                if (_loadTask == flight) _loadTask = null;
             }
         }
     }
@@ -217,7 +256,8 @@ public sealed class GlobalAccountContext
         return (accounts, error.Length == 0 ? null : error);
     }
 
-    private void ReconcileCurrent()
+    /// <summary>锁内调用：只计算应恢复/保持的账号目标，不触发事件。</summary>
+    private AccountEntry? ComputeReconcileTarget()
     {
         var options = BuildOptions();
         var previous = Current;
@@ -236,7 +276,7 @@ public sealed class GlobalAccountContext
             target = restored is null ? options.FirstOrDefault()?.Entry
                 : options.FirstOrDefault(o => IdentityKey(o.Entry) == IdentityKey(restored))?.Entry;
         }
-        SetCurrent(target);
+        return target;
     }
 
     /// <summary>账号上下文诊断（exe 目录 account_restore.log）。</summary>
