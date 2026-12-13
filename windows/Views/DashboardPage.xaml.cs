@@ -598,7 +598,9 @@ public partial class DashboardPage : UserControl
                 return true;
             }
             AccountNameText.Text = entry.Name;
-            AccountDetailText.Text = $"Lv{entry.Level} · {entry.ServerName} · 调度器 {entry.Config}";
+            // 小字描述资产归属（聚合语义），与右侧"调度器 X · 运行中"（执行
+            // 跟随对象）区分——两者常不同，同用"调度器"字样会让人以为是矛盾。
+            AccountDetailText.Text = $"Lv{entry.Level} · {entry.ServerName} · 资产记录 {entry.Config}";
             RebindFollower(entry);
             SetOasService(true, "正常");
             DeviceCurrent? device = await TryGetDeviceAsync();
