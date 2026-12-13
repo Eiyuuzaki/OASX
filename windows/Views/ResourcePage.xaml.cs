@@ -264,13 +264,19 @@ public partial class ResourcePage : UserControl
             day.Date != request.Date)
             throw new InvalidDataException("资产响应与请求账号或日期不一致");
         var cards = BuildCards(AggregateCards(day.Items));
-        CommitCards(request, cards, request.Date!, $"{request.Date} · {cards.Count} 项资产");
+        CommitCards(request, cards, request.Date!, day.Items, null,
+            $"{request.Date} · {cards.Count} 项资产");
     }
 
     private async Task LoadLedgerAsync(ViewRequest request)
     {
+        if (!int.TryParse(request.Mode, out var days))
+        {
+            ShowEmpty("未知视图模式");
+            return;
+        }
         var ledger = await OasResourceApi.GetLedgerAsync(request.Account.Config,
-            request.Account.RoleKey, int.Parse(request.Mode), request.Token);
+            request.Account.RoleKey, days, request.Token);
         if (!IsCurrent(request)) return;
         if (ledger is null || ledger.Items.Count == 0)
         {
@@ -280,7 +286,7 @@ public partial class ResourcePage : UserControl
         if (ledger.ConfigName != request.Account.Config || ledger.RoleKey != request.Account.RoleKey)
             throw new InvalidDataException("账本响应与请求账号不一致");
         var raw = ledger.Items.Select(i =>
-            new OasResourceApi.ResourceItem(i.Id, i.Name, i.Icon, i.Count, i.Delta));
+            new OasResourceApi.ResourceItem(i.Id, i.Name, i.Icon, i.Count, i.Delta)).ToList();
         var visible = AggregateCards(raw);
         var first = ledger.Items.GroupBy(i => i.Name)
             .ToDictionary(g => g.Key, g => g.Sum(i => i.FirstCount ?? 0));
@@ -288,17 +294,20 @@ public partial class ResourcePage : UserControl
         var baseline = ledger.BaseDate.Length > 0 ? $"基线 {ledger.BaseDate}" : "基线缺失";
         var up = visible.Count(x => (x.Delta ?? 0) > 0);
         var down = visible.Count(x => (x.Delta ?? 0) < 0);
-        CommitCards(request, cards, $"{ledger.FirstDate}~{ledger.LastDate}",
+        CommitCards(request, cards, $"{ledger.FirstDate}~{ledger.LastDate}", raw, first,
             $"账本 {ledger.FirstDate} → {ledger.LastDate}（{baseline}）· " +
             $"涨 {up} 项 / 跌 {down} 项 · 共 {cards.Count} 项");
     }
 
     private void CommitCards(ViewRequest request, IReadOnlyList<AssetCardVm> cards,
-        string dateLabel, string status)
+        string dateLabel,
+        IReadOnlyList<OasResourceApi.ResourceItem> rawItems,
+        IReadOnlyDictionary<string, long>? firstByName,
+        string status)
     {
         if (!IsCurrent(request)) return;
         AssetCards.ItemsSource = cards;
-        _rendered = new(request, cards, dateLabel);
+        _rendered = new(request, cards, dateLabel, rawItems, firstByName);
         EmptyText.Visibility = cards.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         EmptyText.Text = "没有可展示的资产";
         StatusText.Text = status;
@@ -318,7 +327,17 @@ public partial class ResourcePage : UserControl
         if (!_pinned.Remove(pinKey)) _pinned.Add(pinKey);
         if (!OasSettings.Set(PinnedKey, string.Join(';', _pinned)))
             StatusText.Text = "置顶保存失败：请检查当前用户的目录写入权限";
-        await ReloadCurrentViewAsync();
+        // 缓存重排：置顶只是展示排序，原始数据就在 _rendered 里，
+        // 重新跑聚合管线即可——重新请求后端既慢又会在弱网下闪空白。
+        if (_rendered is not { } rendered || !IsCurrent(rendered.Request))
+        {
+            await ReloadCurrentViewAsync();
+            return;
+        }
+        var visible = AggregateCards(rendered.RawItems);
+        var cards = BuildCards(visible, rendered.FirstByName);
+        CommitCards(rendered.Request, cards, rendered.DateLabel,
+            rendered.RawItems, rendered.FirstByName, StatusText.Text);
     }
 
     private async void AssetCard_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)

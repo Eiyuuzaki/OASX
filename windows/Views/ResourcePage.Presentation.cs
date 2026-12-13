@@ -6,6 +6,18 @@ namespace OASX.Views;
 
 public sealed class AssetCardVm
 {
+    private static readonly Brush PinnedBrush = Freeze(Color.FromRgb(0x00, 0x78, 0xD4));
+    private static readonly Brush IdlePinBrush = Freeze(Color.FromRgb(0x8A, 0x8A, 0x8A));
+    private static readonly Brush UpBrush = Freeze(Color.FromRgb(0x4C, 0xAF, 0x50));
+    private static readonly Brush DownBrush = Freeze(Color.FromRgb(0xE5, 0x53, 0x53));
+
+    private static Brush Freeze(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+
     public string Name { get; init; } = "";
     public string CountText { get; init; } = "";
     public string DeltaText { get; init; } = "";
@@ -15,14 +27,37 @@ public sealed class AssetCardVm
     public ImageSource? IconImage { get; init; }
     public string PinKey { get; init; } = "";
     public bool IsPinned { get; init; }
-    public FrameworkElement PinIcon { get; init; } =
-        new Wpf.Ui.Controls.SymbolIcon(Wpf.Ui.Controls.SymbolRegular.Pin24);
+    /// <summary>图钉色：置顶 accent / 未置顶中性灰（模板里 SymbolIcon 直接绑定）。</summary>
+    public Brush PinBrush { get; init; } = IdlePinBrush;
+
+    public static AssetCardVm Build(OasResourceApi.ResourceItem item, bool pinned,
+        IReadOnlyDictionary<string, long>? firstByName = null)
+    {
+        var baseline = firstByName is not null && firstByName.TryGetValue(item.Name, out var first)
+            ? $"起 {FormatCount(first)}" : "";
+        return new AssetCardVm
+        {
+            Name = item.Name,
+            CountText = FormatCount(item.Count),
+            DeltaText = item.Delta is { } d && d != 0
+                ? FormatDelta(d) : firstByName is null ? "" : "持平",
+            DeltaBrush = (item.Delta ?? 0) >= 0 ? UpBrush : DownBrush,
+            BaselineText = baseline,
+            BaselineVisibility = baseline.Length > 0 ? Visibility.Visible : Visibility.Collapsed,
+            IconImage = LoadIcon(item.Icon),
+            PinKey = CurrencyIconRegistry.BaseName(item.Icon),
+            IsPinned = pinned,
+            PinBrush = pinned ? PinnedBrush : IdlePinBrush,
+        };
+    }
 }
 
 public partial class ResourcePage
 {
     private sealed record RenderedAssets(ViewRequest Request,
-        IReadOnlyList<AssetCardVm> Cards, string DateLabel);
+        IReadOnlyList<AssetCardVm> Cards, string DateLabel,
+        IReadOnlyList<OasResourceApi.ResourceItem> RawItems,
+        IReadOnlyDictionary<string, long>? FirstByName);
 
     private DateTime _lastShareAt = DateTime.MinValue;
     private const int CoreIdCutoff = 901000;
@@ -64,30 +99,8 @@ public partial class ResourcePage
 
     private List<AssetCardVm> BuildCards(IEnumerable<OasResourceApi.ResourceItem> items,
         IReadOnlyDictionary<string, long>? firstByName = null) => items.Select(item =>
-    {
-        var pinKey = CurrencyIconRegistry.BaseName(item.Icon);
-        var pinned = _pinned.Contains(pinKey);
-        var baseline = firstByName is not null && firstByName.TryGetValue(item.Name, out var first)
-            ? $"起 {FormatCount(first)}" : "";
-        return new AssetCardVm
-        {
-            Name = item.Name,
-            CountText = FormatCount(item.Count),
-            DeltaText = item.Delta is { } d && d != 0
-                ? FormatDelta(d) : firstByName is null ? "" : "持平",
-            DeltaBrush = new SolidColorBrush((item.Delta ?? 0) >= 0
-                ? Color.FromRgb(0x4C, 0xAF, 0x50) : Color.FromRgb(0xE5, 0x53, 0x53)),
-            BaselineText = baseline,
-            BaselineVisibility = baseline.Length > 0 ? Visibility.Visible : Visibility.Collapsed,
-            IconImage = LoadIcon(item.Icon),
-            PinKey = pinKey,
-            IsPinned = pinned,
-            PinIcon = new Wpf.Ui.Controls.SymbolIcon(Wpf.Ui.Controls.SymbolRegular.Pin24)
-            {
-                Foreground = pinned ? FindBrush("OasAccentBrush") : FindBrush("OasTextTertiaryBrush"),
-            },
-        };
-    }).ToList();
+        AssetCardVm.Build(item, _pinned.Contains(CurrencyIconRegistry.BaseName(item.Icon)), firstByName))
+        .ToList();
 
     private static Brush FindBrush(string key) =>
         Application.Current.TryFindResource(key) as Brush ?? Brushes.Transparent;

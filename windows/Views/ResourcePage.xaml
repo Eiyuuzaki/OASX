@@ -128,10 +128,12 @@
                                         </StackPanel>
                                     </StackPanel>
                                     <ui:Button HorizontalAlignment="Right" VerticalAlignment="Top"
-                                               Icon="{Binding PinIcon}" Padding="2"
+                                               Padding="2"
                                                Background="Transparent" BorderThickness="0"
                                                ToolTip="置顶 / 取消置顶"
-                                               Click="PinButton_Click" Tag="{Binding PinKey}" />
+                                               Click="PinButton_Click" Tag="{Binding PinKey}">
+                                        <ui:SymbolIcon Symbol="Pin24" Foreground="{Binding PinBrush}" />
+                                    </ui:Button>
                                 </Grid>
                             </Border>
                         </DataTemplate>
