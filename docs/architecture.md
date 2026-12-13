@@ -70,7 +70,7 @@ OASX 是 OAS 的跨平台 Flutter 客户端。**OAS 是服务端，OASX 是客�
 | `app/tool/` | 应用级脚本 | `import_graph.dart`（待建） | 部分 | `release_windows.py` 现有 |
 | `packages/code_editor/` | vendored 编辑器（原 `app/third_party/`） | `lib/code_editor.dart` | 现有 | 路径依赖 `../packages/code_editor` |
 | `packages/oas_client/` | 连接层抽包（纯 Dart，不依赖 Flutter） | — | 待建 | 见 §4 |
-| `packages/oas_platform/` | 平台桥抽包 | — | 待建 | 见 §4 |
+| `packages/oas_platform/` | 通知与托盘通用平台接口 | `lib/oas_platform.dart` | 现有 | App 适配器负责业务映射 |
 | `script/` | 发布说明提取 | `extract_changelog.py` | 现有 | 读 `docs/changelog.md` |
 | `docs/` | 文档本体 | `architecture.md`（本文） | 现有 | 索引见 §9 |
 | `docs/openspec/` | 规范驱动开发 | `规划/`、`specs/`、`changes/` | 现有 | 根目录 `openspec` 是指向它的软链接 |
@@ -203,6 +203,12 @@ cd app && flutter test test/arch/import_direction_test.dart
 **后续更新存储相关实现时，回到本节和 `docs/openspec/changes/theme/code-structure.md` 的"允许的适配"核对，改完同步更新这里的两套介质说明与 `docs/openspec/changes/theme/file-dependencies.md` 的路径表。**`ui/common/surfaces/` 将材质接到既有页面，弹层通过 `ui/common/app_overlay.dart` 取得背景采样。液态玻璃用于弹层容器和窄屏底栏。见[主题文件与依赖报告](openspec/changes/theme/file-dependencies.md)。
 - 跨包规则（`oas_client`、`oas_platform`、`oas_runtime` 之间不得反转、不得引 `lib/src/`）等包落地后并入同一个守卫。
 
+#### 平台包依赖边界
+
+`oas_platform` 不依赖 OASX 应用：通用通知请求、能力和平台点击事件归平台包；业务 `Notice`、`NoticeSink`、主机/会话目标及路由归 App。App 的平台适配器实现 `NoticeSink` 并转换通用请求，平台包不反向实现 App 接口。通道常量只在平台包定义。
+
+`app/test/arch/platform_dependency_test.dart` 检查平台包 `lib/`、`test/`、`tool/`、`example/` 的 import、export、part、URI 型 part of 和条件分支，拒绝引用 `package:oasx/` 或解析到 `app/` 的文件路径；同时检查 pubspec 的依赖、开发依赖和覆盖声明，拒绝应用包名与指向应用的 path。实际扫描 packages/oas_platform，并用临时目录正反例验证扫描器。运行 `cd app && flutter test test/arch`。
+
 ## 3. 原生层
 
 ### 3.1 现状
@@ -223,7 +229,7 @@ Dart 侧 `xxx_bridge.dart` 对应原生侧同名类，通道名 `oasx/platform/x
 | 能力 | Dart | Android | iOS | 桌面 |
 |---|---|---|---|---|
 | 前台服务 | `mobile/foreground_bridge.dart` | `ForegroundBridge.kt` | 不支持 | 不适用 |
-| 通知 | `mobile/notify_bridge.dart` | `NotifyBridge.kt` | `NotifyBridge.swift` | 经 `window_manager`/系统托盘，不支持则显式失败 |
+| 通知 | `mobile/notify_bridge.dart` | `NotifyBridge.kt` | `NotifyBridge.swift` | 独立 `SystemNotificationClient`，不支持则显式失败 |
 | 权限 | `mobile/permission_bridge.dart` | `PermissionBridge.kt` | `PermissionBridge.swift` | 不适用 |
 | 分享 | `mobile/share_bridge.dart` | `ShareBridge.kt` | `ShareBridge.swift` | 不适用 |
 | 窗口 | `desktop/window_bridge.dart` | 不适用 | 不适用 | 由 `window_manager` 实现 |
@@ -240,7 +246,7 @@ Dart 侧 `xxx_bridge.dart` 对应原生侧同名类，通道名 `oasx/platform/x
 
 抽取时机：`ws/` 稳定之后（协议结构、订阅、动作、重连都写完并有测试）。抽取时 `app/lib/ws/` 只留一层再导出，不保留两份实现。
 
-### 4.2 `packages/oas_platform`（待建）
+### 4.2 `packages/oas_platform`
 
 平台桥抽包，理由同上：让能力表与通道定义与 Flutter 应用解耦，各端实现作为 plugin 挂在包下。
 
@@ -406,3 +412,15 @@ OpenSpec 的进行中变更一般含 `proposal.md`、`specs/<capability>/spec.md
 **CI 门禁**：`.github/workflows/ci.yml` 的 `ci-ok` job 汇总 `changes`、`analyze`、`test`。应用改动要求格式、结构守卫、lint 与静态分析、测试全部成功；纯文档改动要求这些 job 正确跳过；范围判定失败或必跑检查异常则汇总失败。`CI OK` 需由维护者在 GitHub 登记为 `solana` 的 PR 必需检查，登记前 CI 只是报告。
 
 引用基线时必须说明口径，不能把「其余通过」写成「测试通过」。
+
+
+### 通知与桌面托盘实现
+
+- `app/lib/notices/`：事件、偏好、纯决策、NoticeSink 与 FIFO 模态许可。
+- `app/lib/state/notifications/`：运行期记录、未读、前后台迁移、点击匹配；仅偏好经 store 门面持久化。
+- `app/lib/ui/notifications/`：横幅和通知中心；`ui/home/notification_test_view.dart` 经真实分派链提供演示入口。
+- `app/lib/state/tray/`：托盘偏好与可用性；`platform/tray/`：图标和业务菜单适配。
+- `app/lib/app.dart`：连接两个独立状态域，未读驱动托盘闪烁；窗口关闭偏好位于设置页，默认退出。
+- `packages/oas_platform/lib/src/`：系统通知和托盘客户端。依赖方向为 App → 平台包 → 第三方插件，平台包不导入 App。
+
+当前尚无真实 OAS 事件订阅接入；通知测试入口不代表远程推送已可用。平台验收状态见 [通知与托盘验证](testing/notifications-and-tray.md)。
