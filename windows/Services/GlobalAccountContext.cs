@@ -383,14 +383,22 @@ public sealed class GlobalAccountContext
             .GroupBy(IdentityKey)
             .Select(g =>
             {
-                // canonical = 该身份下数据最新的调度器（LatestDate 是各 config
-                // 自己的最新日期；并集 Dates 在同身份条目间无差异，不能用于判定）
+                // canonical = 该身份下数据最新的**真实调度器**条目（排除
+                // "device" 采集目录——对它查 stats/发 start 会在后端建出
+                // 假调度器）。LatestDate 是各 config 自己的最新日期；
+                // 并集 Dates 在同身份条目间无差异，不能用于判定。
                 var canonical = g
                     .OrderByDescending(a => a.LatestDate)
+                    .ThenBy(a => a.Config == "device" ? 1 : 0)
                     .First();
-                var schedulers = g.Select(a => a.Config)
+                // Schedulers = 该角色全部真实调度器（SourceConfigs 含聚合端点
+                // 下发的多目录 + 各条目 Config），排除 "device"（采集目录，
+                // 不是调度器——跟随器和启停都不能对它建 WS/POST start）。
+                var schedulers = g.SelectMany(a => a.SourceConfigs)
+                    .Concat(g.Select(a => a.Config))
+                    .Where(c => c != "device")
                     .Distinct()
-                    .OrderBy(c => c)
+                    .OrderBy(c => c, StringComparer.Ordinal)
                     .ToList();
                 return new AccountOption
                 {
