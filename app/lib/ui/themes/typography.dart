@@ -5,6 +5,8 @@
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
+import 'package:oasx/ui/themes/platform_fonts.dart';
+
 /// 字体规范:**系统无衬线负责一切文字,等宽只给代码**。
 ///
 /// ## 为什么不打包中文字体、也不用衬线标题
@@ -49,12 +51,45 @@ abstract final class AppType {
     FontFeature.disable('liga'),
   ];
 
-  /// 等宽回退:系统等宽 → 中文(代码注释里的中文落到系统黑体)。
-  static const monoFallback = <String>[
-    'monospace',
-    'Noto Sans Mono CJK SC',
-    'Noto Sans CJK SC',
-  ];
+  /// 等宽回退:平台等宽 → 中文(代码注释里的中文落到系统黑体)。
+  /// 见 docs/openspec/changes/theme/design.md 第 6.3 节。
+  static List<String> get monoFallback => AppPlatformFonts.current.monoFallback;
+
+  /// 只有两档字重：500 及以下归 400，600 及以上归 700。
+  /// 中文字体普遍缺中间档，统一到两档才能在各端得到相同的层级关系，
+  /// 见 design.md 第 8 节。未指定的字重保持 null 以继续继承。
+  static FontWeight? snapWeight(FontWeight? weight) {
+    if (weight == null) return null;
+    return weight.index <= FontWeight.w500.index
+        ? FontWeight.w400
+        : FontWeight.w700;
+  }
+
+  static TextStyle twoTier(TextStyle style) {
+    final snapped = snapWeight(style.fontWeight);
+    return snapped == null || snapped == style.fontWeight
+        ? style
+        : style.copyWith(fontWeight: snapped);
+  }
+
+  /// 把两档规则铺到整套字阶。Material 2021 的 15 个样式都会经过这里。
+  static TextTheme twoTierTheme(TextTheme text) => TextTheme(
+    displayLarge: twoTier(text.displayLarge ?? const TextStyle()),
+    displayMedium: twoTier(text.displayMedium ?? const TextStyle()),
+    displaySmall: twoTier(text.displaySmall ?? const TextStyle()),
+    headlineLarge: twoTier(text.headlineLarge ?? const TextStyle()),
+    headlineMedium: twoTier(text.headlineMedium ?? const TextStyle()),
+    headlineSmall: twoTier(text.headlineSmall ?? const TextStyle()),
+    titleLarge: twoTier(text.titleLarge ?? const TextStyle()),
+    titleMedium: twoTier(text.titleMedium ?? const TextStyle()),
+    titleSmall: twoTier(text.titleSmall ?? const TextStyle()),
+    bodyLarge: twoTier(text.bodyLarge ?? const TextStyle()),
+    bodyMedium: twoTier(text.bodyMedium ?? const TextStyle()),
+    bodySmall: twoTier(text.bodySmall ?? const TextStyle()),
+    labelLarge: twoTier(text.labelLarge ?? const TextStyle()),
+    labelMedium: twoTier(text.labelMedium ?? const TextStyle()),
+    labelSmall: twoTier(text.labelSmall ?? const TextStyle()),
+  );
 
   /// [t] with every style's glyph locale set to [locale] (null: unchanged).
   /// The English UI passes zh_CN so Chinese content keeps Chinese shapes.
@@ -159,7 +194,7 @@ abstract final class AppType {
   static TextStyle display({double size = 28, Color? color}) => TextStyle(
     fontFamily: sansFamily,
     fontSize: size,
-    fontWeight: FontWeight.w300,
+    fontWeight: FontWeight.w400,
     height: 1.25,
     color: color,
     leadingDistribution: TextLeadingDistribution.even,
@@ -169,7 +204,7 @@ abstract final class AppType {
   static TextStyle wordmark({double size = 18, Color? color}) => TextStyle(
     fontFamily: sansFamily,
     fontSize: size,
-    fontWeight: FontWeight.w600,
+    fontWeight: FontWeight.w700,
     letterSpacing: 0.6,
     height: 1.2,
     color: color,
@@ -179,7 +214,7 @@ abstract final class AppType {
   static TextStyle eyebrow({Color? color}) => TextStyle(
     fontFamily: sansFamily,
     fontSize: 12,
-    fontWeight: FontWeight.w600,
+    fontWeight: FontWeight.w700,
     letterSpacing: 0.8,
     height: 1.35,
     color: color,
@@ -211,55 +246,55 @@ abstract final class AppType {
   static const textTheme = TextTheme(
     displayLarge: TextStyle(
       fontSize: 36,
-      fontWeight: FontWeight.w300,
+      fontWeight: FontWeight.w400,
       height: 1.2,
       leadingDistribution: _even,
     ),
     displayMedium: TextStyle(
       fontSize: 32,
-      fontWeight: FontWeight.w300,
+      fontWeight: FontWeight.w400,
       height: 1.2,
       leadingDistribution: _even,
     ),
     displaySmall: TextStyle(
       fontSize: 28,
-      fontWeight: FontWeight.w300,
+      fontWeight: FontWeight.w400,
       height: 1.25,
       leadingDistribution: _even,
     ),
     headlineLarge: TextStyle(
       fontSize: 26,
-      fontWeight: FontWeight.w600,
+      fontWeight: FontWeight.w700,
       height: 1.3,
       leadingDistribution: _even,
     ),
     headlineMedium: TextStyle(
       fontSize: 22,
-      fontWeight: FontWeight.w600,
+      fontWeight: FontWeight.w700,
       height: 1.3,
       leadingDistribution: _even,
     ),
     headlineSmall: TextStyle(
       fontSize: 20,
-      fontWeight: FontWeight.w600,
+      fontWeight: FontWeight.w700,
       height: 1.35,
       leadingDistribution: _even,
     ),
     titleLarge: TextStyle(
       fontSize: 18,
-      fontWeight: FontWeight.w600,
+      fontWeight: FontWeight.w700,
       height: 1.4,
       leadingDistribution: _even,
     ),
     titleMedium: TextStyle(
       fontSize: 16,
-      fontWeight: FontWeight.w600,
+      fontWeight: FontWeight.w700,
       height: 1.45,
       leadingDistribution: _even,
     ),
     titleSmall: TextStyle(
       fontSize: 14,
-      fontWeight: FontWeight.w600,
+      fontWeight: FontWeight.w700,
       height: 1.45,
       leadingDistribution: _even,
     ),
@@ -283,14 +318,14 @@ abstract final class AppType {
     ),
     labelLarge: TextStyle(
       fontSize: 14,
-      fontWeight: FontWeight.w600,
+      fontWeight: FontWeight.w700,
       height: 1.4,
       letterSpacing: 0.1,
       leadingDistribution: _even,
     ),
     labelMedium: TextStyle(
       fontSize: 12,
-      fontWeight: FontWeight.w600,
+      fontWeight: FontWeight.w700,
       height: 1.35,
       letterSpacing: 0.2,
       leadingDistribution: _even,

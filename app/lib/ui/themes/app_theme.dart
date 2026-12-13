@@ -14,6 +14,7 @@ import 'package:oasx/themes/theme_platform.dart';
 import 'package:oasx/ui/themes/app_icons.dart';
 import 'package:oasx/ui/themes/ink_glow.dart';
 import 'package:oasx/ui/themes/page_transitions.dart';
+import 'package:oasx/ui/themes/platform_fonts.dart';
 import 'package:oasx/ui/themes/semantic_colors.dart';
 import 'package:oasx/ui/themes/shapes.dart';
 import 'package:oasx/ui/themes/squircle.dart';
@@ -159,12 +160,13 @@ ThemeData _build(
   final checkOn = knobBlends
       ? scheme.primary
       : (isDark ? scheme.inversePrimary : scheme.primary);
+  // 字体来源：平台声明表 + 两档字重，见 design.md 第 6.3 与第 8 节。
   final baseTextTheme = AppType.withGlyphLocale(
     AppType.tracked(AppType.textTheme),
     glyphLocale,
   ).apply(bodyColor: scheme.onSurface, displayColor: scheme.onSurface);
   final textTheme = applyThemePackTypography(
-    baseTextTheme,
+    AppType.twoTierTheme(AppPlatformFonts.current.applyTo(baseTextTheme)),
     themePack,
     loadedFonts,
   );
@@ -402,7 +404,7 @@ ThemeData _build(
       largeSize: 18,
       padding: const EdgeInsets.symmetric(horizontal: 6),
       textStyle: AppType.tabular(
-        textTheme.labelSmall!.copyWith(fontWeight: FontWeight.w600),
+        textTheme.labelSmall!.copyWith(fontWeight: FontWeight.w700),
       ),
     ),
 
@@ -547,7 +549,7 @@ ThemeData _build(
       labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
       labelTextStyle: WidgetStateProperty.resolveWith(
         (states) => textTheme.labelSmall?.copyWith(
-          fontWeight: FontWeight.w600,
+          fontWeight: FontWeight.w700,
           color: states.contains(WidgetState.selected)
               ? scheme.onSurface
               : scheme.onSurfaceVariant,

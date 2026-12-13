@@ -164,7 +164,7 @@ const _light = <String, TextStyle>{
   'title': TextStyle(color: Color(0xFF2C5CA3)),
   'title.function_': TextStyle(color: Color(0xFF2C5CA3)),
   'function': TextStyle(color: Color(0xFF2C5CA3)),
-  'section': TextStyle(color: Color(0xFF2C5CA3), fontWeight: FontWeight.w600),
+  'section': TextStyle(color: Color(0xFF2C5CA3), fontWeight: FontWeight.w700),
   'link': TextStyle(
     color: Color(0xFF2C5CA3),
     decoration: TextDecoration.underline,
@@ -216,7 +216,7 @@ const _dark = <String, TextStyle>{
   'title': TextStyle(color: Color(0xFF95BDF8)),
   'title.function_': TextStyle(color: Color(0xFF95BDF8)),
   'function': TextStyle(color: Color(0xFF95BDF8)),
-  'section': TextStyle(color: Color(0xFF95BDF8), fontWeight: FontWeight.w600),
+  'section': TextStyle(color: Color(0xFF95BDF8), fontWeight: FontWeight.w700),
   'link': TextStyle(
     color: Color(0xFF95BDF8),
     decoration: TextDecoration.underline,
