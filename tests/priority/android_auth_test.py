@@ -51,13 +51,17 @@ def main():
         assert "Log." not in source and "println(" not in source
 
     assert 'header("Authorization", "Bearer $token")' in api
-    assert 'post("/auth/rotate")' in api and 'post("/auth/revoke")' in api
+    assert 'postWithBody("/auth/rotate/commit", body)' in api and 'post("/auth/revoke")' in api
+    assert 'post("/auth/rotate")' not in api
+    assert 'performRotation' in api and 'stagePending' in api and 'commitPending' in api
+    assert 'isUnauthorized(e)' in api and 'generateCandidateToken' in api
     assert 'post("/home/kill_server")' in api and 'post("/home/execute_update")' in api
     assert 'put("code", code)' in api and 'put("client_id", clientId)' in api
     assert "/auth/pair/start" not in api and "/auth/pair/start" not in settings
-    for token in ["Api.pairBackend", "Api.rotateToken", "Api.revokeToken", "AuthStore.clearToken(base)",
+    for token in ["Api.pairBackend", "Api.performRotation", "Api.revokeToken", "AuthStore.clearToken(base)",
                   "paired = false", "pairCode.length == 8", "AuthStore.saveToken"]:
         assert token in settings, token
+    assert '无需重复轮换' in settings
     assert 'header("Sec-WebSocket-Protocol", "oas.$token")' in socket
     assert 'Api.postJsonOrThrow<NotifyTestResp>("/notify/test")' in (mobile / 'ui/NotifyPage.kt').read_text(encoding='utf-8')
     assert "Api.post(path)" in home and "Api.get(path)" not in home

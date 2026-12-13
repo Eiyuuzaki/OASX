@@ -241,12 +241,12 @@ fun SettingsPage(
                             status = "轮换中…"
                             backendTestScope.launch {
                                 try {
-                                    val rotated = withContext(Dispatchers.IO) { Api.rotateToken() }
-                                    if (rotated.clientId != AuthStore.clientId()) {
-                                        throw IllegalStateException("服务端返回的客户端身份不一致")
+                                    val done = withContext(Dispatchers.IO) { Api.performRotation(base) }
+                                    status = when (done) {
+                                        Api.RotationOutcome.Committed -> "令牌已轮换"
+                                        Api.RotationOutcome.Recovered -> "上次轮换已生效，凭据已恢复"
+                                        Api.RotationOutcome.Pending -> "轮换结果待核验，请稍后重试；无需重复轮换"
                                     }
-                                    AuthStore.saveToken(base, rotated.token)
-                                    status = "令牌已轮换"
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: Exception) {

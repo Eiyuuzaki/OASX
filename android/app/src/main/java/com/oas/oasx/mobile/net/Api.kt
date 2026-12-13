@@ -215,9 +215,99 @@ object Api {
         )
     }
 
-    fun rotateToken(): AuthToken = json.decodeFromString(post("/auth/rotate"))
+    /// 轮换提交：本地生成候选 token，先 stagePending 落盘，再把其 SHA-256
+    /// 提交给后端（用当前 token 鉴权）。与响应丢失可恢复的 commit 流程对齐
+    /// （服务端在 commit 成功后立即作废旧 token，单次 POST /auth/rotate
+    /// 若响应丢失客户端就会被锁在外面）。
+    fun rotateCommit(candidate: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(candidate.toByteArray(Charsets.US_ASCII))
+            .joinToString("") { "%02x".format(it) }
+        val body = buildJsonObject { put("next_hash", digest) }.toString()
+        @Serializable
+        data class CommitResult(val success: Boolean, @SerialName("client_id") val clientId: String? = null)
+        val result = json.decodeFromString<CommitResult>(postWithBody("/auth/rotate/commit", body))
+        if (!result.success) throw IllegalStateException("服务端未确认轮换提交")
+        return result.clientId.orEmpty()
+    }
+
+    /// 用已配置的凭据请求 /auth/status；返回 authenticated 的 client_id，
+    /// 凭据无效时抛出 HTTP 401。用于核验候选凭据是否已在服务端生效。
+    fun verifyToken(): String {
+        @Serializable
+        data class StatusResult(
+            @SerialName("auth_required") val authRequired: Boolean = false,
+            val paired: Boolean = false,
+            val authenticated: Boolean = false,
+            @SerialName("client_id") val clientId: String? = null,
+        )
+        val status = json.decodeFromString<StatusResult>(get("/auth/status"))
+        if (!status.authenticated) throw IllegalStateException("凭据未被服务端确认")
+        return status.clientId.orEmpty()
+    }
 
     fun revokeToken(): Boolean = json.decodeFromString<RevokeResult>(post("/auth/revoke")).success
+
+    /// fail() 抛 RuntimeException（消息含 "HTTP 401"），按消息判断而非异常类型。
+    private fun isUnauthorized(e: Exception): Boolean = "HTTP 401" in (e.message ?: "")
+
+    /// 轮换编排：恢复未完成的 pending → 否则 stage + commit + 转正。
+    /// 401（commit 已生效但旧 token 已失效，或核验失败）保留 pending，
+    /// 不丢弃候选——服务端可能仍在处理。
+    enum class RotationOutcome { Committed, Recovered, Pending }
+
+    fun performRotation(baseUrl: String): RotationOutcome {
+        val pending = com.oas.oasx.mobile.data.AuthStore.pendingToken(baseUrl)
+        if (pending != null) {
+            // 上次 commit 的结果未确认：临时改用候选凭据核验，成功即转正。
+            val previous = com.oas.oasx.mobile.data.AuthStore.tokenFor(baseUrl)
+            if (previous != null) {
+                com.oas.oasx.mobile.data.AuthStore.saveToken(baseUrl, pending)
+                try {
+                    verifyToken()
+                    com.oas.oasx.mobile.data.AuthStore.commitPending(baseUrl, pending)
+                    return RotationOutcome.Recovered
+                } catch (e: Exception) {
+                    com.oas.oasx.mobile.data.AuthStore.saveToken(baseUrl, previous)
+                    if (isUnauthorized(e)) {
+                        return RotationOutcome.Pending
+                    }
+                    throw e
+                }
+            }
+            // 当前凭据已丢失（KeyStore 损坏等）：直接用候选核验。
+            com.oas.oasx.mobile.data.AuthStore.saveToken(baseUrl, pending)
+            verifyToken()
+            com.oas.oasx.mobile.data.AuthStore.commitPending(baseUrl, pending)
+            return RotationOutcome.Recovered
+        }
+        val candidate = generateCandidateToken()
+        com.oas.oasx.mobile.data.AuthStore.stagePending(baseUrl, candidate)
+        try {
+            val clientId = rotateCommit(candidate)
+            val expected = com.oas.oasx.mobile.data.AuthStore.clientId()
+            if (clientId.isNotEmpty() && clientId != expected) {
+                com.oas.oasx.mobile.data.AuthStore.clearPending(baseUrl)
+                throw IllegalStateException("服务端返回的客户端身份不一致")
+            }
+        } catch (e: Exception) {
+            // 401 = commit 可能已生效（旧 token 已作废）而响应丢失：保留 pending 待核验。
+            if (isUnauthorized(e)) {
+                return RotationOutcome.Pending
+            }
+            com.oas.oasx.mobile.data.AuthStore.clearPending(baseUrl)
+            throw e
+        }
+        com.oas.oasx.mobile.data.AuthStore.commitPending(baseUrl, candidate)
+        return RotationOutcome.Committed
+    }
+
+    /// 候选凭据：64 位 base64url（无填充），与 Windows 端一致。
+    private fun generateCandidateToken(): String {
+        val bytes = ByteArray(48)
+        java.security.SecureRandom().nextBytes(bytes)
+        return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    }
 
     fun killServer(): String = post("/home/kill_server")
 

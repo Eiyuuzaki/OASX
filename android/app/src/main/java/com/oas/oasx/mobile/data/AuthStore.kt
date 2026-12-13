@@ -12,6 +12,7 @@ object AuthStore {
     private const val KeyAlias = "oasx.auth.master"
     private const val ClientIdKey = "auth.client_id"
     private const val TokenPrefix = "auth.token."
+    private const val PendingPrefix = "auth.rotation."
     private val lock = Any()
 
     fun clientId(): String = synchronized(lock) {
@@ -47,9 +48,48 @@ object AuthStore {
         Prefs.get().edit().putString(tokenKey(canonical), encoded).apply()
     }
 
-    fun clearToken(baseUrl: String) = synchronized(lock) {
-        Prefs.get().edit().remove(tokenKey(baseUrl)).apply()
+    /// 轮换候选凭据：commit 请求发出前先落盘，响应丢失时重启后可凭它核验转正。
+    fun pendingToken(baseUrl: String): String? = synchronized(lock) {
+        val canonical = canonicalBase(baseUrl)
+        val encoded = Prefs.get().getString(pendingKey(canonical), null) ?: return@synchronized null
+        try {
+            AuthCrypto.decrypt(masterKey(), encoded, canonical)
+        } catch (e: java.security.GeneralSecurityException) {
+            Prefs.get().edit().remove(pendingKey(canonical)).apply()
+            null
+        } catch (e: java.security.ProviderException) {
+            Prefs.get().edit().remove(pendingKey(canonical)).apply()
+            null
+        }
     }
+
+    fun stagePending(baseUrl: String, token: String) = synchronized(lock) {
+        require(token.isNotBlank()) { "pending token must not be blank" }
+        val canonical = canonicalBase(baseUrl)
+        val encoded = AuthCrypto.encrypt(masterKey(), token, canonical)
+        Prefs.get().edit().putString(pendingKey(canonical), encoded).apply()
+    }
+
+    /// 候选转正：pending 与预期一致才覆盖当前凭据并清空 pending，
+    /// 防止并发轮换时旧候选覆盖新凭据。
+    fun commitPending(baseUrl: String, expected: String) = synchronized(lock) {
+        val canonical = canonicalBase(baseUrl)
+        if (pendingToken(canonical) == expected) {
+            saveToken(canonical, expected)
+            Prefs.get().edit().remove(pendingKey(canonical)).apply()
+        }
+    }
+
+    fun clearPending(baseUrl: String) = synchronized(lock) {
+        Prefs.get().edit().remove(pendingKey(canonicalBase(baseUrl))).apply()
+    }
+
+    fun clearToken(baseUrl: String) = synchronized(lock) {
+        val canonical = canonicalBase(baseUrl)
+        Prefs.get().edit().remove(tokenKey(canonical)).remove(pendingKey(canonical)).apply()
+    }
+
+    private fun pendingKey(baseUrl: String): String = PendingPrefix + sha256(canonicalBase(baseUrl))
 
     private fun canonicalBase(baseUrl: String): String = baseUrl.trim().trimEnd('/')
     private fun tokenKey(baseUrl: String): String = TokenPrefix + sha256(canonicalBase(baseUrl))
