@@ -1,7 +1,5 @@
 import 'dart:math' as math;
 
-import 'package:chinese_font_library/chinese_font_library.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:oasx/ui/common/surfaces/theme_background.dart';
 import 'package:oasx/ui/skeleton/layout/menu_columns.dart';
@@ -29,17 +27,8 @@ class WideLayout extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final textTheme = theme.textTheme.apply(
-      fontFamily: 'LatoLato',
-      fontFamilyFallback: const ['sans-serif'],
-    );
     return Theme(
-      data: theme.copyWith(
-        scaffoldBackgroundColor: Colors.transparent,
-        textTheme: kIsWeb
-            ? textTheme
-            : textTheme.useSystemChineseFont(theme.brightness),
-      ),
+      data: theme.copyWith(scaffoldBackgroundColor: Colors.transparent),
       child: Scaffold(
         appBar: AppBar(
           toolbarHeight: 50,
