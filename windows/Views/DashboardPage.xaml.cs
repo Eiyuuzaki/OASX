@@ -505,8 +505,8 @@ public partial class DashboardPage : UserControl
                 return;
             }
 
-            var day = await OasResourceApi.GetResourceDayAsync(
-                entry.Config, date, entry.RoleKey);
+            var day = await OasResourceApi.GetRoleDayAsync(
+                entry.RoleKey, date);
             if (refresh != _refresh) return;
             // ★ 只统计碎片：『绘卷积分』（5 条 10/10/12/10/10）是跨期不变的
             //   陈旧 currency 遗留（实测 10-19 → 11-11 数值恒定，跨 84→85 期），

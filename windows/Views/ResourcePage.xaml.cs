@@ -252,16 +252,15 @@ public partial class ResourcePage : UserControl
 
     private async Task LoadDayAsync(ViewRequest request)
     {
-        var day = await OasResourceApi.GetResourceDayAsync(request.Account.Config,
-            request.Date, request.Account.RoleKey, request.Token);
+        var day = await OasResourceApi.GetRoleDayAsync(
+            request.Account.RoleKey, request.Date, request.Token);
         if (!IsCurrent(request)) return;
         if (day is null || day.Items.Count == 0)
         {
             ShowEmpty($"{request.Date} 无数据");
             return;
         }
-        if (day.ConfigName != request.Account.Config || day.RoleKey != request.Account.RoleKey ||
-            day.Date != request.Date)
+        if (day.RoleKey != request.Account.RoleKey || day.Date != request.Date)
             throw new InvalidDataException("资产响应与请求账号或日期不一致");
         var cards = BuildCards(AggregateCards(day.Items));
         CommitCards(request, cards, request.Date!, day.Items, null,
@@ -275,7 +274,7 @@ public partial class ResourcePage : UserControl
             ShowEmpty("未知视图模式");
             return;
         }
-        var ledger = await OasResourceApi.GetLedgerAsync(request.Account.Config,
+        var ledger = await OasResourceApi.GetRoleLedgerAsync(
             request.Account.RoleKey, days, request.Token);
         if (!IsCurrent(request)) return;
         if (ledger is null || ledger.Items.Count == 0)
@@ -283,7 +282,7 @@ public partial class ResourcePage : UserControl
             ShowEmpty("账本：区间内无数据");
             return;
         }
-        if (ledger.ConfigName != request.Account.Config || ledger.RoleKey != request.Account.RoleKey)
+        if (ledger.RoleKey != request.Account.RoleKey)
             throw new InvalidDataException("账本响应与请求账号不一致");
         var raw = ledger.Items.Select(i =>
             new OasResourceApi.ResourceItem(i.Id, i.Name, i.Icon, i.Count, i.Delta)).ToList();
@@ -347,7 +346,7 @@ public partial class ResourcePage : UserControl
         try
         {
             var entry = rendered.Request.Account;
-            var points = await OasResourceApi.GetHistoryAsync(entry.Config, entry.RoleKey, itemName);
+            var points = await OasResourceApi.GetRoleHistoryAsync(entry.RoleKey, itemName);
             if (IsCurrent(rendered.Request))
                 ResourceHistoryDialog.Show(Window.GetWindow(this), itemName, points);
         }

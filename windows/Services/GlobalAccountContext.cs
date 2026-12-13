@@ -12,7 +12,8 @@ namespace OASX.Services;
 /// 是 (Config, RoleKey) 二元组，role_key 单独不构成数据地址。</summary>
 public sealed record AccountEntry(
     string Config, string RoleKey, string Name, int Level,
-    string ServerName, string ShortId, List<string> Dates)
+    string ServerName, string ShortId, List<string> Dates,
+    string LatestDate = "")
 {
     /// <summary>展示名：角色 Lv 等级 · 区服（调度器作次要信息由 UI 决定是否带出）。</summary>
     public string DisplayName => $"{Name} Lv{Level} · {ServerName}";
@@ -252,7 +253,26 @@ public sealed class GlobalAccountContext
 
         var accounts = results.SelectMany(r => r.Roles.Select(x => new AccountEntry(
             r.Config, x.RoleKey, x.Name, x.Level,
-            x.ServerName, x.ShortId, x.Dates ?? []))).ToList();
+            x.ServerName, x.ShortId, x.Dates ?? [],
+            x.Dates.FirstOrDefault() ?? ""))).ToList();
+
+        // Dates 合并为跨 config 并集（资产属于角色而非调度器）：游戏跑御灵时
+        // 今天的采样在御灵下，只看 canonical 的 Dates 会误判"今天没采样"
+        // （绘卷徽标消失的根因）。按角色身份键分组（role_key 跨 config 格式
+        // 可能不同）；LatestDate 保留各 config 自己的最新日期，
+        // canonical 判定用它——并集后的 Dates 在同身份各条目间无差异。
+        var mergedDates = accounts
+            .GroupBy(IdentityKey)
+            .Select(g =>
+            {
+                var dates = g.SelectMany(a => a.Dates).Distinct()
+                    .OrderByDescending(d => d).ToList();
+                return (Key: g.Key, Dates: dates);
+            })
+            .ToDictionary(x => x.Key, x => x.Dates);
+        accounts = accounts
+            .Select(a => a with { Dates = mergedDates[IdentityKey(a)] })
+            .ToList();
         return (accounts, error.Length == 0 ? null : error);
     }
 
@@ -326,9 +346,10 @@ public sealed class GlobalAccountContext
             .GroupBy(IdentityKey)
             .Select(g =>
             {
-                // 数据最新的那份（Dates 已按倒序，取首日最大者）
+                // canonical = 该身份下数据最新的调度器（LatestDate 是各 config
+                // 自己的最新日期；并集 Dates 在同身份条目间无差异，不能用于判定）
                 var canonical = g
-                    .OrderByDescending(a => a.Dates.FirstOrDefault() ?? "")
+                    .OrderByDescending(a => a.LatestDate)
                     .First();
                 var schedulers = g.Select(a => a.Config)
                     .Distinct()

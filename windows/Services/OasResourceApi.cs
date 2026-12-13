@@ -92,6 +92,59 @@ public static class OasResourceApi
             OasApi.Http, url, JsonOptions, cts.Token);
         return res?.Points ?? [];
     }
+
+    // ==================== 按角色端点（跨调度器聚合读） ====================
+    // 资产属于角色而非调度器：同一角色在多个 config 下各有采样
+    // （同一设备不同任务组合），这些方法按 roleKey 读合并视图。
+
+    /// <summary>GET /resource/role/{role_key}?date= → 跨配置的单日资产明细。
+    /// date 缺省时后端返回最新有数据的一天；ConfigName 为实际数据来源。</summary>
+    public static async Task<ResourceDay?> GetRoleDayAsync(
+        string roleKey, string? date = null,
+        CancellationToken cancellationToken = default)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(15));
+        var url = $"/resource/role/{Uri.EscapeDataString(roleKey)}" +
+                  (string.IsNullOrEmpty(date) ? "" : $"?date={Uri.EscapeDataString(date)}");
+        return await OasApi.GetJsonAsync<ResourceDay>(OasApi.Http, url, JsonOptions, cts.Token);
+    }
+
+    /// <summary>GET /resource/role/{role_key}/ledger?days= → 跨配置的区间账本。</summary>
+    public static async Task<LedgerResponse?> GetRoleLedgerAsync(
+        string roleKey, int days = 7,
+        CancellationToken cancellationToken = default)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(20));
+        var url = $"/resource/role/{Uri.EscapeDataString(roleKey)}/ledger?days={days}";
+        return await OasApi.GetJsonAsync<LedgerResponse>(
+            OasApi.Http, url, JsonOptions, cts.Token);
+    }
+
+    /// <summary>GET /resource/role/{role_key}/history?item_name= → 跨配置的历史序列。</summary>
+    public static async Task<List<HistoryPoint>> GetRoleHistoryAsync(
+        string roleKey, string itemName, int days = 60)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var url = $"/resource/role/{Uri.EscapeDataString(roleKey)}/history" +
+                  $"?item_name={Uri.EscapeDataString(itemName)}&days={days}";
+        var res = await OasApi.GetJsonAsync<HistoryResponse>(
+            OasApi.Http, url, JsonOptions, cts.Token);
+        return res?.Points ?? [];
+    }
+
+    /// <summary>GET /resource/role/{role_key}/dates → 跨配置的日期并集（倒序）。</summary>
+    public record RoleDatesResponse(string RoleKey, List<string> Configs, List<string> Dates);
+
+    public static async Task<List<string>> GetRoleDatesAsync(string roleKey)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var res = await OasApi.GetJsonAsync<RoleDatesResponse>(
+            OasApi.Http, $"/resource/role/{Uri.EscapeDataString(roleKey)}/dates",
+            JsonOptions, cts.Token);
+        return res?.Dates ?? [];
+    }
     // ==================== 采集控制（对齐 Flutter resource_controller） ====================
 
     /// <summary>采集器状态：{config_name, running}</summary>

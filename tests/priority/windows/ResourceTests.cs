@@ -225,7 +225,9 @@ internal static class ResourceTests
         await retry;
         Check(Status.Text.StartsWith("加载失败"), "非主动取消的超时不会静默吞掉");
         var mismatch = CallAsync(_page, "ReloadCurrentViewAsync");
-        PendingRequests[^1].Success(502, "wrong-config");
+        // 按角色模型下归属 = RoleKey（ConfigName 是数据来源不算归属），
+        // 串号用错误 RoleKey 模拟
+        PendingRequests[^1].Success(502, roleOverride: "wrong-role");
         await mismatch;
         Check(Status.Text.Contains("不一致") && !ShareEnabled, "拒绝归属不匹配的资产响应");
     }
@@ -303,17 +305,25 @@ internal static class ResourceTests
         internal TaskCompletionSource<HttpResponseMessage> Completion =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        internal void Success(long count, string? configOverride = null)
+        internal void Success(long count, string? configOverride = null, string? roleOverride = null)
         {
-            var config = configOverride ?? Uri.AbsolutePath.Split('/')[2];
-            var query = Uri.Query.TrimStart('?').Split('&').Select(x => x.Split('=', 2))
-                .ToDictionary(x => x[0], x => System.Uri.UnescapeDataString(x[1]));
-            var role = query["role_key"];
+            // 按角色路径 /resource/role/{roleKey}：roleKey 取路径第 3 段；
+            // 旧按 config 路径 /resource/{config}：第 2 段是 config。
+            var segments = Uri.AbsolutePath.Split('/');
+            var isRoleScoped = segments.Length > 2 && segments[2] == "role";
+            var config = configOverride ?? (isRoleScoped ? "role-merged" : segments[2]);
+            var role = roleOverride ?? (isRoleScoped
+                ? Uri.UnescapeDataString(segments[3])
+                : Uri.Query.TrimStart('?').Split('&').Select(x => x.Split('=', 2))
+                    .ToDictionary(x => x[0], x => System.Uri.UnescapeDataString(x[1]))["role_key"]);
+            var date = Uri.Query.TrimStart('?').Split('&').Select(x => x.Split('=', 2))
+                .Where(x => x[0] == "date").Select(x => System.Uri.UnescapeDataString(x[1]))
+                .FirstOrDefault() ?? "2026-12-11";
             Completion.SetResult(Uri.AbsolutePath.EndsWith("/ledger")
                 ? FakeBackend.Json(new OasResourceApi.LedgerResponse(config, role,
-                    "2026-12-01", "2026-12-11", "2026-11-30", int.Parse(query["days"]),
+                    "2026-12-01", "2026-12-11", "2026-11-30", 11,
                     [new("100", "金币", "icon_jinbi", count, 100, count - 100)]))
-                : FakeBackend.Json(new OasResourceApi.ResourceDay(config, role, query["date"], "",
+                : FakeBackend.Json(new OasResourceApi.ResourceDay(config, role, date, "",
                     [new("100", "金币", "icon_jinbi", count, 10)])));
         }
     }
