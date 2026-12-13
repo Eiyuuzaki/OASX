@@ -22,12 +22,22 @@ object AuthStore {
         created
     }
 
-    fun hasToken(baseUrl: String): Boolean = Prefs.get().contains(tokenKey(baseUrl))
+    /// 只有能成功解密的凭据才算已配对；解密失败已在 tokenFor 中降级为未配对。
+    fun hasToken(baseUrl: String): Boolean = tokenFor(baseUrl) != null
 
+    /// 解密失败（KeyStore 密钥丢失/失效、密文损坏）时删除坏凭据并返回 null，按未配对处理，不向请求链抛异常。
     fun tokenFor(baseUrl: String): String? = synchronized(lock) {
         val canonical = canonicalBase(baseUrl)
         val encoded = Prefs.get().getString(tokenKey(canonical), null) ?: return@synchronized null
-        AuthCrypto.decrypt(masterKey(), encoded, canonical)
+        try {
+            AuthCrypto.decrypt(masterKey(), encoded, canonical)
+        } catch (e: java.security.GeneralSecurityException) {
+            Prefs.get().edit().remove(tokenKey(canonical)).apply()
+            null
+        } catch (e: java.security.ProviderException) {
+            Prefs.get().edit().remove(tokenKey(canonical)).apply()
+            null
+        }
     }
 
     fun saveToken(baseUrl: String, token: String) = synchronized(lock) {
