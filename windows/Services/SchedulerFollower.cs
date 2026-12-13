@@ -1,3 +1,4 @@
+using System.IO;
 using System.Text;
 
 namespace OASX.Services;
@@ -78,6 +79,7 @@ public sealed class SchedulerFollower : IDisposable
                 _sockets.Keys.OrderBy(k => k, StringComparer.Ordinal)
                     .SequenceEqual(ordered.OrderBy(k => k, StringComparer.Ordinal));
             if (same) return;
+            Log($"Rebind: {string.Join(",", ordered)} canonical={canonical} (旧 sticky={_sticky})");
             retire = _sockets.Values.ToList();
             _sockets = [];
             _running.Clear();
@@ -143,10 +145,26 @@ public sealed class SchedulerFollower : IDisposable
             if (!_sockets.ContainsKey(config)) return;
             if (isRunning) _running.Add(config); else _running.Remove(config);
         }
+        Log($"OnState {config} state={state} isRunning={isRunning}");
         ComputeActive();
         lock (_gate)
         {
             if (_active == config) StateReceived?.Invoke(state);
+        }
+    }
+
+    /// <summary>跟随器诊断日志（account_follower.log，LogPaths 同目录）。</summary>
+    private static void Log(string msg)
+    {
+        try
+        {
+            File.AppendAllText(
+                Path.Combine(LogPaths.Dir, "account_follower.log"),
+                $"{DateTime.Now:HH:mm:ss} {msg}\n");
+        }
+        catch
+        {
+            // 日志失败不影响功能
         }
     }
 
@@ -181,6 +199,7 @@ public sealed class SchedulerFollower : IDisposable
             _active = next;
             if (_running.Count > 0) _sticky = next;
         }
+        Log($"ComputeActive -> {next} (running=[{string.Join(",", _running)}] sticky={_sticky} canonical={_canonical})");
         EffectiveConfigChanged?.Invoke();
     }
 
