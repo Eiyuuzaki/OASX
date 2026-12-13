@@ -160,7 +160,9 @@ public static class OasSettings
     public static string Get(string key, string fallback) =>
         Load().TryGetValue(key, out var v) ? v : fallback;
 
-    public static void Set(string key, string value) => TrySet((key, value));
+    /// <summary>写入设置。返回是否落盘成功——关键调用点必须检查，
+    /// 否则目录不可写时表现为"设了又掉"（历史上静默吞掉很久没被发现）。</summary>
+    public static bool Set(string key, string value) => TrySet((key, value));
 
     /// <summary>OAS 后端地址（默认本机 22288）。</summary>
     public static string BackendAddress

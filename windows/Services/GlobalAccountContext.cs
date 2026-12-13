@@ -58,8 +58,9 @@ public sealed class GlobalAccountContext
             AuthFailure = null;
             try
             {
-                if (Current is null) OasSettings.Set(CurrentAccountKey, "");
-                else SetCurrent(null);
+                if (Current is null && !OasSettings.Set(CurrentAccountKey, ""))
+                    Diag("ResetForAuthChange: 清除账号键落盘失败，重启后可能恢复旧账号");
+                else if (Current is not null) SetCurrent(null);
             }
             finally
             {
@@ -326,8 +327,9 @@ public sealed class GlobalAccountContext
     {
         if (ReferenceEquals(Current, entry)) return;
         Current = entry;
-        OasSettings.Set(CurrentAccountKey,
-            entry is null ? "" : $"{entry.Config}|{entry.RoleKey}");
+        if (!OasSettings.Set(CurrentAccountKey,
+                entry is null ? "" : $"{entry.Config}|{entry.RoleKey}"))
+            Diag("SetCurrent: 账号键落盘失败，重启后将恢复不上当前账号");
         Diag($"SetCurrent -> {(entry is null ? "null" : entry.Config + "|" + entry.RoleKey)}");
         if (entry is not null)
         {

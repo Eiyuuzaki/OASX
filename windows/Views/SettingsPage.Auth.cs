@@ -39,14 +39,25 @@ public partial class SettingsPage
             window.ShowFirstRun(typeof(DashboardPage), this, preferLocal: true);
             return;
         }
-        OasSettings.Set("autoStartBackend", enabled ? "true" : "false");
+        if (!OasSettings.Set("autoStartBackend", enabled ? "true" : "false"))
+        {
+            // 回弹开关，避免 UI 显示与落盘状态不一致
+            _initializing = true;
+            AutoStartBackendToggle.IsChecked = !enabled;
+            _initializing = false;
+            SetConnectionStatus("无法保存设置，请检查当前用户的目录写入权限", false);
+        }
     }
 
     private void SaveWorkDir_Click(object sender, RoutedEventArgs e)
     {
         var dir = OasWorkDirBox.Text.Trim();
         if (string.IsNullOrEmpty(dir)) return;
-        OasSettings.Set("oasWorkDir", dir);
+        if (!OasSettings.Set("oasWorkDir", dir))
+        {
+            SetConnectionStatus("无法保存目录，请检查当前用户的目录写入权限", false);
+            return;
+        }
         OasWorkDirBox.Text = dir;
     }
 

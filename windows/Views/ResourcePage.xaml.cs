@@ -316,7 +316,8 @@ public partial class ResourcePage : UserControl
     {
         if (sender is not System.Windows.Controls.Button { Tag: string pinKey }) return;
         if (!_pinned.Remove(pinKey)) _pinned.Add(pinKey);
-        OasSettings.Set(PinnedKey, string.Join(';', _pinned));
+        if (!OasSettings.Set(PinnedKey, string.Join(';', _pinned)))
+            StatusText.Text = "置顶保存失败：请检查当前用户的目录写入权限";
         await ReloadCurrentViewAsync();
     }
 
