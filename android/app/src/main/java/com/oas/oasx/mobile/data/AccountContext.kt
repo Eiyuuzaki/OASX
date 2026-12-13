@@ -80,6 +80,40 @@ object AccountContext {
         try {
             // ★ 必须切到 IO：Api 的 OkHttp 调用是同步阻塞的，
             //   在 LaunchedEffect（主线程）里直接调会卡死 UI。
+            // 账号枚举优先走聚合端点（含采集器的 device 目录）：采集按设备
+            // 挂载后采样可能落在非 config 目录，按调度器枚举会漏掉今天的
+            // 数据。聚合端点不可用（旧后端 404）时回退逐调度器枚举。
+            val aggregated = kotlinx.coroutines.withContext(
+                kotlinx.coroutines.Dispatchers.IO,
+            ) {
+                runCatching {
+                    Api.getJsonOrThrow<List<AggregatedAccount>>("/resource/accounts")
+                }.getOrNull()
+            }
+            if (aggregated != null) {
+                val accounts = aggregated.map { a ->
+                    Account(
+                        config = a.configName,
+                        roleKey = a.roleKey,
+                        name = a.role.name,
+                        level = a.role.level,
+                        serverName = a.role.serverName,
+                        lastUpdated = a.lastUpdated,
+                        dates = a.dates,
+                    )
+                }
+                val saved = Prefs.currentConfig
+                val current = accounts.firstOrNull { it.key == saved } ?: accounts.firstOrNull()
+                if (current != null) Prefs.currentConfig = current.key
+                _state.value = State(
+                    accounts = accounts,
+                    current = current,
+                    error = null,
+                    loading = false,
+                    loaded = true,
+                )
+                return
+            }
             val configs = kotlinx.coroutines.withContext(
                 kotlinx.coroutines.Dispatchers.IO,
             ) { Api.configList() }
@@ -159,6 +193,17 @@ object AccountContext {
 data class RolesResponse(
     @SerialName("config_name") val configName: String = "",
     val roles: List<RoleEntry> = emptyList(),
+)
+
+/// GET /resource/accounts 的元素：跨目录聚合的角色（后端返回裸数组）。
+@Serializable
+data class AggregatedAccount(
+    @SerialName("config_name") val configName: String = "",
+    @SerialName("role_key") val roleKey: String = "",
+    val role: RoleEntry = RoleEntry(),
+    val dates: List<String> = emptyList(),
+    val configs: List<String> = emptyList(),
+    @SerialName("last_updated") val lastUpdated: String = "",
 )
 
 @Serializable
