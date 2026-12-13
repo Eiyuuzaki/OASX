@@ -1,0 +1,101 @@
+using OASX.Services;
+using static PriorityRegression.Program;
+
+namespace PriorityRegression;
+
+/// <summary>SchedulerFollower 状态机：多调度器下仪表盘跟随正在运行的那个。</summary>
+internal static class FollowerTests
+{
+    internal static async Task Run()
+    {
+        var follower = new SchedulerFollower();
+        try
+        {
+            RunningFollowAndSticky(follower);
+            await RebindResetsRunningKeepsSticky(follower);
+            UnbindClearsAll(follower);
+        }
+        finally
+        {
+            follower.Dispose();
+        }
+    }
+
+    /// <summary>RUNNING 跟随 + 记粘性；停止后粘性保持、显示空闲；另一调度器启动则切换。</summary>
+    private static void RunningFollowAndSticky(SchedulerFollower follower)
+    {
+        follower.Rebind(["oas1", "御灵"], canonical: "oas1");
+        Check(follower.ActiveConfig == "oas1", "无历史时回退 canonical");
+        follower.Rebind(["oas1", "御灵"], canonical: "oas1");
+        Check(follower.BoundSchedulers.Count == 2 && follower.ActiveConfig == "oas1",
+            "相同绑定幂等（不重建）");
+
+        // 御灵 RUNNING → active 切到御灵
+        var changed = false;
+        follower.EffectiveConfigChanged += () => changed = true;
+        FeedState(follower, "御灵", "RUNNING");
+        Check(follower.ActiveConfig == "御灵", "运行中的调度器被跟随");
+        Check(follower.StickyConfig == "御灵", "运行目标记为粘性");
+        Check(changed, "active 变化发出通知");
+
+        // 御灵停止 → 全部空闲 → 粘性仍是御灵（显示空闲）
+        FeedState(follower, "御灵", "IDLE");
+        Check(follower.ActiveConfig == "御灵" && follower.StickyConfig == "御灵",
+            "停止后粘性保持，空闲时仍显示粘性目标");
+
+        // oas1 启动 → 切回 oas1 并更新粘性
+        FeedState(follower, "oas1", "RUNNING");
+        Check(follower.ActiveConfig == "oas1", "另一调度器启动则跟随它");
+        Check(follower.StickyConfig == "oas1", "粘性随之更新");
+
+        // 状态转发只来自 active
+        string? forwarded = null;
+        follower.StateReceived += s => forwarded = s;
+        FeedState(follower, "御灵", "RUNNING");
+        Check(forwarded is null, "非 active 调度器的状态不转发");
+        FeedState(follower, "oas1", "RUNNING");
+        Check(forwarded == "RUNNING", "active 调度器的状态转发");
+    }
+
+    /// <summary>Rebind（账号变化）清运行态与粘性；不同列表会真重建。</summary>
+    private static async Task RebindResetsRunningKeepsSticky(SchedulerFollower follower)
+    {
+        FeedState(follower, "oas1", "RUNNING");
+        Check(follower.ActiveConfig == "oas1", "重建前 oas1 运行中");
+
+        follower.Rebind(["契灵", "英杰"], canonical: "契灵");
+        await Task.Delay(20);
+        Check(follower.ActiveConfig == "契灵", "Rebind 后运行态清零，回退新 canonical");
+        Check(follower.BoundSchedulers.SequenceEqual(["契灵", "英杰"]),
+            "绑定列表更新为新账号的调度器");
+    }
+
+    /// <summary>Unbind 清空一切；Dispose 幂等。</summary>
+    private static void UnbindClearsAll(SchedulerFollower follower)
+    {
+        follower.Unbind();
+        Check(!follower.IsBound && follower.ActiveConfig == "" && follower.StickyConfig is null,
+            "Unbind 清空绑定、粘性与 active");
+        follower.Dispose();
+        follower.Dispose();   // 幂等不抛
+        Check(true, "Dispose 幂等");
+    }
+
+    /// <summary>驱动某 config 的状态回调（绕过真实 WS——FakeBackend 无端点）。
+    /// OasScriptSocket 的 StateReceived 是字段式事件，反射取 backing field 直接调用。</summary>
+    private static void FeedState(SchedulerFollower follower, string config, string state)
+    {
+        var sockets = follower.GetType()
+            .GetField("_sockets", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(follower) as Dictionary<string, OasScriptSocket>
+            ?? throw new InvalidOperationException("follower 未绑定");
+        if (!sockets.TryGetValue(config, out var socket))
+            throw new InvalidOperationException($"{config} 未绑定");
+        var field = typeof(OasScriptSocket)
+            .GetField("StateReceived", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+            ?? throw new MissingFieldException(nameof(OasScriptSocket), "StateReceived");
+        if (field.GetValue(socket) is not Action<string> handlers || handlers is null)
+            throw new InvalidOperationException("StateReceived 委托为空——follower 尚未订阅");
+        handlers(state);
+    }
+}

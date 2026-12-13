@@ -311,8 +311,9 @@ public sealed class GlobalAccountContext
 
     /// <summary>角色身份键：优先 short_id + 区服，退回 名称 + 区服。
     /// 同一个号在不同配置下的 role_key 格式可能不同（{{id@server}} vs 其他），
-    /// 不能用 role_key 去重。</summary>
-    private static string IdentityKey(AccountEntry a) =>
+    /// 不能用 role_key 去重。internal：仪表盘按当前身份从 BuildOptions
+    /// 找回自己那组调度器。</summary>
+    internal static string IdentityKey(AccountEntry a) =>
         !string.IsNullOrEmpty(a.ShortId)
             ? $"{a.ShortId}@{a.ServerName}"
             : $"{a.Name}@{a.ServerName}";
