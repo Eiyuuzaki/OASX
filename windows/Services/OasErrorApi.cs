@@ -60,6 +60,34 @@ public static class OasErrorApi
         }
     }
 
+    /// <summary>统计后端全部错误记录（不带脚本/日期过滤，按 cursor 翻完所有页）。
+    /// 返回 (数量, 是否完整)；达到页数上限时 Complete=false；后端失败返回 null。</summary>
+    public static async Task<(int Count, bool Complete)?> CountAllAsync(int maxPages = 200)
+    {
+        var count = 0;
+        string? cursor = null;
+        try
+        {
+            for (var page = 0; page < maxPages; page++)
+            {
+                var q = "?limit=500";
+                if (cursor is not null) q += $"&cursor={Uri.EscapeDataString(cursor)}";
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var res = await OasApi.Http.GetFromJsonAsync<ErrorListResponse>(
+                    $"/logs/errors{q}", JsonOptions, cts.Token);
+                if (res is null) return null;
+                count += res.Items.Count;
+                if (!res.HasMore || string.IsNullOrEmpty(res.NextCursor)) return (count, true);
+                cursor = res.NextCursor;
+            }
+            return (count, false);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     /// <summary>GET /logs/errors/{id} → 错误详情。</summary>
     public static async Task<ErrorDetail?> DetailAsync(string id)
     {

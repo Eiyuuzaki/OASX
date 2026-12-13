@@ -174,9 +174,16 @@ public partial class ErrorPage : UserControl
 
         if (dlg.DeleteAll)
         {
-            var total = (await OasErrorApi.ListAsync(CurrentScript(), 500)).Count;
+            // 全部清空不受当前范围筛选影响，必须统计后端全部记录。
+            var counted = await OasErrorApi.CountAllAsync();
+            var scope = counted switch
+            {
+                null => "全部错误记录（暂时无法获取总数）",
+                { Complete: true } c => $"全部 {c.Count} 条错误记录",
+                { } c => $"全部错误记录（至少 {c.Count} 条）",
+            };
             var confirm = System.Windows.MessageBox.Show(
-                $"确定要清空全部 {total} 条错误记录吗？\n\n"
+                $"确定要清空{scope}吗？\n\n"
                 + "包含所有脚本、所有日期的日志与截图，删除后不可恢复。",
                 "清空错误记录", MessageBoxButton.YesNo, MessageBoxImage.Warning);
             if (confirm != MessageBoxResult.Yes) return;
