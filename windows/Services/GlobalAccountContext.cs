@@ -79,6 +79,16 @@ public sealed class GlobalAccountContext
                 ? ("凭据失效", "配对凭据失效，请在设置中重新配对")
                 : ("未配对", "尚未配对，请在设置中与后端配对");
 
+    /// <summary>把请求异常翻译成单行可读原因（鉴权失败与网络错误分开）。</summary>
+    internal static string DescribeOpFailure(Exception ex) => ex switch
+    {
+        HttpRequestException http when IsAuthFailure(http) => DescribeAuthFailure(http).Message,
+        HttpRequestException { StatusCode: { } code } => $"后端返回 HTTP {(int)code}",
+        InvalidDataException => "响应超过大小上限",
+        OperationCanceledException => "请求超时",
+        _ => $"后端未响应：{ex.Message}",
+    };
+
     /// <summary>账号列表加载完成（成功或失败后触发一次）。</summary>
     public event Action? AccountsLoaded;
 

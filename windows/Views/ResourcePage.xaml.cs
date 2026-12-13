@@ -348,8 +348,25 @@ public partial class ResourcePage : UserControl
         CollectNowButton.IsEnabled = entry is not null;
         CollectStatusText.Text = "采集状态未知";
         if (entry is null) return;
-        var status = await OasResourceApi.GetStatusAsync(entry.Config);
-        if (!MatchesAccount(backend, entry, lifecycle) || status is null) return;
+        string? failure = null;
+        OasResourceApi.CollectorStatus? status = null;
+        try
+        {
+            status = await OasResourceApi.GetStatusAsync(entry.Config);
+        }
+        catch (Exception ex)
+        {
+            // async void 调用链（OnAccountsLoaded 等）没有兜底 catch，
+            // 异常必须就地转成文案，不能直冲 Dispatcher。
+            failure = GlobalAccountContext.DescribeOpFailure(ex);
+        }
+        if (!MatchesAccount(backend, entry, lifecycle)) return;
+        if (status is null)
+        {
+            CollectStatusText.Text = failure is not null ? $"○ 状态未知：{failure}" : "采集状态未知";
+            CollectNowButton.IsEnabled = true;
+            return;
+        }
         CollectStatusText.Text = status.Running ? "● 采集中" : "○ 未采集";
         CollectStatusText.Foreground = status.Running
             ? new SolidColorBrush(Color.FromRgb(0x16, 0xA3, 0x4A)) : FindBrush("OasTextSecondaryBrush");

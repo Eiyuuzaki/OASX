@@ -364,10 +364,15 @@ public partial class SettingsPage : UserControl
         AlertTestButton.IsEnabled = false;
         try
         {
-            await SaveAlertAsync();
+            // 只发送测试，不代用户保存——保存是显式按钮的职责，
+            // 测试却把输入框里的半成品写进后端会违反预期。
             AlertStatusText.Text = "测试中…";
             var result = await OasNotifyApi.TestAlertAsync();
             AlertStatusText.Text = $"测试：{result}";
+        }
+        catch (Exception ex)
+        {
+            AlertStatusText.Text = $"测试失败：{GlobalAccountContext.DescribeOpFailure(ex)}";
         }
         finally
         {

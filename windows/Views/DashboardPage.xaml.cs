@@ -793,11 +793,22 @@ public partial class DashboardPage : UserControl
         if (!_serviceOk || GlobalAccountContext.Instance.Current is not { } entry) return;
         var refresh = _refresh;
         StartBtn.IsEnabled = false;
-        var (ok, body) = await OasApi.StartScriptAsync(entry.Config);
-        if (refresh != _refresh) return;
-        StateTextFromOp(ok, ok ? "已发送启动" : $"启动失败：{body}");
-        await Task.Delay(1200);   // 等后端状态传播
-        if (refresh == _refresh) await RefreshAllAsync();
+        try
+        {
+            var (ok, body) = await OasApi.StartScriptAsync(entry.Config);
+            if (refresh != _refresh) return;
+            StateTextFromOp(ok, ok ? "已发送启动" : $"启动失败：{body}");
+            await Task.Delay(1200);   // 等后端状态传播
+            if (refresh == _refresh) await RefreshAllAsync();
+        }
+        catch (Exception ex)
+        {
+            if (refresh == _refresh) StateTextFromOp(false, $"启动失败：{GlobalAccountContext.DescribeOpFailure(ex)}");
+        }
+        finally
+        {
+            if (refresh == _refresh) StartBtn.IsEnabled = _serviceOk && !_schedulerRunning;
+        }
     }
 
     private async void StopBtn_Click(object sender, RoutedEventArgs e)
@@ -805,11 +816,22 @@ public partial class DashboardPage : UserControl
         if (!_serviceOk || GlobalAccountContext.Instance.Current is not { } entry) return;
         var refresh = _refresh;
         StopBtn.IsEnabled = false;
-        var (ok, body) = await OasApi.StopScriptAsync(entry.Config);
-        if (refresh != _refresh) return;
-        StateTextFromOp(ok, ok ? "已发送停止" : $"停止失败：{body}");
-        await Task.Delay(1200);
-        if (refresh == _refresh) await RefreshAllAsync();
+        try
+        {
+            var (ok, body) = await OasApi.StopScriptAsync(entry.Config);
+            if (refresh != _refresh) return;
+            StateTextFromOp(ok, ok ? "已发送停止" : $"停止失败：{body}");
+            await Task.Delay(1200);
+            if (refresh == _refresh) await RefreshAllAsync();
+        }
+        catch (Exception ex)
+        {
+            if (refresh == _refresh) StateTextFromOp(false, $"停止失败：{GlobalAccountContext.DescribeOpFailure(ex)}");
+        }
+        finally
+        {
+            if (refresh == _refresh) StopBtn.IsEnabled = _serviceOk && _schedulerRunning;
+        }
     }
 
     private void StateTextFromOp(bool ok, string msg) =>
