@@ -3,6 +3,7 @@ package com.oas.oasx.mobile.ui
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -41,6 +42,7 @@ import com.oas.oasx.mobile.data.TransferApi
 import com.oas.oasx.mobile.net.Api
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -99,6 +101,7 @@ private fun safeExportNamePart(value: String, label: String): String {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TransferPage(onBack: () -> Unit, context: Context) {
+    BackHandler(onBack = onBack)
     var caps by remember { mutableStateOf<TransferApi.Capabilities?>(null) }
     var configs by remember { mutableStateOf<List<String>>(emptyList()) }
     var config by remember { mutableStateOf<String?>(null) }
@@ -132,6 +135,8 @@ fun TransferPage(onBack: () -> Unit, context: Context) {
             caps = withContext(Dispatchers.IO) { TransferApi.capabilities() }
             configs = withContext(Dispatchers.IO) { Api.configList() }
             config = configs.firstOrNull()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             status = "初始化失败：${e.message?.take(80)}"
         }
@@ -146,6 +151,8 @@ fun TransferPage(onBack: () -> Unit, context: Context) {
                     map.values.flatten().distinct().sorted()
                 }
                 task = tasks.firstOrNull()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 status = "任务列表加载失败：${e.message?.take(80)}"
             }
@@ -171,7 +178,7 @@ fun TransferPage(onBack: () -> Unit, context: Context) {
                 res.name?.let { append(" · 配置名 $it") }
                 res.warnings.forEach { append("\n· $it") }
             }
-        } catch (e: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             status = "导入失败：${e.message?.take(80)}"
@@ -188,12 +195,7 @@ fun TransferPage(onBack: () -> Unit, context: Context) {
         Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            "← 返回",
-            Modifier.padding(end = 8.dp),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.primary,
-        )
+        TextButton(onClick = onBack) { Text("← 返回") }
         Text("配置传输", style = MaterialTheme.typography.headlineSmall)
         Text(
             caps?.let { "后端支持 v${it.version} · 上限 ${it.maxBytes / 1024} KB" }
@@ -278,18 +280,17 @@ fun TransferPage(onBack: () -> Unit, context: Context) {
                     status = "生成中…"
                     exportScope.launch {
                         try {
-                            var written = ""
-                            val path = withContext(Dispatchers.IO) {
+                            val (path, excerpt) = withContext(Dispatchers.IO) {
                                 val raw = if (selectedTask != null) {
                                     TransferApi.exportTask(cfg, selectedTask, selectedMode)
                                 } else {
                                     TransferApi.exportConfig(cfg, selectedMode)
                                 }
-                                written = raw
-                                saveToDownloads(context, name, raw)
+                                ensureActive()
+                                saveToDownloads(context, name, raw) to raw.take(2000)
                             }
                             status = "已导出：$path"
-                            preview = written.take(2000)
+                            preview = excerpt
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -305,12 +306,14 @@ fun TransferPage(onBack: () -> Unit, context: Context) {
                 enabled = capOk && !busy && config != null,
                 onClick = {
                     val cfg = config ?: return@TextButton
+                    val selectedTask = if (byTask == 1) task.orEmpty() else null
+                    val selectedMode = mode
                     busy = true
                     exportScope.launch {
                         try {
                             val raw = withContext(Dispatchers.IO) {
-                                if (byTask == 1) TransferApi.exportTask(cfg, task ?: "", mode)
-                                else TransferApi.exportConfig(cfg, mode)
+                                if (selectedTask != null) TransferApi.exportTask(cfg, selectedTask, selectedMode)
+                                else TransferApi.exportConfig(cfg, selectedMode)
                             }
                             preview = raw.take(2000)
                             status = "预览（前 2000 字符）"

@@ -27,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,6 +56,7 @@ import java.io.InputStream
 /// 资产页：账号维度，三视图 + 货币图标 + 采集控制。
 @Composable
 fun AssetsPage(backend: String) {
+    val scope = rememberCoroutineScope()
     val acct by AccountContext.state.collectAsStateWithLifecycle()
     val account = acct.current
     val acctKey = account?.key
@@ -227,7 +229,7 @@ fun AssetsPage(backend: String) {
                     emptyText = if (acct.loaded) "没有可用账号" else null,
                     emptyIcon = Icons.Filled.Inbox,
                     onRetry = if (acct.loading) null else {
-                        { AccountContext.refreshInBackground() }
+                        { AccountContext.refreshInBackground(scope) }
                     },
                 )
             }
@@ -345,7 +347,7 @@ fun AssetsPage(backend: String) {
             },
             onRefresh = {
                 showPicker = false
-                AccountContext.refreshInBackground()
+                AccountContext.refreshInBackground(scope)
             },
             onDismiss = { showPicker = false },
         )

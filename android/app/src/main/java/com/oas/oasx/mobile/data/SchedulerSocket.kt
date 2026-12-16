@@ -1,12 +1,12 @@
 package com.oas.oasx.mobile.data
 
 import com.oas.oasx.mobile.net.Api
-import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.conflate
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -53,19 +53,13 @@ class SchedulerSocket {
     private val json = Json { ignoreUnknownKeys = true }
 
     /// 连接并持续吐状态快照；收集方取消（页面离开）即断开。
-    fun connect(script: String, baseUrl: String): Flow<Snapshot> = callbackFlow {
+    fun connect(script: String, baseUrl: String): Flow<Snapshot> = channelFlow {
         val wsUrl = baseUrl.trimEnd('/')
             .replaceFirst("http://", "ws://")
             .replaceFirst("https://", "wss://") + "/ws/" + java.net.URLEncoder.encode(script, "UTF-8")
         var backoff = 500L
-        var closed = false
-        var currentWs: WebSocket? = null
-
-        // 重连动作由变量持有（dial 与 reconnect 互相引用，局部函数无法前置）
-        var reconnect: () -> Unit = {}
-
-        fun dial() {
-            if (closed) return
+        while (isActive) {
+            val disconnected = CompletableDeferred<Boolean>()
             var expectedProtocol: String? = null
             val request = Request.Builder().url(wsUrl).apply {
                 Api.tokenProvider(baseUrl)?.takeIf { it.isNotBlank() }?.let { token ->
@@ -73,7 +67,9 @@ class SchedulerSocket {
                     header("Sec-WebSocket-Protocol", expectedProtocol)
                 }
             }.build()
-            client.newWebSocket(request, object : WebSocketListener() {
+            val socket = client.newWebSocket(request, object : WebSocketListener() {
+                @Volatile private var confirmed = false
+
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     // 凭据在子协议里：服务端必须原样回显。剥离或替换都意味着
                     // 握手对象不可信（代理拦截/非本后端），立即断开降级重连。
@@ -82,9 +78,11 @@ class SchedulerSocket {
                         webSocket.close(1008, "subprotocol not confirmed")
                         return
                     }
-                    currentWs = webSocket
+                    confirmed = true
                 }
+
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (!confirmed) return
                     // OkHttp 回调前已聚合完整消息；这里只限制解析和排队，接收帧内存仍需服务端或传输层限额。
                     if (exceedsMessageLimit(text)) {
                         webSocket.close(1009, "message exceeds 1 MiB")
@@ -110,33 +108,26 @@ class SchedulerSocket {
                     }
                 }
 
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
+
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    reconnect()
+                    disconnected.complete(confirmed)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    reconnect()
+                    disconnected.complete(confirmed)
                 }
             })
-        }
-
-        reconnect = {
-            if (!closed) {
-                launch {
-                    delay(backoff)
-                    if (!closed) {
-                        backoff = (backoff * 2).coerceAtMost(10_000L)
-                        dial()
-                    }
-                }
+            // 每轮只持有一个连接；即使取消发生在 onOpen 前，也能终止握手。
+            try {
+                if (disconnected.await()) backoff = 500L
+            } finally {
+                socket.cancel()
             }
-        }
-
-        dial()
-        awaitClose {
-            closed = true
-            // 收集方离开页面：关闭 WS，避免连接泄漏
-            try { currentWs?.close(1000, "leave") } catch (e: Exception) {}
+            delay(backoff)
+            backoff = (backoff * 2).coerceAtMost(10_000L)
         }
     }.conflate()
 }

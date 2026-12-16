@@ -40,7 +40,9 @@ object ErrorsApi {
     @Serializable
     data class ImageInfo(
         val name: String = "",
-        @SerialName("byte_size") val byteSize: Long = 0,
+        val size: Long = 0,
+        @SerialName("modified_time") val modifiedTime: String = "",
+        val url: String = "",
         val width: Int = 0,
         val height: Int = 0,
     )

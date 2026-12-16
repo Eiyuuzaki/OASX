@@ -1,23 +1,27 @@
 package com.oas.oasx.mobile.data
 
 import com.oas.oasx.mobile.net.Api
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import okhttp3.OkHttpClient
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 
-/// 实时日志 SSE（/log/{script}/stream）。
-/// 事件：ready / heartbeat / lines（{"lines": [...]}) / closed。
+/// 实时日志 SSE（/logs/{script}/stream）。
+/// 事件：ready / heartbeat / append（{"lines": [{"text": ...}]}) / rotate / closed / error。
 /// 断线自动重连（500ms 起指数退避，上限 5s）。
 class LogStream {
     sealed class Event {
@@ -26,24 +30,54 @@ class LogStream {
         data object Closed : Event()
     }
 
-    private val json = Json { ignoreUnknownKeys = true }
+    companion object {
+        private val parser = Json { ignoreUnknownKeys = true }
+
+        /// 构造与后端 /logs/{script}/stream 一致的路径（按 RFC3986 编码单段）。
+        internal fun buildStreamUrl(baseUrl: String, script: String): String {
+            val parsed = baseUrl.trimEnd('/').toHttpUrlOrNull()
+            if (parsed != null) {
+                return parsed.newBuilder()
+                    .addPathSegment("logs")
+                    .addPathSegment(script)
+                    .addPathSegment("stream")
+                    .build()
+                    .toString()
+            }
+            val encoded = java.net.URLEncoder.encode(script, "UTF-8").replace("+", "%20")
+            return "${baseUrl.trimEnd('/')}/logs/$encoded/stream"
+        }
+
+        /// 同时兼容后端 `append`（LogLine 对象数组）与旧版字符串数组格式。
+        internal fun parseLinesPayload(data: String): List<String> {
+            val arr = parser.parseToJsonElement(data).jsonObject["lines"]?.jsonArray ?: return emptyList()
+            return arr.mapNotNull { elem ->
+                when (elem) {
+                    is JsonPrimitive -> elem.content.takeIf { it.isNotEmpty() }
+                    is JsonObject -> (elem["text"] as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() }
+                    else -> null
+                }
+            }
+        }
+    }
 
     fun connect(script: String, baseUrl: String): Flow<Event> = callbackFlow {
-        val url = baseUrl.trimEnd('/') + "/log/" +
-            java.net.URLEncoder.encode(script, "UTF-8") + "/stream"
+        val url = buildStreamUrl(baseUrl, script)
+        val lock = Any()
+        val closed = AtomicBoolean(false)
         var backoff = 500L
-        var closed = false
         var es: EventSource? = null
+        var reconnectJob: Job? = null
         var reconnect: () -> Unit = {}
 
         fun dial() {
-            if (closed) return
+            if (closed.get()) return
             val req = Request.Builder().url(url).build()
-            es = EventSources.createFactory(Api.client).newEventSource(
+            val created = EventSources.createFactory(Api.client).newEventSource(
                 req,
                 object : EventSourceListener() {
                     override fun onOpen(eventSource: EventSource, response: Response) {
-                        backoff = 500L
+                        synchronized(lock) { backoff = 500L }
                         trySend(Event.Ready)
                     }
 
@@ -53,14 +87,10 @@ class LogStream {
                     ) {
                         try {
                             when (type) {
-                                "ready" -> trySend(Event.Ready)
+                                "ready", "rotate" -> trySend(Event.Ready)
                                 "closed" -> trySend(Event.Closed)
-                                "lines" -> {
-                                    val arr = json.parseToJsonElement(data)
-                                        .jsonObject["lines"]?.jsonArray ?: return
-                                    val lines = arr.mapNotNull { e ->
-                                        e.toString().trim('"').takeIf { it.isNotEmpty() }
-                                    }
+                                "append", "lines" -> {
+                                    val lines = parseLinesPayload(data)
                                     if (lines.isNotEmpty()) trySend(Event.Lines(lines))
                                 }
                             }
@@ -72,23 +102,35 @@ class LogStream {
                     override fun onFailure(
                         eventSource: EventSource, t: Throwable?, response: Response?,
                     ) {
-                        if (!closed) reconnect()
+                        if (!closed.get()) reconnect()
                     }
 
                     override fun onClosed(eventSource: EventSource) {
-                        if (!closed) reconnect()
+                        if (!closed.get()) reconnect()
                     }
                 },
             )
+            val shouldCancel = synchronized(lock) {
+                if (closed.get()) {
+                    true
+                } else {
+                    es = created
+                    false
+                }
+            }
+            if (shouldCancel) {
+                try { created.cancel() } catch (_: Exception) {}
+            }
         }
 
         reconnect = {
-            if (!closed) {
-                launch {
-                    delay(backoff)
-                    if (!closed) {
-                        backoff = (backoff * 2).coerceAtMost(5_000L)
-                        dial()
+            synchronized(lock) {
+                if (!closed.get() && reconnectJob?.isActive != true) {
+                    val waitMs = backoff
+                    backoff = (backoff * 2).coerceAtMost(5_000L)
+                    reconnectJob = launch {
+                        delay(waitMs)
+                        if (!closed.get()) dial()
                     }
                 }
             }
@@ -96,8 +138,15 @@ class LogStream {
 
         dial()
         awaitClose {
-            closed = true
-            try { es?.cancel() } catch (e: Exception) {}
+            closed.set(true)
+            val (activeEs, activeJob) = synchronized(lock) {
+                val pair = es to reconnectJob
+                es = null
+                reconnectJob = null
+                pair
+            }
+            activeJob?.cancel()
+            try { activeEs?.cancel() } catch (_: Exception) {}
         }
     }
 }

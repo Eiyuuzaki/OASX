@@ -82,7 +82,7 @@ fun SettingsPage(
 
     LaunchedEffect(currentBackend) {
         pairCode = ""
-        paired = AuthStore.hasToken(currentBackend)
+        paired = withContext(Dispatchers.IO) { AuthStore.hasToken(currentBackend) }
     }
 
     if (showNotify) { NotifyPage(onBack = { showNotify = false }); return }
@@ -199,18 +199,17 @@ fun SettingsPage(
                             return@TextButton
                         }
                         val allowInsecure = allowInsecureBackend
-                        val clientId = AuthStore.clientId()
+                        val code = pairCode
                         backendTestRunning = true
                         status = "配对中…"
                         backendTestScope.launch {
                             try {
-                                val issued = withContext(Dispatchers.IO) {
-                                    Api.pairBackend(base, allowInsecure, pairCode, clientId)
+                                withContext(Dispatchers.IO) {
+                                    val clientId = AuthStore.clientId()
+                                    val issued = Api.pairBackend(base, allowInsecure, code, clientId)
+                                    check(issued.clientId == clientId) { "服务端返回的客户端身份不一致" }
+                                    AuthStore.saveToken(base, issued.token)
                                 }
-                                if (issued.clientId != clientId) {
-                                    throw IllegalStateException("服务端返回的客户端身份不一致")
-                                }
-                                AuthStore.saveToken(base, issued.token)
                                 Api.updateBackend(base, allowInsecure)
                                 Prefs.get().edit()
                                     .putString("backend", base)
@@ -265,9 +264,10 @@ fun SettingsPage(
                             status = "撤销中…"
                             backendTestScope.launch {
                                 try {
-                                    val revoked = withContext(Dispatchers.IO) { Api.revokeToken() }
-                                    if (!revoked) throw IllegalStateException("服务端拒绝撤销")
-                                    AuthStore.clearToken(base)
+                                    withContext(Dispatchers.IO) {
+                                        check(Api.revokeToken()) { "服务端拒绝撤销" }
+                                        AuthStore.clearToken(base)
+                                    }
                                     paired = false
                                     pairCode = ""
                                     status = "已撤销配对，请重新配对"

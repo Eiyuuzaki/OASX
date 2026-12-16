@@ -196,14 +196,14 @@ fun HomePage(
                 OasStateBlock(
                     loading = false,
                     error = acct.error,
-                    onRetry = { AccountContext.refreshInBackground() },
+                    onRetry = { AccountContext.refreshInBackground(schedScope) },
                 )
             }
             acct.loaded && acct.accounts.isEmpty() -> item {
                 OasCard(tone = OasCardTone.Tertiary) {
                     OasSectionTitle("没有可用账号")
                     OasCaption("需要先在某个调度器下登录游戏并产生一次存档")
-                    TextButton(onClick = { AccountContext.refreshInBackground() }) {
+                    TextButton(onClick = { AccountContext.refreshInBackground(schedScope) }) {
                         Text("重新加载", style = MaterialTheme.typography.labelLarge)
                     }
                 }
@@ -606,7 +606,7 @@ fun HomePage(
             },
             onRefresh = {
                 showSwitcher = false
-                AccountContext.refreshInBackground()
+                AccountContext.refreshInBackground(schedScope)
             },
             onDismiss = { showSwitcher = false },
         )

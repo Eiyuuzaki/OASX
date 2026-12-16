@@ -1,6 +1,7 @@
 package com.oas.oasx.mobile.data
 
 import com.oas.oasx.mobile.net.Api
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -66,24 +67,15 @@ object AccountContext {
         val st = _state.value
         if (st.loading) return
         if (st.loaded && !force) return
-        try {
-            refresh()
-        } catch (e: Exception) {
-            // refresh 内部已处理异常；这里兜底防 loading 卡住
-            _state.value = _state.value.copy(
-                loading = false,
-                error = e.message?.take(120) ?: "账号加载失败",
-            )
-        }
+        refresh()
     }
 
-    /// 后台刷新（供 UI 按钮调用，不阻塞 Compose）。
-    fun refreshInBackground() {
-        if (_state.value.loading) return
-        kotlinx.coroutines.MainScope().launch { refresh() }
+    /// 刷新随发起它的页面一起取消。
+    fun refreshInBackground(scope: CoroutineScope) {
+        scope.launch { ensureLoaded(force = true) }
     }
 
-    suspend fun refresh() {
+    private suspend fun refresh() {
         _state.value = _state.value.copy(loading = true, error = null)
         try {
             // ★ 必须切到 IO：Api 的 OkHttp 调用是同步阻塞的，
@@ -94,9 +86,13 @@ object AccountContext {
             val aggregated = kotlinx.coroutines.withContext(
                 kotlinx.coroutines.Dispatchers.IO,
             ) {
-                runCatching {
+                try {
                     Api.getJsonOrThrow<List<AggregatedAccount>>("/resource/accounts")
-                }.getOrNull()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
             }
             if (aggregated != null) {
                 val accounts = aggregated.map { a ->
@@ -187,8 +183,10 @@ object AccountContext {
                 loading = false,
                 loaded = true,
             )
+        } catch (e: CancellationException) {
+            _state.value = _state.value.copy(loading = false)
+            throw e
         } catch (e: Exception) {
-            if (e is CancellationException) throw e
             _state.value = _state.value.copy(
                 loading = false,
                 loaded = false,

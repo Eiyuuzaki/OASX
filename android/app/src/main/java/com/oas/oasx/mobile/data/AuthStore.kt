@@ -21,7 +21,7 @@ object AuthStore {
         val created = UUID.randomUUID().toString()
         // commit() 同步落盘：client_id 是服务端授权身份，apply() 异步写盘
         // 时进程被杀会换新 ID，后端残留孤儿授权。
-        prefs.edit().putString(ClientIdKey, created).commit()
+        check(prefs.edit().putString(ClientIdKey, created).commit()) { "客户端身份保存失败" }
         created
     }
 
@@ -47,7 +47,7 @@ object AuthStore {
         require(token.isNotBlank()) { "token must not be blank" }
         val canonical = canonicalBase(baseUrl)
         val encoded = AuthCrypto.encrypt(masterKey(), token, canonical)
-        Prefs.get().edit().putString(tokenKey(canonical), encoded).apply()
+        check(Prefs.get().edit().putString(tokenKey(canonical), encoded).commit()) { "配对凭据保存失败" }
     }
 
     /// 轮换候选凭据：commit 请求发出前先落盘，响应丢失时重启后可凭它核验转正。
@@ -69,26 +69,32 @@ object AuthStore {
         require(token.isNotBlank()) { "pending token must not be blank" }
         val canonical = canonicalBase(baseUrl)
         val encoded = AuthCrypto.encrypt(masterKey(), token, canonical)
-        Prefs.get().edit().putString(pendingKey(canonical), encoded).apply()
+        check(Prefs.get().edit().putString(pendingKey(canonical), encoded).commit()) { "候选凭据保存失败" }
     }
 
     /// 候选转正：pending 与预期一致才覆盖当前凭据并清空 pending，
     /// 防止并发轮换时旧候选覆盖新凭据。
     fun commitPending(baseUrl: String, expected: String) = synchronized(lock) {
         val canonical = canonicalBase(baseUrl)
-        if (pendingToken(canonical) == expected) {
-            saveToken(canonical, expected)
-            Prefs.get().edit().remove(pendingKey(canonical)).apply()
+        check(pendingToken(canonical) == expected) { "候选凭据已变更" }
+        // 两个槽位使用同一后端地址作关联数据，直接原子移动已核验的密文。
+        val prefs = Prefs.get()
+        val pending = pendingKey(canonical)
+        val encoded = checkNotNull(prefs.getString(pending, null))
+        check(prefs.edit().putString(tokenKey(canonical), encoded).remove(pending).commit()) {
+            "轮换凭据保存失败"
         }
     }
 
     fun clearPending(baseUrl: String) = synchronized(lock) {
-        Prefs.get().edit().remove(pendingKey(canonicalBase(baseUrl))).apply()
+        check(Prefs.get().edit().remove(pendingKey(baseUrl)).commit()) { "候选凭据清除失败" }
     }
 
     fun clearToken(baseUrl: String) = synchronized(lock) {
         val canonical = canonicalBase(baseUrl)
-        Prefs.get().edit().remove(tokenKey(canonical)).remove(pendingKey(canonical)).apply()
+        check(Prefs.get().edit().remove(tokenKey(canonical)).remove(pendingKey(canonical)).commit()) {
+            "配对凭据清除失败"
+        }
     }
 
     private fun pendingKey(baseUrl: String): String = PendingPrefix + sha256(canonicalBase(baseUrl))
