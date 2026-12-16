@@ -58,21 +58,30 @@ public partial class DashboardPage : UserControl
         Loaded += (_, _) =>
         {
             var ctx = GlobalAccountContext.Instance;
+            ctx.CurrentChanged -= OnAccountSwitched;
             ctx.CurrentChanged += OnAccountSwitched;
+            ctx.AccountsLoaded -= OnAccountsReady;
             ctx.AccountsLoaded += OnAccountsReady;
             _ = RefreshAllAsync();
             _timer.Start();
         };
         _timer.Tick += async (_, _) =>
         {
-            if (_authMessage is not null)
+            try
             {
-                await GlobalAccountContext.Instance.LoadAccountsAsync();
-                return;
+                if (_authMessage is not null)
+                {
+                    await GlobalAccountContext.Instance.LoadAccountsAsync();
+                    return;
+                }
+                if (!await RefreshEnvironmentAsync()) return;
+                _ = LoadFosterDashAsync();
+                await LoadScrollBadgeAsync(GlobalAccountContext.Instance.Current);
             }
-            if (!await RefreshEnvironmentAsync()) return;
-            _ = LoadFosterDashAsync();
-            await LoadScrollBadgeAsync(GlobalAccountContext.Instance.Current);
+            catch
+            {
+                // 定时刷新失败等待下轮重试
+            }
         };
     }
 
@@ -95,12 +104,19 @@ public partial class DashboardPage : UserControl
     {
         Dispatcher.InvokeAsync(async () =>
         {
-            if (!IsLoaded) return;
-            var entry = GlobalAccountContext.Instance.Current;
-            if (entry is null) return;
-            SetScheduler(null, null);
-            await RefreshTodayStatsAsync(StatsSchedulers(entry));
-            SetDevice(await TryGetDeviceAsync());
+            try
+            {
+                if (!IsLoaded) return;
+                var entry = GlobalAccountContext.Instance.Current;
+                if (entry is null) return;
+                SetScheduler(null, null);
+                await RefreshTodayStatsAsync(StatsSchedulers(entry));
+                SetDevice(await TryGetDeviceAsync());
+            }
+            catch
+            {
+                // 跟随切换期间网络异常不崩溃
+            }
         });
     }
 
@@ -116,14 +132,26 @@ public partial class DashboardPage : UserControl
 
     private async void Refresh_Click(object sender, RoutedEventArgs e)
     {
-        if (_authMessage is not null || GlobalAccountContext.Instance.Accounts.Count == 0)
-            await GlobalAccountContext.Instance.LoadAccountsAsync();
-        else await RefreshAllAsync();
+        try
+        {
+            if (_authMessage is not null || GlobalAccountContext.Instance.Accounts.Count == 0)
+                await GlobalAccountContext.Instance.LoadAccountsAsync();
+            else await RefreshAllAsync();
+        }
+        catch
+        {
+            // 刷新失败由页面状态文案反馈
+        }
     }
 
     /// <summary>账号切换 → 立即刷新本页（无需切 tab）。</summary>
     private async void OnAccountSwitched(AccountEntry? entry)
     {
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.InvokeAsync(() => OnAccountSwitched(entry));
+            return;
+        }
         try
         {
             await RefreshAllAsync();
@@ -137,7 +165,19 @@ public partial class DashboardPage : UserControl
     /// <summary>账号列表首次加载完成 → 补刷新一次。</summary>
     private async void OnAccountsReady()
     {
-        await RefreshAllAsync();
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.InvokeAsync(OnAccountsReady);
+            return;
+        }
+        try
+        {
+            await RefreshAllAsync();
+        }
+        catch
+        {
+            // 加载回调异常不崩溃
+        }
     }
 
     // ==================== 结界寄养（自结界卡 + 寄养 双卡，圆环进度） ====================
@@ -170,7 +210,7 @@ public partial class DashboardPage : UserControl
             else
             {
                 var remain = foster.Remaining ?? 0;
-                var total = (foster.Hours ?? 6) * 3600.0;
+                var total = Math.Max(1, foster.Hours ?? 6) * 3600.0;
                 var name = (foster.CardName ?? "").Replace("/", " · ");
                 var matured = remain <= 0;
                 var ts = TimeSpan.FromSeconds(remain);
@@ -213,7 +253,7 @@ public partial class DashboardPage : UserControl
                     nameO,
                     maturedO ? "去收取" : $"{tsO.Hours}小时{tsO.Minutes:00}分",
                     maturedO ? null : $"{own.EndText} 收取",
-                    Math.Clamp(1 - (own.Remaining ?? 0) / ((own.Hours ?? 6) * 3600.0), 0, 1),
+                    Math.Clamp(1 - (own.Remaining ?? 0) / (Math.Max(1, own.Hours ?? 6) * 3600.0), 0, 1),
                     IconKeyOf(rawName), !maturedO);
             }
         }
@@ -345,6 +385,7 @@ public partial class DashboardPage : UserControl
         QueueEmptyText.Visibility = RunsEmptyText.Visibility = Visibility.Visible;
         ScrollBadge.Visibility = Visibility.Collapsed;
         _lastScrollBoardOk = DateTime.MinValue;
+        _lastScrollBoard = null;
         CurrentTaskDetail.Text = detail;
     }
 

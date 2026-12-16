@@ -100,12 +100,8 @@ internal static class DashboardFollowTests
             ?? throw new InvalidOperationException("follower 未绑定");
         if (!sockets.TryGetValue(config, out var socket))
             throw new InvalidOperationException($"{config} 未绑定（当前：{string.Join(",", sockets.Keys)}）");
-        var field = typeof(OasScriptSocket)
-            .GetField("StateReceived", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
-            ?? throw new MissingFieldException(nameof(OasScriptSocket), "StateReceived");
-        if (field.GetValue(socket) is not Action<string> handlers)
-            throw new InvalidOperationException("StateReceived 委托为空");
-        handlers(state);
+        var payload = System.Text.Json.JsonSerializer.Serialize(new { config, state });
+        Call(socket, "Dispatch", payload);
     }
 
     /// <summary>允许 POST 的假后端：FakeBackend 拒绝全部写端点（ResourceTests

@@ -12,6 +12,7 @@ internal static class FollowerTests
         try
         {
             RunningFollowAndSticky(follower);
+            ConflictDoesNotOscillateOnDispatch();
             await RebindResetsRunningKeepsSticky(follower);
             UnbindClearsAll(follower);
         }
@@ -82,8 +83,8 @@ internal static class FollowerTests
     }
 
     /// <summary>驱动某 config 的状态回调（绕过真实 WS——FakeBackend 无端点）。
-    /// OasScriptSocket 的 StateReceived 是字段式事件，反射取 backing field 直接调用。</summary>
-    private static void FeedState(SchedulerFollower follower, string config, string state)
+    /// 直接驱动真实 OasScriptSocket.Dispatch(json)，与生产路径一致。</summary>
+    private static void FeedState(SchedulerFollower follower, string config, string state, string? serial = null)
     {
         var sockets = follower.GetType()
             .GetField("_sockets", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
@@ -91,11 +92,34 @@ internal static class FollowerTests
             ?? throw new InvalidOperationException("follower 未绑定");
         if (!sockets.TryGetValue(config, out var socket))
             throw new InvalidOperationException($"{config} 未绑定");
-        var field = typeof(OasScriptSocket)
-            .GetField("StateReceived", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
-            ?? throw new MissingFieldException(nameof(OasScriptSocket), "StateReceived");
-        if (field.GetValue(socket) is not Action<string> handlers || handlers is null)
-            throw new InvalidOperationException("StateReceived 委托为空——follower 尚未订阅");
-        handlers(state);
+        var payload = serial is null
+            ? System.Text.Json.JsonSerializer.Serialize(new { config, state })
+            : System.Text.Json.JsonSerializer.Serialize(new { config, state, serial });
+        Call(socket, "Dispatch", payload);
+    }
+
+    /// <summary>真实 Dispatch 路径下，同设备两个调度器运行应只触发一次冲突且不抖动、不重复转发状态。</summary>
+    private static void ConflictDoesNotOscillateOnDispatch()
+    {
+        using var follower = new SchedulerFollower();
+        follower.Rebind(["oas1", "御灵"], canonical: "oas1");
+        var stateEvents = 0;
+        var conflictHistory = new List<string>();
+        follower.StateReceived += _ => stateEvents++;
+        follower.ConflictChanged += c => conflictHistory.Add(string.Join(",", c));
+
+        FeedState(follower, "oas1", "running", "127.0.0.1:16384");
+        Check(stateEvents == 1, "单条 WS 状态只转发一次 StateReceived（无重复订阅）");
+        Check(follower.Conflicts.Count == 0, "单调度器运行无冲突");
+
+        FeedState(follower, "御灵", "running", "127.0.0.1:16384");
+        Check(follower.Conflicts.SequenceEqual(["oas1", "御灵"]), "同 serial 双运行检测到冲突");
+        Check(conflictHistory.Count == 1 && conflictHistory[0] == "oas1,御灵",
+            "冲突事件只触发一次，不会先清空再重燃抖动");
+
+        // 再次收到心跳/状态更新时冲突保持稳定
+        FeedState(follower, "oas1", "running", "127.0.0.1:16384");
+        Check(follower.Conflicts.SequenceEqual(["oas1", "御灵"]) && conflictHistory.Count == 1,
+            "重复状态推送不引起冲突抖动");
     }
 }

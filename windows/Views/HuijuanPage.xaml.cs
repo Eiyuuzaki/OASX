@@ -60,29 +60,32 @@ public partial class HuijuanPage : UserControl
         Loaded += (_, _) =>
         {
             var ctx = GlobalAccountContext.Instance;
+            ctx.CurrentChanged -= OnContextChanged;
             ctx.CurrentChanged += OnContextChanged;
+            ctx.AccountsLoaded -= OnAccountsLoaded;
             ctx.AccountsLoaded += OnAccountsLoaded;
             _ = LoadAsync();
             // 活动期自动刷新（客户端自身 refreshInterval = 60s）
             _autoRefresh.Interval = TimeSpan.FromSeconds(60);
+            _autoRefresh.Tick -= OnAutoRefreshTick;
             _autoRefresh.Tick += OnAutoRefreshTick;
             _autoRefresh.Start();
-        };
-        Unloaded += (_, _) =>
-        {
-            var ctx = GlobalAccountContext.Instance;
-            ctx.CurrentChanged -= OnContextChanged;
-            ctx.AccountsLoaded -= OnAccountsLoaded;
-            _autoRefresh.Stop();
-            _autoRefresh.Tick -= OnAutoRefreshTick;
         };
     }
 
     /// <summary>全局账号变化 → 重载本页（页面不自持选择状态）。</summary>
-    private void OnContextChanged(AccountEntry? entry) => _ = LoadAsync();
+    private void OnContextChanged(AccountEntry? entry)
+    {
+        if (!Dispatcher.CheckAccess()) { _ = Dispatcher.InvokeAsync(() => OnContextChanged(entry)); return; }
+        _ = LoadAsync();
+    }
 
     /// <summary>账号列表加载完成 → 若此前是空态则补载。</summary>
-    private void OnAccountsLoaded() => _ = LoadAsync();
+    private void OnAccountsLoaded()
+    {
+        if (!Dispatcher.CheckAccess()) { _ = Dispatcher.InvokeAsync(OnAccountsLoaded); return; }
+        _ = LoadAsync();
+    }
 
     private readonly System.Windows.Threading.DispatcherTimer _autoRefresh = new();
 
@@ -99,12 +102,25 @@ public partial class HuijuanPage : UserControl
 
     private void Page_Unloaded(object sender, RoutedEventArgs e)
     {
-        // 页面无后台任务；预留
+        var ctx = GlobalAccountContext.Instance;
+        ctx.CurrentChanged -= OnContextChanged;
+        ctx.AccountsLoaded -= OnAccountsLoaded;
+        _autoRefresh.Stop();
+        _autoRefresh.Tick -= OnAutoRefreshTick;
     }
 
 
-    private async void Refresh_Click(object sender, RoutedEventArgs e) =>
-        await LoadAsync(force: true);
+    private async void Refresh_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await LoadAsync(force: true);
+        }
+        catch
+        {
+            // 刷新失败由 LoadAsync 内部状态呈现
+        }
+    }
 
     private async Task LoadAsync(bool force = false)
     {

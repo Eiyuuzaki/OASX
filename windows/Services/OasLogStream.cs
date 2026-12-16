@@ -170,20 +170,13 @@ public sealed class OasLogStream : IAsyncDisposable
         var data = string.Join("\n", dataLines);
         switch (eventName)
         {
+            case "append":
             case "lines":
                 try
                 {
-                    using var doc = JsonDocument.Parse(data);
-                    if (doc.RootElement.TryGetProperty("lines", out var arr)
-                        && arr.ValueKind == JsonValueKind.Array)
-                    {
-                        var lines = arr.EnumerateArray()
-                            .Select(e => e.GetString() ?? "")
-                            .Where(s => s.Length > 0)
-                            .ToArray();
-                        if (lines.Length > 0 && IsCurrent(generation, ct))
-                            LinesReceived?.Invoke(lines);
-                    }
+                    var lines = ExtractLines(data);
+                    if (lines.Length > 0 && IsCurrent(generation, ct))
+                        LinesReceived?.Invoke(lines);
                 }
                 catch (JsonException)
                 {
@@ -191,15 +184,49 @@ public sealed class OasLogStream : IAsyncDisposable
                 }
                 break;
             case "ready":
+            case "rotate":
                 ReportStatus(generation, ct, "已连接");
                 break;
             case "closed":
                 ReportStatus(generation, ct, "脚本已停止");
                 break;
+            case "error":
+                try
+                {
+                    using var doc = JsonDocument.Parse(data);
+                    var msg = doc.RootElement.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String
+                        ? m.GetString() : "日志流错误";
+                    ReportStatus(generation, ct, $"错误：{msg}");
+                }
+                catch (JsonException)
+                {
+                    ReportStatus(generation, ct, "日志流错误");
+                }
+                break;
             case "heartbeat":
             default:
                 break;
         }
+    }
+
+    internal static string[] ExtractLines(string jsonData)
+    {
+        using var doc = JsonDocument.Parse(jsonData);
+        if (!doc.RootElement.TryGetProperty("lines", out var arr) || arr.ValueKind != JsonValueKind.Array)
+            return [];
+        var result = new List<string>();
+        foreach (var item in arr.EnumerateArray())
+        {
+            string? text = item.ValueKind switch
+            {
+                JsonValueKind.String => item.GetString(),
+                JsonValueKind.Object when item.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String
+                    => t.GetString(),
+                _ => null,
+            };
+            if (!string.IsNullOrEmpty(text)) result.Add(text);
+        }
+        return [.. result];
     }
 
     public ValueTask DisposeAsync()

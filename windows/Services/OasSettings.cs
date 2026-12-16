@@ -104,32 +104,46 @@ public static class OasSettings
 
     private static readonly object Gate = new();
     private static Dictionary<string, string>? _cache;
+    private static bool _loadFailed;
 
     private static Dictionary<string, string> Load()
     {
-        if (_cache is not null) return _cache;
-        try
+        lock (Gate)
         {
-            if (File.Exists(FilePath))
+            if (_cache is not null) return _cache;
+            _loadFailed = false;
+            try
             {
-                _cache = JsonSerializer.Deserialize<Dictionary<string, string>>(
-                    File.ReadAllText(FilePath)) ?? [];
-                return _cache;
+                if (File.Exists(FilePath))
+                {
+                    _cache = JsonSerializer.Deserialize<Dictionary<string, string>>(
+                        File.ReadAllText(FilePath)) ?? [];
+                    return _cache;
+                }
             }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // 瞬时文件锁/权限错误：不缓存为空表，避免后续 Set 覆写掉已有配置。
+                _loadFailed = true;
+                LogPaths.Append("settings_error.log", $"{DateTime.Now:HH:mm:ss} load {ex.GetType().Name}");
+                return [];
+            }
+            catch
+            {
+                // JSON 损坏就重置（与 GetStorage 的容错一致）
+            }
+            _cache = [];
+            return _cache;
         }
-        catch
-        {
-            // 损坏就重置（与 GetStorage 的容错一致）
-        }
-        _cache = [];
-        return _cache;
     }
 
     internal static bool TrySet(params (string Key, string Value)[] changes)
     {
         lock (Gate)
         {
-            var next = new Dictionary<string, string>(Load());
+            var current = Load();
+            if (_loadFailed) return false;
+            var next = new Dictionary<string, string>(current);
             foreach (var (key, value) in changes) next[key] = value;
             var temp = $"{FilePath}.{Guid.NewGuid():N}.tmp";
             try

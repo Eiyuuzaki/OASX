@@ -10,10 +10,24 @@ namespace OASX.Services;
 
 public static class OasBackendLauncher
 {
-    private const string DefaultWorkDir = @"D:\OAS-Kirin\OAS";
+    private static string ResolveDefaultWorkDir()
+    {
+        var baseDir = AppContext.BaseDirectory;
+        string[] candidates =
+        [
+            Path.Combine(baseDir, "OAS"),
+            Path.GetFullPath(Path.Combine(baseDir, "..", "OAS")),
+            Path.GetFullPath(Path.Combine(baseDir, "..", "..", "OAS")),
+        ];
+        foreach (var candidate in candidates)
+        {
+            if (IsInstallation(candidate)) return candidate;
+        }
+        return "";
+    }
 
     public static bool Enabled => OasSettings.Get("autoStartBackend", "true") == "true";
-    public static string WorkDir => OasSettings.Get("oasWorkDir", DefaultWorkDir);
+    public static string WorkDir => OasSettings.Get("oasWorkDir", ResolveDefaultWorkDir());
 
     internal static bool IsInstallation(string dir) => Path.IsPathFullyQualified(dir) &&
         dir.Length >= 3 && char.IsAsciiLetter(dir[0]) && dir[1] == ':' &&
@@ -37,6 +51,18 @@ public static class OasBackendLauncher
 
     private static readonly SemaphoreSlim LaunchGate = new(1, 1);
     private static readonly Dictionary<int, Process> Children = [];
+
+    internal static void DisposeChildren()
+    {
+        lock (Children)
+        {
+            foreach (var proc in Children.Values)
+            {
+                try { proc.Dispose(); } catch { }
+            }
+            Children.Clear();
+        }
+    }
 
     public static async Task<bool> EnsureRunningAsync()
     {

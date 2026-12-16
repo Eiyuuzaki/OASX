@@ -80,7 +80,9 @@ public sealed class GlobalAccountContext
         // SetCurrent 会触发 CurrentChanged 订阅者（页面同步回调），
         // 必须在锁外执行——回调可能重入 LoadAccountsAsync。
         if (clearSelection) SetCurrent(null);
-    }    internal static bool IsAuthFailure(Exception ex) => ex is HttpRequestException
+    }
+
+    internal static bool IsAuthFailure(Exception ex) => ex is HttpRequestException
         { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden };
 
     internal static (string Label, string Message) DescribeAuthFailure(HttpRequestException ex) =>
@@ -224,7 +226,7 @@ public sealed class GlobalAccountContext
             foreach (var notify in notifications)
             {
                 if (AuthVersion != versionAtNotify) break;
-                notify();
+                InvokeOnUi(notify);
             }
         }
         finally
@@ -235,6 +237,20 @@ public sealed class GlobalAccountContext
             {
                 if (_loadTask == flight) _loadTask = null;
             }
+        }
+    }
+
+    /// <summary>确保事件订阅者回到 WPF UI 线程执行；已在 UI 线程或无 Dispatcher 时同步执行。</summary>
+    private static void InvokeOnUi(Action action)
+    {
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is not null && !dispatcher.CheckAccess())
+        {
+            dispatcher.InvokeAsync(action);
+        }
+        else
+        {
+            action();
         }
     }
 
@@ -339,6 +355,7 @@ public sealed class GlobalAccountContext
     /// <summary>账号上下文诊断（exe 目录 account_restore.log）。</summary>
     private static void Diag(string msg)
     {
+        if (OasSettings.Get("diagLog", "false") != "true") return;
         try
         {
             File.AppendAllText(
@@ -388,8 +405,8 @@ public sealed class GlobalAccountContext
                 // 假调度器）。LatestDate 是各 config 自己的最新日期；
                 // 并集 Dates 在同身份条目间无差异，不能用于判定。
                 var canonical = g
-                    .OrderByDescending(a => a.LatestDate)
-                    .ThenBy(a => a.Config == "device" ? 1 : 0)
+                    .OrderBy(a => a.Config == "device" ? 1 : 0)
+                    .ThenByDescending(a => a.LatestDate)
                     .First();
                 // Schedulers = 该角色全部真实调度器（SourceConfigs 含聚合端点
                 // 下发的多目录 + 各条目 Config），排除 "device"（采集目录，
@@ -416,6 +433,7 @@ public sealed class GlobalAccountContext
     /// <summary>诊断：把去重结果打进 account_restore.log（排障用）。</summary>
     private void DumpOptions(IReadOnlyList<AccountOption> options)
     {
+        if (OasSettings.Get("diagLog", "false") != "true") return;
         try
         {
             var sb = new System.Text.StringBuilder();
@@ -442,13 +460,20 @@ public sealed class GlobalAccountContext
 
     public void SetCurrent(AccountEntry? entry)
     {
-        if (ReferenceEquals(Current, entry)) return;
-        Current = entry;
+        int version;
+        Action<AccountEntry?>[] listeners;
+        lock (_loadGate)
+        {
+            if (ReferenceEquals(Current, entry)) return;
+            Current = entry;
+            version = AuthVersion;
+            listeners = CurrentChanged?.GetInvocationList().Cast<Action<AccountEntry?>>().ToArray() ?? [];
+        }
         if (!OasSettings.Set(CurrentAccountKey,
                 entry is null ? "" : $"{entry.Config}|{entry.RoleKey}"))
             Diag("SetCurrent: 账号键落盘失败，重启后将恢复不上当前账号");
         Diag($"SetCurrent -> {(entry is null ? "null" : entry.Config + "|" + entry.RoleKey)}");
-        if (entry is not null)
+        if (entry is not null && OasSettings.Get("diagLog", "false") == "true")
         {
             try
             {
@@ -458,11 +483,14 @@ public sealed class GlobalAccountContext
             }
             catch { }
         }
-        var version = AuthVersion;
-        foreach (Action<AccountEntry?> notify in CurrentChanged?.GetInvocationList() ?? [])
+        foreach (var notify in listeners)
         {
             if (version != AuthVersion || !ReferenceEquals(Current, entry)) break;
-            notify(entry);
+            InvokeOnUi(() =>
+            {
+                if (version == AuthVersion && ReferenceEquals(Current, entry))
+                    notify(entry);
+            });
         }
     }
 

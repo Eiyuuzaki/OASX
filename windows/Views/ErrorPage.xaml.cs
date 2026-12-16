@@ -422,9 +422,11 @@ public partial class ErrorPage : UserControl
             try
             {
                 var bytes = await OasErrorApi.ImageBytesAsync(detail.Id, img.Name);
-                var safe = img.Name;
+                var safe = System.IO.Path.GetFileName(img.Name);
                 foreach (var ch in new[] { '<', '>', ':', '"', '/', '\\', '|', '?', '*' })
                     safe = safe.Replace(ch, '_');
+                safe = safe.Replace("..", "_").Trim(' ', '.');
+                if (string.IsNullOrEmpty(safe)) safe = $"image_{ok}.png";
                 var path = System.IO.Path.Combine(dlg.FolderName, safe);
                 await System.IO.File.WriteAllBytesAsync(path, bytes);
                 ok++;

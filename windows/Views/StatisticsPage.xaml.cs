@@ -49,7 +49,19 @@ public partial class StatisticsPage : UserControl
     /// <summary>账号切换 → 立即重载统计（此前需切 tab 才刷新）。</summary>
     private async void OnAccountSwitched(AccountEntry? entry)
     {
-        await LoadAsync();
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.InvokeAsync(() => OnAccountSwitched(entry));
+            return;
+        }
+        try
+        {
+            await LoadAsync();
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"统计刷新失败：{ex.Message}";
+        }
     }
 
     private async Task LoadAsync()

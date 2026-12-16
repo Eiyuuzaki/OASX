@@ -101,7 +101,6 @@ public sealed class SchedulerFollower : IDisposable
             {
                 var socket = new OasScriptSocket();
                 var captured = config;
-                socket.StateReceived += state => OnState(captured, new SchedulerState(captured, state, null));
                 socket.StructuredStateReceived += state => OnState(captured, state);
                 socket.ScheduleReceived += sched => OnSchedule(captured, sched);
                 socket.StatusChanged += status => OnStatus(captured, status);
@@ -166,12 +165,14 @@ public sealed class SchedulerFollower : IDisposable
         Log($"OnState {config} state={state.State} serial={state.Serial ?? "?"} isRunning={isRunning}");
         ComputeActive();
         bool changed;
+        bool forward;
         lock (_gate)
         {
             changed = !_conflicts.SequenceEqual(conflicts);
             _conflicts = conflicts;
-            if (_active == config) StateReceived?.Invoke(state.State);
+            forward = _active == config;
         }
+        if (forward) StateReceived?.Invoke(state.State);
         if (changed) ConflictChanged?.Invoke(conflicts);
     }
 
@@ -187,6 +188,7 @@ public sealed class SchedulerFollower : IDisposable
     /// <summary>跟随器诊断日志（account_follower.log，LogPaths 同目录）。</summary>
     private static void Log(string msg)
     {
+        if (OasSettings.Get("diagLog", "false") != "true") return;
         try
         {
             File.AppendAllText(
@@ -201,18 +203,22 @@ public sealed class SchedulerFollower : IDisposable
 
     private void OnSchedule(string config, ScheduleData sched)
     {
+        bool forward;
         lock (_gate)
         {
-            if (_active == config) ScheduleReceived?.Invoke(sched);
+            forward = _active == config;
         }
+        if (forward) ScheduleReceived?.Invoke(sched);
     }
 
     private void OnStatus(string config, string status)
     {
+        bool forward;
         lock (_gate)
         {
-            if (_active == config) StatusChanged?.Invoke(status);
+            forward = _active == config;
         }
+        if (forward) StatusChanged?.Invoke(status);
     }
 
     /// <summary>选择状态机：任一 RUNNING → 按绑定顺序第一个（记粘性）；
@@ -220,6 +226,9 @@ public sealed class SchedulerFollower : IDisposable
     private void ComputeActive()
     {
         string next;
+        string runningSnapshot;
+        string? stickySnapshot;
+        string canonicalSnapshot;
         lock (_gate)
         {
             next = _running.Count > 0
@@ -229,8 +238,11 @@ public sealed class SchedulerFollower : IDisposable
             if (next == _active) return;
             _active = next;
             if (_running.Count > 0) _sticky = next;
+            runningSnapshot = string.Join(",", _running);
+            stickySnapshot = _sticky;
+            canonicalSnapshot = _canonical;
         }
-        Log($"ComputeActive -> {next} (running=[{string.Join(",", _running)}] sticky={_sticky} canonical={_canonical})");
+        Log($"ComputeActive -> {next} (running=[{runningSnapshot}] sticky={stickySnapshot} canonical={canonicalSnapshot})");
         EffectiveConfigChanged?.Invoke();
     }
 

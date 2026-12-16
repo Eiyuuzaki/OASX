@@ -10,64 +10,57 @@ public partial class App : Application
     /// <summary>主窗口引用（设置页切主题时用）。</summary>
     public static System.Windows.Window? MainWindow { get; set; }
 
-    private static readonly string CrashLogPath = Path.Combine(
-        "crash.log");
+    private static void WriteCrashLog(string source, object? detail)
+    {
+        try
+        {
+            File.AppendAllText(
+                LogPaths.File("crash.log"),
+                $"=== {DateTime.Now:yyyy-MM-dd HH:mm:ss} {source} ===\n{detail}\n\n");
+        }
+        catch
+        {
+            // 兜底日志失败无从处理
+        }
+    }
 
     public App()
     {
         // 全局异常落盘：启动后延迟崩溃没有控制台可看，落文件才能定位
         DispatcherUnhandledException += (_, e) =>
         {
-            File.WriteAllText(CrashLogPath, "Dispatcher: " + e.Exception);
-            e.Handled = true;
+            WriteCrashLog("Dispatcher", e.Exception);
+            // 非致命 UI 异常记录后保留界面响应；严重内存/状态破坏交由进程退出。
+            if (e.Exception is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+                e.Handled = true;
         };
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
-            File.AppendAllText(CrashLogPath,
-                "AppDomain: " + e.ExceptionObject + "\n");
+            WriteCrashLog($"AppDomain (terminating={e.IsTerminating})", e.ExceptionObject);
         TaskScheduler.UnobservedTaskException += (_, e) =>
-            File.AppendAllText(CrashLogPath,
-                "UnobservedTask: " + e.Exception + "\n");
+        {
+            WriteCrashLog("UnobservedTask", e.Exception);
+            e.SetObserved();
+        };
     }
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-        // 兜底：UI 线程以外的未处理异常（DispatcherUnhandledException 抓不到）
-        // 也落盘，否则进程静默退出时完全没有线索
-        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
-        {
-            try
-            {
-                var ex = args.ExceptionObject as Exception;
-                System.IO.File.AppendAllText(
-                    Services.LogPaths.File("crash.log"),
-                    $"=== {DateTime.Now:yyyy-MM-dd HH:mm:ss} AppDomain " +
-                    $"(terminating={args.IsTerminating}) ===\n{ex}\n\n");
-            }
-            catch
-            {
-                // 兜底日志失败无从处理
-            }
-        };
-        TaskScheduler.UnobservedTaskException += (_, args) =>
-        {
-            try
-            {
-                System.IO.File.AppendAllText(
-                    Services.LogPaths.File("crash.log"),
-                    $"=== {DateTime.Now:yyyy-MM-dd HH:mm:ss} unobserved task ===\n" +
-                    $"{args.Exception}\n\n");
-            }
-            catch
-            {
-                // 同上
-            }
-        };
-
         ThemeService.WatchSystem();
         ThemeService.Apply();
 
-        if (!OasSettings.NeedsSetup && !OasSettings.SetupDeferred) _ = BeginConnection();
+        if (!OasSettings.NeedsSetup && !OasSettings.SetupDeferred)
+        {
+            _ = BeginConnection().ContinueWith(
+                t => WriteCrashLog("BeginConnection", t.Exception),
+                TaskContinuationOptions.OnlyOnFaulted);
+        }
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        OasBackendLauncher.DisposeChildren();
+        base.OnExit(e);
     }
 
     internal static Task BackendStartup { get; private set; } = Task.CompletedTask;

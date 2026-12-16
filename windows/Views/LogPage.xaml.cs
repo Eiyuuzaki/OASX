@@ -85,6 +85,14 @@ public partial class LogPage : UserControl
         // 账号切换 → 日志页跟着换脚本
         var ctx = GlobalAccountContext.Instance;
         ctx.CurrentChanged += OnAccountChanged;
+        Unloaded += Page_Unloaded;
+    }
+
+    private void Page_Unloaded(object sender, RoutedEventArgs e)
+    {
+        GlobalAccountContext.Instance.CurrentChanged -= OnAccountChanged;
+        _stream.LinesReceived -= OnLinesReceived;
+        _stream.Stop();
     }
 
     private async Task LoadAsync()
@@ -112,6 +120,11 @@ public partial class LogPage : UserControl
     private void OnAccountChanged(AccountEntry? entry)
     {
         if (entry is null) return;
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(() => OnAccountChanged(entry));
+            return;
+        }
         if (ScriptSelector.ItemsSource is not IEnumerable<string> items) return;
         var list = items.ToList();
         var idx = list.IndexOf(entry.Config);
@@ -193,18 +206,34 @@ public partial class LogPage : UserControl
     {
         if (ScriptSelector.SelectedItem is not string script) return;
         StartButton.IsEnabled = false;
-        var (ok, body) = await OasApi.StartScriptAsync(script);
-        SetStatus(ok ? "已发送启动" : $"启动失败：{body}");
-        await RefreshStateAsync(script);
+        try
+        {
+            var (ok, body) = await OasApi.StartScriptAsync(script);
+            SetStatus(ok ? "已发送启动" : $"启动失败：{body}");
+            await RefreshStateAsync(script);
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"启动失败：{ex.Message}");
+            StartButton.IsEnabled = true;
+        }
     }
 
     private async void StopButton_Click(object sender, RoutedEventArgs e)
     {
         if (ScriptSelector.SelectedItem is not string script) return;
         StopButton.IsEnabled = false;
-        var (ok, body) = await OasApi.StopScriptAsync(script);
-        SetStatus(ok ? "已发送停止" : $"停止失败：{body}");
-        await RefreshStateAsync(script);
+        try
+        {
+            var (ok, body) = await OasApi.StopScriptAsync(script);
+            SetStatus(ok ? "已发送停止" : $"停止失败：{body}");
+            await RefreshStateAsync(script);
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"停止失败：{ex.Message}");
+            StopButton.IsEnabled = true;
+        }
     }
 
     private void ClearButton_Click(object sender, RoutedEventArgs e)

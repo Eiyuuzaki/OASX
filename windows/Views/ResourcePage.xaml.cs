@@ -86,10 +86,39 @@ public partial class ResourcePage : UserControl
         InvalidateView();
     }
 
-    private async void OnAccountsLoaded() => await SynchronizeAccountsAsync();
+    private async void OnAccountsLoaded()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.InvokeAsync(OnAccountsLoaded);
+            return;
+        }
+        try
+        {
+            await SynchronizeAccountsAsync();
+        }
+        catch (Exception ex)
+        {
+            if (_pageActive) StatusText.Text = $"账号同步失败：{ex.Message}";
+        }
+    }
 
-    private async void OnGlobalAccountChanged(AccountEntry? entry) =>
-        await SynchronizeAccountsAsync();
+    private async void OnGlobalAccountChanged(AccountEntry? entry)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.InvokeAsync(() => OnGlobalAccountChanged(entry));
+            return;
+        }
+        try
+        {
+            await SynchronizeAccountsAsync();
+        }
+        catch (Exception ex)
+        {
+            if (_pageActive) StatusText.Text = $"账号切换失败：{ex.Message}";
+        }
+    }
 
     private async Task SynchronizeAccountsAsync()
     {

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
@@ -440,6 +441,47 @@ public partial class SettingsPage : UserControl
         await VerifyConnectionAsync(true);
     }
 
+    /// <summary>校验后端返回的诊断包路径仅指向本机真实存在的 oas_diag_*.zip 文件。</summary>
+    internal static bool TryResolveLocalDiagnosticZipPath(Uri? backend, string? rawPath, out string fullPath)
+    {
+        fullPath = "";
+        if (backend is null || !OasAuthApi.IsLocalBackend(backend)) return false;
+        if (string.IsNullOrWhiteSpace(rawPath)) return false;
+        var trimmed = rawPath.Trim();
+        if (trimmed.Contains('"') || trimmed.Any(char.IsControl)) return false;
+        if (trimmed.Length < 4 || !char.IsAsciiLetter(trimmed[0]) || trimmed[1] != ':' || trimmed[2] != '\\')
+            return false;
+        if (!Path.IsPathFullyQualified(trimmed)) return false;
+        string resolved;
+        try
+        {
+            resolved = Path.GetFullPath(trimmed);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+        if (!resolved.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) return false;
+        var fileName = Path.GetFileName(resolved);
+        if (!fileName.StartsWith("oas_diag_", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!File.Exists(resolved)) return false;
+        try
+        {
+            var attrs = File.GetAttributes(resolved);
+            if ((attrs & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) return false;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+        fullPath = resolved;
+        return true;
+    }
+
     /// <summary>导出诊断包：GET /home/export_diagnostic → 打开产物所在目录。</summary>
     private async void ExportDiagnostic_Click(object sender, RoutedEventArgs e)
     {
@@ -457,11 +499,14 @@ public partial class SettingsPage : UserControl
             if (ok && path.Length > 0)
             {
                 BackendStatusText.Text = $"已导出：{path}";
-                // 打开资源管理器并选中产物
-                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"")
+                if (Uri.TryCreate(OasSettings.BackendAddress, UriKind.Absolute, out var backendUri)
+                    && TryResolveLocalDiagnosticZipPath(backendUri, path, out var safePath))
                 {
-                    UseShellExecute = true,
-                });
+                    var psi = new ProcessStartInfo("explorer.exe") { UseShellExecute = false };
+                    psi.ArgumentList.Add("/select,");
+                    psi.ArgumentList.Add(safePath);
+                    Process.Start(psi);
+                }
             }
             else
             {

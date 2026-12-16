@@ -65,6 +65,7 @@ internal static class Program
                 await RedirectTests.Run();
                 await ErrorImageTests.Run();
                 await ErrorCleanupTests.Run();
+                await SecurityAndLifecycleTests.Run();
                 Console.WriteLine($"通过 {_checks} 个断言，证据目录：{Output}");
             }
             catch (Exception ex)
