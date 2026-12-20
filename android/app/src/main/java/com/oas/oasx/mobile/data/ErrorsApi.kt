@@ -114,7 +114,7 @@ object ErrorsApi {
 
     /// 把截图下载异常翻译成用户可读的原因（鉴权失败与网络错误分开）。
     /// HTTP 状态走类型化异常判定，不再从消息串正则解析（消息格式
-    /// 变化时子串判定会静默失效）。
+    /// 变化时子串判定会静默失效）；修复态守卫拒绝也走类型判定。
     fun describeImageError(e: Throwable): String {
         return when (e) {
             is Api.HttpStatusException -> when (e.code) {
@@ -122,6 +122,7 @@ object ErrorsApi {
                 403 -> "无权访问截图（403）"
                 else -> "后端返回 HTTP ${e.code}"
             }
+            is Api.RepairGuardException -> "凭据身份不一致，请在设置中重新配对"
             is java.io.IOException -> "网络错误：${e.message.orEmpty()}"
             else -> "加载失败：${e.message.orEmpty()}"
         }

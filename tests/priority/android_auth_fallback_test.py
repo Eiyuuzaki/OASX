@@ -1,6 +1,7 @@
 """源级核验：Android 凭据解密失败时删除坏凭据并降级为未配对，不向请求链抛异常；
 SF-4 规范化小写化后的旧键迁移：新键未命中回退旧键、迁移删旧键、清除不复活；
-修复态守卫豁免 pair/revoke 恢复路径。"""
+修复态守卫按后端路径精确豁免 pair/revoke 恢复路径，守卫拒绝走
+RepairGuardException 类型判定。"""
 import pathlib
 
 
@@ -48,12 +49,18 @@ def main():
     save_body = store[save_start:store.index('fun needsRepair', save_start)]
     assert 'remove(legacyTokenKey(baseUrl))' in save_body
 
-    # 修复态守卫豁免恢复路径：pair 与 revoke 均放行。
-    assert 'fun isAuthRecoveryPath(encodedPath: String): Boolean' in api
-    assert 'endsWith("/auth/pair") || encodedPath.endsWith("/auth/revoke")' in api
-    assert '!isAuthRecoveryPath(request.url.encodedPath)' in api
+    # 修复态守卫按后端路径精确豁免 pair/revoke 恢复路径，守卫拒绝走 RepairGuardException 类型判定。
+    assert 'fun isAuthRecoveryPath(encodedPath: String, basePath: String): Boolean' in api
+    assert 'encodedPath == "$prefix/auth/pair" || encodedPath == "$prefix/auth/revoke"' in api
+    assert '!isAuthRecoveryPath(request.url.encodedPath, basePath)' in api
+    assert 'endsWith("/auth/pair")' not in api
+    assert 'class RepairGuardException(message: String) : java.io.IOException(message)' in api
+    assert 'throw RepairGuardException("凭据身份不一致，请在设置中重新配对")' in api
+    settings = (root / "android/app/src/main/java/com/oas/oasx/mobile/ui/SettingsPage.kt").read_text(encoding="utf-8")
+    assert 'catch (e: Api.RepairGuardException)' in settings
+    assert 'if (!AuthStore.needsRepair(base)) throw e' not in settings
 
-    print('PASS: undecryptable token removed/unpaired; legacy-key migration with old-key deletion; repair guard exempts pair/revoke')
+    print('PASS: undecryptable token removed/unpaired; legacy-key migration with old-key deletion; repair guard exact-exempts pair/revoke with typed rejection')
 
 
 if __name__ == "__main__":

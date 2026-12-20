@@ -297,31 +297,34 @@ fun SettingsPage(
                             val base = Api.baseUrl
                             backendTestRunning = true
                             status = "撤销中…"
-                            var revokedBy401 = false
+                            var localOnlyClear = false
+                            var guardCleared = false
                             backendTestScope.launch {
                                 try {
                                     withContext(Dispatchers.IO) {
                                         // 撤销与清除在同一凭据门内完成，
                                         // 不与在途轮换交叉覆盖。服务端凭据
-                                        // 已失效（401）时允许仅本地清除，
-                                        // 否则双 401 死局下本地 token 永不清、
-                                        // 无重新配对逃生舱。
+                                        // 已失效（401）或修复态守卫拒绝时
+                                        // 允许仅本地清除，否则双 401 死局下
+                                        // 本地 token 永不清、无重新配对逃生舱；
+                                        // 网络失败不本地清除（见下方 catch）。
                                         Api.withCredentialGate {
                                             try {
                                                 check(Api.revokeToken()) { "服务端拒绝撤销" }
                                             } catch (e: Api.HttpStatusException) {
                                                 if (e.code != 401) throw e
-                                                revokedBy401 = true
+                                                localOnlyClear = true
+                                            } catch (e: Api.RepairGuardException) {
+                                                // 修复态守卫拒绝走类型判定；
+                                                // 本地凭据已死，远程撤销无意义，
+                                                // 直接本地清除。
+                                                localOnlyClear = true
+                                                guardCleared = true
                                             } catch (e: java.io.IOException) {
-                                                // 双保险：拦截器已豁免 revoke，
-                                                // 此处兜底其他 IOException 形态
-                                                // 的修复态拒绝——修复态下服务端
-                                                // 凭据已死，远程撤销无意义，
-                                                // 直接本地清除；非修复态的网络
-                                                // 不可达仍抛错，避免服务端留
-                                                // 孤儿有效凭据。
-                                                if (!AuthStore.needsRepair(base)) throw e
-                                                revokedBy401 = true
+                                                // 网络失败不本地清除，避免服务端
+                                                // 留孤儿有效凭据；外层 catch
+                                                // Exception 显示撤销失败。
+                                                throw e
                                             }
                                             AuthStore.clearToken(base)
                                         }
@@ -329,9 +332,11 @@ fun SettingsPage(
                                     paired = false
                                     needsRepair = false
                                     pairCode = ""
-                                    status = if (revokedBy401) {
-                                        "服务端未接受凭据，已清除本地配对，请重新配对"
-                                    } else "已撤销配对，请重新配对"
+                                    status = when {
+                                        guardCleared -> "凭据身份不一致，已清除本地配对，请重新配对"
+                                        localOnlyClear -> "服务端未接受凭据，已清除本地配对，请重新配对"
+                                        else -> "已撤销配对，请重新配对"
+                                    }
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: Exception) {

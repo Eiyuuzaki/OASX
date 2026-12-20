@@ -72,9 +72,14 @@ object Api {
 
     /// 修复态守卫豁免的恢复路径：pair 是重新配对入口，revoke 是
     /// 清理路径——修复态死凭据会被服务端 401，调用方据此走本地
-    /// 清除；拦下 revoke 会让用户困在修复态无法解除配对。
-    internal fun isAuthRecoveryPath(encodedPath: String): Boolean =
-        encodedPath.endsWith("/auth/pair") || encodedPath.endsWith("/auth/revoke")
+    /// 清除；拦下 revoke 会让用户困在修复态无法解除配对。按配置
+    /// 后端路径精确匹配（basePath 为已配置 baseUrl 的路径部分）：
+    /// 后缀匹配会让 /x/auth/revoke 类伪装路径也豁免守卫，精确
+    /// 匹配只认后端自身路径下的 pair/revoke。
+    internal fun isAuthRecoveryPath(encodedPath: String, basePath: String): Boolean {
+        val prefix = basePath.trimEnd('/')
+        return encodedPath == "$prefix/auth/pair" || encodedPath == "$prefix/auth/revoke"
+    }
 
     private val AllowedSchemes = setOf("http", "https")
 
@@ -109,18 +114,20 @@ object Api {
             chain.proceed(request)
         } else {
             val backend = config()
-            val isPairRequest = request.url.encodedPath.endsWith("/auth/pair")
+            val basePath = backend.baseUrl.toHttpUrlOrNull()?.encodedPath ?: ""
+            val isPairRequest = request.url.encodedPath == basePath.trimEnd('/') + "/auth/pair"
             val isWebSocketRequest = isWebSocket(request)
             // 修复态守卫集中在拦截器：身份不一致终态下普通请求不带
             // 死凭据出门（各页面直调 Api 的路径一并拦下），直接给出
             // 重新配对提示。显式 Authorization（候选核验）已在上方
             // 分支放行；pair/revoke 是恢复路径本身，WS 由
-            // SchedulerSocket 自行守卫，均不在此拦截。
+            // SchedulerSocket 自行守卫，均不在此拦截。pair 判定同样按
+            // 后端路径精确匹配，避免后缀伪装路径被误判为配对请求而免带凭据。
             if (repairFlagReader(backend.baseUrl) &&
-                !isAuthRecoveryPath(request.url.encodedPath) &&
+                !isAuthRecoveryPath(request.url.encodedPath, basePath) &&
                 !isWebSocketRequest
             ) {
-                throw java.io.IOException("凭据身份不一致，请在设置中重新配对")
+                throw RepairGuardException("凭据身份不一致，请在设置中重新配对")
             }
             val token = tokenProvider(backend.baseUrl)?.takeIf { it.isNotBlank() }
             if (token == null || isWebSocketRequest || isPairRequest) {
@@ -207,6 +214,11 @@ object Api {
     /// HTTP 非 2xx 的类型化异常：调用方按 code 判定语义（如 401），
     /// 不再依赖消息子串（消息格式变化时子串判定会静默失效）。
     class HttpStatusException(val code: Int, message: String) : RuntimeException(message)
+
+    /// 修复态守卫的类型化拒绝：身份不一致终态下拦截器拒绝普通请求。
+    /// 调用方按类型区分守卫拒绝与网络 IOException，不再依赖消息子串
+    /// 或 needsRepair 标志二次判断（消息格式变化时子串判定会静默失效）。
+    class RepairGuardException(message: String) : java.io.IOException(message)
 
     private fun fail(method: String, path: String, code: Int, body: String): Nothing =
         throw HttpStatusException(code, "$method $path -> HTTP $code: ${body.take(160)}")

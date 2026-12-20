@@ -74,15 +74,17 @@ class BackendGateTest {
         assertTrue(Api.updateBackend("http://available.example", false))
     }
 
-    /// 修复态守卫豁免：pair 与 revoke 是恢复路径必须放行，
-    /// 普通业务路径不得误豁免（后缀伪装如 /auth/pairx 不算）。
+    /// 修复态守卫豁免：pair 与 revoke 按配置后端路径精确匹配，
+    /// 普通业务路径与后缀伪装路径不得误豁免。
     @Test
     fun authRecoveryPathsAreExemptFromRepairGuard() {
-        assertTrue(Api.isAuthRecoveryPath("/auth/pair"))
-        assertTrue(Api.isAuthRecoveryPath("/api/auth/pair"))
-        assertTrue(Api.isAuthRecoveryPath("/auth/revoke"))
-        assertFalse(Api.isAuthRecoveryPath("/auth/status"))
-        assertFalse(Api.isAuthRecoveryPath("/auth/pairx"))
-        assertFalse(Api.isAuthRecoveryPath("/tasks/list"))
+        assertTrue(Api.isAuthRecoveryPath("/auth/pair", ""))
+        assertTrue(Api.isAuthRecoveryPath("/api/auth/pair", "/api"))
+        assertFalse(Api.isAuthRecoveryPath("/api/auth/pair", ""))
+        assertFalse(Api.isAuthRecoveryPath("/x/auth/revoke", ""))
+        assertTrue(Api.isAuthRecoveryPath("/auth/revoke", ""))
+        assertFalse(Api.isAuthRecoveryPath("/auth/pairx", ""))
+        assertFalse(Api.isAuthRecoveryPath("/auth/status", ""))
+        assertFalse(Api.isAuthRecoveryPath("/tasks/list", ""))
     }
 }
