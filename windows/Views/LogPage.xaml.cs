@@ -125,6 +125,8 @@ public partial class LogPage : UserControl
         // 首次 Loaded 时 LoadAsync 可能尚未选出脚本（SelectedItem
         // 为 null），由 SelectionChanged 启动流，此处不动作；
         // 缓存页重显时流已在 Unloaded 停止，按当前选中重启。
+        // 重显整表重拉历史：Unloaded 期间增量已错过，历史是
+        // 唯一补齐途径，清空重拉为预期行为。
         if (ScriptSelector.SelectedItem is string && !_stream.IsRunning)
         {
             StartStreamForSelection();
