@@ -61,10 +61,15 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         Prefs.init(this)
         // 启动路径无并发凭据操作，updateBackend 失败意味着 Api
-        // 配置未应用（后续请求会因后端未配置报错），属编程错误，
-        // 大声暴露而非忽略返回值。
+        // 配置未应用（后续请求会因后端未配置报错）。失败不崩溃：
+        // 记日志并在界面提示，用户到设置页重新保存即可恢复。
         val applied = Api.updateBackend(Prefs.backend, Prefs.allowInsecureFor(Prefs.backend))
-        check(applied) { "启动时应用已保存后端失败" }
+        val startupWarning = if (applied) {
+            null
+        } else {
+            android.util.Log.e("Oasx", "启动时应用已保存后端失败")
+            "启动时应用已保存后端失败，请在设置中重新保存后端"
+        }
 
         setContent {
             var themeMode by remember { mutableStateOf(Prefs.themeMode) }
@@ -93,6 +98,7 @@ class MainActivity : ComponentActivity() {
                         backend = backend,
                         onThemeChanged = { themeMode = it },
                         onDynamicColorChanged = { dynamicColor = it },
+                        startupWarning = startupWarning,
                     ) { newBackend ->
                         backend = newBackend
                         // 设置页已先行应用同一后端，此处为状态同步；
@@ -115,6 +121,7 @@ fun OasxApp(
     backend: String,
     onThemeChanged: (String) -> Unit,
     onDynamicColorChanged: (Boolean) -> Unit,
+    startupWarning: String? = null,
     onBackendSaved: (String) -> Unit,
 ) {
     val tabs = listOf(
@@ -138,6 +145,11 @@ fun OasxApp(
     // 全局轻提示：任何页面 OasSnackbar.show(...) 即可在底部弹出
     androidx.compose.runtime.LaunchedEffect(Unit) {
         OasSnackbar.host.collect { msg -> snackbar.showSnackbar(msg, withDismissAction = true) }
+    }
+    // 启动期警告（如已保存后端应用失败）直接走 snackbar 状态展示，
+    // 不经 OasSnackbar 流（流的收集器此时可能尚未挂载）。
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        startupWarning?.let { snackbar.showSnackbar(it, withDismissAction = true) }
     }
 
     Scaffold(
