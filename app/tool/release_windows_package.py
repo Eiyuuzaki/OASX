@@ -45,7 +45,10 @@ if __name__ == "__main__":
     else:
         with open(REPO_ROOT / 'docs' / 'changelog.md', 'r', encoding='utf-8') as file:
             log = file.read()
-            log = re.search(r'v\d+\.\d+\.\d+', log).group(0)
+            version_match = re.search(r'v\d+\.\d+\.\d+', log)
+            if version_match is None:
+                raise ValueError("No vX.Y.Z version found in docs/changelog.md")
+            log = version_match.group(0)
             log = log.replace('\n', '').replace('\r', '').replace(' ', '')
             release_version = log
 

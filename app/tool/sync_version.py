@@ -15,16 +15,24 @@ def sync_version(new_version: str = None):
         yaml = ruamel.yaml.YAML()
         yaml.preserve_quotes = True
         pubspec = yaml.load(file)
+        if 'version' not in pubspec:
+            raise ValueError("Missing 'version' in pubspec.yaml")
         current_version = pubspec['version']
         match = re.match(r'(.+?)\+(.+)', current_version)  
         if match:
             current_version = match.group(1)
+            if not match.group(2).isdigit():
+                raise ValueError(
+                    f"Build number is not numeric in version: {pubspec['version']}"
+                )
             current_build_number = int(match.group(2))
         else:
             raise ValueError(f"Invalid version format: {current_version}")
         
         # 
         if new_version is not None:
+            if re.fullmatch(r'\d+\.\d+\.\d+', new_version) is None:
+                raise ValueError("Expected new version in x.y.z format")
             write_version: str = f"{new_version}+{current_build_number + 1}"
             msix_version: str = f'{new_version}.0'
         else:
@@ -32,6 +40,7 @@ def sync_version(new_version: str = None):
             msix_version: str = f'{current_version}.0'
 
         # 写入到 msix 的版本号
+        pubspec['msix_config'] = pubspec.get('msix_config') or {}
         pubspec['msix_config']['msix_version'] = msix_version
         pubspec['version'] = write_version
 

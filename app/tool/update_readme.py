@@ -35,20 +35,23 @@ def get_github_readme(owner, repo):
     url = f"https://api.github.com/repos/{owner}/{repo}/readme"
     headers = {"Accept": "application/vnd.github.v3+json"}
 
-    response = requests.get(url, headers=headers)
+    response = requests.get(url, headers=headers, timeout=30)
     if response.status_code == 200:
         data = response.json()
+        if "content" not in data:
+            raise RuntimeError("GitHub README response is missing content field")
         readme_content = data["content"]
         # 解码Base64编码的内容
         import base64
         readme_text = base64.b64decode(readme_content).decode("utf-8")
         return readme_text
     else:
-        return None
+        raise RuntimeError(f"GitHub README request failed with HTTP {response.status_code}")
     
 def process_readme(readme_text: str):
     readme_text = readme_text.replace(bagde_html, badge_markdown).replace("<br>", "\n").replace("</div>", "\n").replace('<div align="center">', '')
     readme_text = '# \n' + readme_text
+    readme_text = readme_text.replace('\\', '\\\\').replace('$', '\\$').replace('"""', '\\"\\"\\"')
     readme_text = f"""const String githubReadme = \"\"\"
 {readme_text}
 \"\"\";"""
@@ -62,7 +65,7 @@ if __name__ == "__main__":
     readme = get_github_readme(owner, repo)
     if not readme:
         print("无法获取README文件。")
-        raise
+        raise SystemExit("无法获取README文件。")
     
     readme = process_readme(readme)
     with open("lib/config/github_readme.dart", "w", encoding="utf-8") as f:
