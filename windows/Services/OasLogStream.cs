@@ -122,7 +122,7 @@ public sealed class OasLogStream : IAsyncDisposable
                             dataLines.Add(line["data:".Length..].TrimStart());
                         }
                     }
-                    if (dataLines.Count > 0) Dispatch(eventName, dataLines, generation, ct);
+                    // EOF 时丢弃未以空行终止的未完成事件。
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {

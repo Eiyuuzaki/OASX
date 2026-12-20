@@ -70,6 +70,7 @@ public partial class LogPage : UserControl
     /// <summary>全量行缓存（筛选切换时重建 _lines，不丢数据）。</summary>
     private readonly List<LogRow> _allRows = [];
     private int _historyGen;
+    private Action<string[]>? _linesHandler;
 
     /// <summary>用户手动向上滚动时暂停自动跟随（滚回底部自动恢复）。</summary>
     private bool _followTail = true;
@@ -79,7 +80,6 @@ public partial class LogPage : UserControl
         InitializeComponent();
         LogList.ItemsSource = _lines;
         _lines.CollectionChanged += (_, _) => UpdateLogMeta();
-        _stream.LinesReceived += OnLinesReceived;
         _stream.StatusChanged += s => Dispatcher.BeginInvoke(() => SetStatus(s));
         _ = LoadAsync();
 
@@ -92,7 +92,11 @@ public partial class LogPage : UserControl
     private void Page_Unloaded(object sender, RoutedEventArgs e)
     {
         GlobalAccountContext.Instance.CurrentChanged -= OnAccountChanged;
-        _stream.LinesReceived -= OnLinesReceived;
+        if (_linesHandler is not null)
+        {
+            _stream.LinesReceived -= _linesHandler;
+            _linesHandler = null;
+        }
         _historyGen++;
         _stream.Stop();
     }
@@ -141,6 +145,12 @@ public partial class LogPage : UserControl
     {
         if (ScriptSelector.SelectedItem is not string script) return;
         var gen = ++_historyGen;
+        _stream.Stop();
+        if (_linesHandler is not null)
+        {
+            _stream.LinesReceived -= _linesHandler;
+            _linesHandler = null;
+        }
         _lines.Clear();
         _allRows.Clear();
         UpdateLogMeta();
@@ -167,16 +177,17 @@ public partial class LogPage : UserControl
         }
 
         if (gen != _historyGen) return;
+        _linesHandler = lines => OnLinesReceived(lines, gen);
+        _stream.LinesReceived += _linesHandler;
         _stream.Start(script);
         await RefreshStateAsync(script, gen);
         if (gen == _historyGen) ScrollToEnd();
     }
 
-    private void OnLinesReceived(string[] lines)
+    private void OnLinesReceived(string[] lines, int gen)
     {
         // SSE 循环跑在线程池（OasLogStream.Start 用 Task.Run 启动），
         // 这里必须封送回 UI 线程——WPF 的 Dispatcher。
-        var gen = _historyGen;
         Dispatcher.BeginInvoke(() =>
         {
             if (gen != _historyGen) return;

@@ -131,6 +131,12 @@ public static class UpdateChecker
     private static (int[] Core, string? Prerelease) ParseVersion(string v)
     {
         v = v.Trim();
+        var buildMetadataSeparator = v.IndexOf('+');
+        if (buildMetadataSeparator >= 0)
+        {
+            v = v[..buildMetadataSeparator];
+        }
+
         var separator = v.IndexOf('-');
         var corePart = separator >= 0 ? v[..separator] : v;
         string? prerelease = separator >= 0 ? v[(separator + 1)..] : null;
@@ -141,16 +147,20 @@ public static class UpdateChecker
         {
             var digitCount = 0;
             while (digitCount < segment.Length && char.IsAsciiDigit(segment[digitCount]))
-            digitCount++;
+            {
+                digitCount++;
+            }
 
             var value = digitCount > 0 &&
                 int.TryParse(segment[..digitCount], out var parsed)
-            ? parsed
-            : 0;
+                ? parsed
+                : 0;
             core.Add(value);
 
             if (prerelease is null && digitCount > 0 && digitCount < segment.Length)
-            prerelease = segment[digitCount..];
+            {
+                prerelease = segment[digitCount..];
+            }
         }
 
         if (core.Count == 0) core.Add(0);

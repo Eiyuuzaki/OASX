@@ -64,9 +64,13 @@ public static class OasAuthApi
 
     internal static async Task<bool> PairLaunchedAsync(HttpClient http, byte[] key, Func<bool> current)
     {
-        // 与手动配对/轮换/撤销同门：等待而非直接放弃，避免启动期
-        // 与 VerifyCurrentAsync 撞门时白白错过自动配对（门内已复查历史）。
-        await CredentialGate.WaitAsync();
+        // 与手动配对/轮换/撤销同门：最多等待 10 秒；超时则放弃本次自动配对，
+        // 避免启动流程被持门操作挂起。
+        if (!await CredentialGate.WaitAsync(TimeSpan.FromSeconds(10)))
+        {
+            return false;
+        }
+
         try
         {
             var uri = http.BaseAddress!;

@@ -277,10 +277,14 @@ public sealed class GlobalAccountContext
 
         if (aggregated is not null)
         {
-            var aggregatedAccounts = aggregated.Select(a => new AccountEntry(
-                a.ConfigName, a.RoleKey, a.Role?.Name ?? "", a.Role?.Level ?? 0,
-                a.Role?.ServerName ?? "", a.Role?.ShortId ?? "", a.Dates ?? [],
-                (a.Dates ?? []).FirstOrDefault() ?? "", a.Configs ?? [])).ToList();
+            // 跳过后端异常数据，避免生成幽灵账号。
+            var aggregatedAccounts = aggregated
+                .Where(a => a is not null && a.Role is not null &&
+                    !string.IsNullOrEmpty(a.RoleKey) && a.ConfigName is not null)
+                .Select(a => new AccountEntry(
+                    a.ConfigName, a.RoleKey, a.Role?.Name ?? "", a.Role?.Level ?? 0,
+                    a.Role?.ServerName ?? "", a.Role?.ShortId ?? "", a.Dates ?? [],
+                    (a.Dates ?? []).FirstOrDefault() ?? "", a.Configs ?? [])).ToList();
             return (aggregatedAccounts, null);
         }
 
@@ -304,10 +308,13 @@ public sealed class GlobalAccountContext
         var error = string.Join("; ", errors);
         if (results.Length > 0 && results.All(r => r.Error is not null)) return (null, error);
 
-        var accounts = results.SelectMany(r => (r.Roles ?? []).Select(x => new AccountEntry(
-            r.Config, x.RoleKey, x.Name, x.Level,
-            x.ServerName, x.ShortId, x.Dates ?? [],
-            (x.Dates ?? []).FirstOrDefault() ?? ""))).ToList();
+        // 跳过后端异常数据，避免生成幽灵账号。
+        var accounts = results.SelectMany(r => (r.Roles ?? [])
+            .Where(x => x is not null && !string.IsNullOrEmpty(x.RoleKey))
+            .Select(x => new AccountEntry(
+                r.Config, x.RoleKey, x.Name ?? "", x.Level,
+                x.ServerName ?? "", x.ShortId ?? "", x.Dates ?? [],
+                (x.Dates ?? []).FirstOrDefault() ?? ""))).ToList();
 
         // Dates 合并为跨 config 并集（资产属于角色而非调度器）：游戏跑御灵时
         // 今天的采样在御灵下，只看 canonical 的 Dates 会误判"今天没采样"

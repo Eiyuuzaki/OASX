@@ -83,31 +83,50 @@ public sealed class SchedulerFollower : IDisposable
     {
         List<OasScriptSocket> retire = [];
         List<string> ordered;
+        var orderOnly = false;
+        var conflictsCleared = false;
         lock (_gate)
         {
             if (_disposed) return;
             ordered = schedulers.Distinct().ToList();
-            var same = _canonical == canonical && _bindOrder.SequenceEqual(ordered);
-            if (same) return;
-            Log($"Rebind: {string.Join(",", ordered)} canonical={canonical} (旧 sticky={_sticky})");
-            retire = _sockets.Values.ToList();
-            _sockets = [];
-            _bindOrder = ordered;
-            _running.Clear();
-            _serials.Clear();
-            _conflicts = [];
-            _canonical = canonical;
-            _active = "";
-            if (_sticky is not { Length: > 0 } || !ordered.Contains(_sticky)) _sticky = null;
-            foreach (var config in ordered)
+            var sameSet = new HashSet<string>(_bindOrder).SetEquals(ordered);
+            if (sameSet && _canonical == canonical && _bindOrder.SequenceEqual(ordered)) return;
+            if (sameSet)
             {
-                var socket = new OasScriptSocket();
-                var captured = config;
-                socket.StructuredStateReceived += state => OnState(captured, state);
-                socket.ScheduleReceived += sched => OnSchedule(captured, sched);
-                socket.StatusChanged += status => OnStatus(captured, status);
-                _sockets[config] = socket;
+                // 集合未变（仅顺序或 canonical 变化）：socket 按 config 持有，
+                // 不重建，只更新绑定顺序与 canonical 后重算 active。
+                _bindOrder = ordered;
+                _canonical = canonical;
+                orderOnly = true;
             }
+            else
+            {
+                Log($"Rebind: {string.Join(",", ordered)} canonical={canonical} (旧 sticky={_sticky})");
+                conflictsCleared = _conflicts.Count > 0;
+                retire = _sockets.Values.ToList();
+                _sockets = [];
+                _bindOrder = ordered;
+                _running.Clear();
+                _serials.Clear();
+                _conflicts = [];
+                _canonical = canonical;
+                _active = "";
+                if (_sticky is not { Length: > 0 } || !ordered.Contains(_sticky)) _sticky = null;
+                foreach (var config in ordered)
+                {
+                    var socket = new OasScriptSocket();
+                    var captured = config;
+                    socket.StructuredStateReceived += state => OnState(captured, socket, state);
+                    socket.ScheduleReceived += sched => OnSchedule(captured, socket, sched);
+                    socket.StatusChanged += status => OnStatus(captured, socket, status);
+                    _sockets[config] = socket;
+                }
+            }
+        }
+        if (orderOnly)
+        {
+            ComputeActive();
+            return;
         }
         foreach (var socket in retire) socket.Stop();
         foreach (var config in ordered)
@@ -118,6 +137,8 @@ public sealed class SchedulerFollower : IDisposable
             }
         }
         ComputeActive();
+        // 重建清空了冲突集合：通知订阅方解除冲突标志（否则换账号后启停按钮持续禁用）。
+        if (conflictsCleared) ConflictChanged?.Invoke([]);
     }
 
     /// <summary>解除全部绑定（页面卸载/清空账号）。</summary>
@@ -154,13 +175,13 @@ public sealed class SchedulerFollower : IDisposable
         get { lock (_gate) return _sockets.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList(); }
     }
 
-    private void OnState(string config, SchedulerState state)
+    private void OnState(string config, OasScriptSocket sender, SchedulerState state)
     {
         var isRunning = state.State.Contains("RUNNING", StringComparison.OrdinalIgnoreCase);
         IReadOnlyList<string> conflicts;
         lock (_gate)
         {
-            if (!_sockets.ContainsKey(config)) return;
+            if (!_sockets.TryGetValue(config, out var current) || !ReferenceEquals(current, sender)) return;
             _serials[config] = state.Serial;
             if (isRunning) _running.Add(config); else _running.Remove(config);
             conflicts = ComputeConflictsLocked();
@@ -204,22 +225,26 @@ public sealed class SchedulerFollower : IDisposable
         }
     }
 
-    private void OnSchedule(string config, ScheduleData sched)
+    private void OnSchedule(string config, OasScriptSocket sender, ScheduleData sched)
     {
         bool forward;
         lock (_gate)
         {
-            forward = _active == config;
+            forward = _sockets.TryGetValue(config, out var current)
+                && ReferenceEquals(current, sender)
+                && _active == config;
         }
         if (forward) ScheduleReceived?.Invoke(config, sched);
     }
 
-    private void OnStatus(string config, string status)
+    private void OnStatus(string config, OasScriptSocket sender, string status)
     {
         bool forward;
         lock (_gate)
         {
-            forward = _active == config;
+            forward = _sockets.TryGetValue(config, out var current)
+                && ReferenceEquals(current, sender)
+                && _active == config;
         }
         if (forward) StatusChanged?.Invoke(config, status);
     }

@@ -30,6 +30,9 @@ public partial class ErrorPage : UserControl
     /// <summary>使过期的列表刷新结果失效（连点刷新/切范围时旧响应不得覆盖新列表）。</summary>
     private long _refreshGeneration;
 
+    /// <summary>删除在途互斥：单条删除与批量清理不得并发，期间禁用删除按钮。</summary>
+    private bool _deleteInFlight;
+
     public ErrorPage()
     {
         InitializeComponent();
@@ -192,6 +195,7 @@ public partial class ErrorPage : UserControl
     /// <summary>删除当前选中的错误记录。</summary>
     private async void Delete_Click(object sender, RoutedEventArgs e)
     {
+        if (_deleteInFlight) return;
         if (_current is not OasErrorApi.ErrorDetail detail) return;
 
         if (ErrorList.SelectedItem is not ErrorRow selectedRow
@@ -222,95 +226,117 @@ public partial class ErrorPage : UserControl
             return;
         }
 
-        OasErrorApi.DeleteResult res;
+        _deleteInFlight = true;
+        DeleteButton.IsEnabled = false;
         try
         {
-            res = await OasErrorApi.DeleteAsync(detail.Id);
-        }
-        catch (Exception ex)
-        {
-            System.Windows.MessageBox.Show(
-                $"删除失败：{OasErrorApi.DescribeError(ex)}", "删除错误记录",
-                MessageBoxButton.OK, MessageBoxImage.Error);
-            return;
-        }
-        if (res.Deleted == 0)
-        {
-            System.Windows.MessageBox.Show("删除失败：后端未确认删除。", "删除错误记录",
-                MessageBoxButton.OK, MessageBoxImage.Error);
-            return;
-        }
-        // 删除在途期间用户可能已切换选中项：仅当当前详情仍是被删记录时才清理面板，
-        // 不覆盖新选择；列表刷新照常执行并按 Id 恢复选中行。
-        if (ReferenceEquals(_current, detail))
-        {
-            _current = null;
-            DetailTitle.Text = "已删除";
-            DetailMeta.Text = "";
-            LogText.Text = "";
-            ImagePanel.Children.Clear();
-            DeleteButton.IsEnabled = false;
-        }
+            OasErrorApi.DeleteResult res;
+            try
+            {
+                res = await OasErrorApi.DeleteAsync(detail.Id);
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show(
+                    $"删除失败：{OasErrorApi.DescribeError(ex)}", "删除错误记录",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+            if (res.Deleted == 0)
+            {
+                System.Windows.MessageBox.Show("删除失败：后端未确认删除。", "删除错误记录",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+            // 删除在途期间用户可能已切换选中项：仅当当前详情仍是被删记录时才清理面板，
+            // 不覆盖新选择；列表刷新照常执行并按 Id 恢复选中行。
+            if (ReferenceEquals(_current, detail))
+            {
+                _current = null;
+                DetailTitle.Text = "已删除";
+                DetailMeta.Text = "";
+                LogText.Text = "";
+                ImagePanel.Children.Clear();
+                DeleteButton.IsEnabled = false;
+            }
 
-        await RefreshAsync();
+            await RefreshAsync();
+        }
+        finally
+        {
+            _deleteInFlight = false;
+            DeleteButton.IsEnabled = _current is not null;
+        }
     }
 
     /// <summary>批量清理：按保留天数删除历史错误记录。</summary>
     private async void Cleanup_Click(object sender, RoutedEventArgs e)
     {
+        if (_deleteInFlight) return;
+
         var dlg = new CleanupDialog { Owner = Window.GetWindow(this) };
         if (dlg.ShowDialog() != true) return;
 
-        if (dlg.DeleteAll)
+        _deleteInFlight = true;
+        DeleteButton.IsEnabled = false;
+        try
         {
-            // 全部清空不受当前范围筛选影响，必须统计后端全部记录。
-            OasErrorApi.DeleteResult all;
-            try
+            if (dlg.DeleteAll)
             {
-                var counted = await OasErrorApi.CountAllAsync();
-                var scope = counted switch
+                // 全部清空不受当前范围筛选影响，必须统计后端全部记录。
+                OasErrorApi.DeleteResult all;
+                try
                 {
-                    null => "全部错误记录（暂时无法获取总数）",
-                    { Complete: true } c => $"全部 {c.Count} 条错误记录",
-                    { } c => $"全部错误记录（至少 {c.Count} 条）",
-                };
+                    var counted = await OasErrorApi.CountAllAsync();
+                    var scope = counted switch
+                    {
+                        null => "全部错误记录（暂时无法获取总数）",
+                        { Complete: true } c => $"全部 {c.Count} 条错误记录",
+                        { } c => $"全部错误记录（至少 {c.Count} 条）",
+                    };
+                    var confirm = System.Windows.MessageBox.Show(
+                        $"确定要清空{scope}吗？\n\n"
+                        + "包含所有脚本、所有日期的日志与截图，删除后不可恢复。",
+                        "清空错误记录", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                    if (confirm != MessageBoxResult.Yes) return;
+
+                    all = await OasErrorApi.DeleteManyAsync(confirmAll: true);
+                }
+                catch (Exception ex)
+                {
+                    ReportFailure(ex, "清空");
+                    return;
+                }
+                ReportDeleted(all, "清空");
+            }
+            else
+            {
+                var days = dlg.KeepDays;
                 var confirm = System.Windows.MessageBox.Show(
-                    $"确定要清空{scope}吗？\n\n"
-                    + "包含所有脚本、所有日期的日志与截图，删除后不可恢复。",
-                    "清空错误记录", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                    $"确定删除 {days} 天前的错误记录吗？\n\n"
+                    + $"最近 {days} 天的记录会保留，删除后不可恢复。",
+                    "清理错误记录", MessageBoxButton.YesNo, MessageBoxImage.Question);
                 if (confirm != MessageBoxResult.Yes) return;
 
-                all = await OasErrorApi.DeleteManyAsync(confirmAll: true);
+                OasErrorApi.DeleteResult res;
+                try
+                {
+                    res = await OasErrorApi.DeleteManyAsync(olderThanDays: days);
+                }
+                catch (Exception ex)
+                {
+                    ReportFailure(ex, $"清理 {days} 天前");
+                    return;
+                }
+                ReportDeleted(res, $"清理 {days} 天前");
             }
-            catch (Exception ex)
-            {
-                ReportFailure(ex, "清空");
-                return;
-            }
-            ReportDeleted(all, "清空");
+            await RefreshAsync();
         }
-        else
+        finally
         {
-            var days = dlg.KeepDays;
-            var confirm = System.Windows.MessageBox.Show(
-                $"确定删除 {days} 天前的错误记录吗？\n\n"
-                + $"最近 {days} 天的记录会保留，删除后不可恢复。",
-                "清理错误记录", MessageBoxButton.YesNo, MessageBoxImage.Question);
-            if (confirm != MessageBoxResult.Yes) return;
-
-            OasErrorApi.DeleteResult res;
-            try
-            {
-                res = await OasErrorApi.DeleteManyAsync(olderThanDays: days);
-            }
-            catch (Exception ex)
-            {
-                ReportFailure(ex, $"清理 {days} 天前");
-                return;
-            }
-            ReportDeleted(res, $"清理 {days} 天前");
+            _deleteInFlight = false;
+            DeleteButton.IsEnabled = _current is not null;
         }
-        await RefreshAsync();
     }
 
     private static void ReportFailure(Exception ex, string action)
