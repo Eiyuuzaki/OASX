@@ -13,15 +13,26 @@ import org.junit.Test
 class BackendGateTest {
     private lateinit var previousBaseUrl: String
     private var previousAllowInsecure = false
+    private lateinit var previousRepairFlagReader: (String) -> Boolean
+    private lateinit var previousTokenProvider: (String) -> String?
 
     @Before
     fun setUp() {
         previousBaseUrl = Api.baseUrl
         previousAllowInsecure = Api.allowInsecureBackend
+        previousRepairFlagReader = Api.repairFlagReader
+        previousTokenProvider = Api.tokenProvider
+        // updateBackend/withCredentialGate 本身不触达 AuthStore/
+        // prefs()（只动 rotationLock 与 backendConfig）；注入仅为
+        // 隔离单例 Api 被其他测试类残留的接缝状态。
+        Api.repairFlagReader = { false }
+        Api.tokenProvider = { null }
     }
 
     @After
     fun tearDown() {
+        Api.repairFlagReader = previousRepairFlagReader
+        Api.tokenProvider = previousTokenProvider
         assertTrue(Api.updateBackend(previousBaseUrl, previousAllowInsecure))
     }
 
@@ -61,5 +72,17 @@ class BackendGateTest {
     fun updateBackendSucceedsAfterCredentialGateIsReleased() {
         Api.withCredentialGate { }
         assertTrue(Api.updateBackend("http://available.example", false))
+    }
+
+    /// 修复态守卫豁免：pair 与 revoke 是恢复路径必须放行，
+    /// 普通业务路径不得误豁免（后缀伪装如 /auth/pairx 不算）。
+    @Test
+    fun authRecoveryPathsAreExemptFromRepairGuard() {
+        assertTrue(Api.isAuthRecoveryPath("/auth/pair"))
+        assertTrue(Api.isAuthRecoveryPath("/api/auth/pair"))
+        assertTrue(Api.isAuthRecoveryPath("/auth/revoke"))
+        assertFalse(Api.isAuthRecoveryPath("/auth/status"))
+        assertFalse(Api.isAuthRecoveryPath("/auth/pairx"))
+        assertFalse(Api.isAuthRecoveryPath("/tasks/list"))
     }
 }

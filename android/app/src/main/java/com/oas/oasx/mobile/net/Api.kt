@@ -70,6 +70,12 @@ object Api {
     private fun isWebSocket(request: Request): Boolean =
         request.header("Upgrade")?.equals("websocket", ignoreCase = true) == true
 
+    /// 修复态守卫豁免的恢复路径：pair 是重新配对入口，revoke 是
+    /// 清理路径——修复态死凭据会被服务端 401，调用方据此走本地
+    /// 清除；拦下 revoke 会让用户困在修复态无法解除配对。
+    internal fun isAuthRecoveryPath(encodedPath: String): Boolean =
+        encodedPath.endsWith("/auth/pair") || encodedPath.endsWith("/auth/revoke")
+
     private val AllowedSchemes = setOf("http", "https")
 
     private fun backendPolicy(config: () -> BackendConfig) = Interceptor { chain ->
@@ -108,9 +114,12 @@ object Api {
             // 修复态守卫集中在拦截器：身份不一致终态下普通请求不带
             // 死凭据出门（各页面直调 Api 的路径一并拦下），直接给出
             // 重新配对提示。显式 Authorization（候选核验）已在上方
-            // 分支放行；配对请求是恢复路径本身，WS 由 SchedulerSocket
-            // 自行守卫，均不在此拦截。
-            if (repairFlagReader(backend.baseUrl) && !isPairRequest && !isWebSocketRequest) {
+            // 分支放行；pair/revoke 是恢复路径本身，WS 由
+            // SchedulerSocket 自行守卫，均不在此拦截。
+            if (repairFlagReader(backend.baseUrl) &&
+                !isAuthRecoveryPath(request.url.encodedPath) &&
+                !isWebSocketRequest
+            ) {
                 throw java.io.IOException("凭据身份不一致，请在设置中重新配对")
             }
             val token = tokenProvider(backend.baseUrl)?.takeIf { it.isNotBlank() }
@@ -430,7 +439,9 @@ object Api {
     /// 复查为纵深防御（防未来新增门外写入路径）；入口复查另防
     /// 「点击时捕获的 baseUrl 与执行时配置不一致」。
     private fun checkBackendUnchanged(baseUrl: String) {
-        if (baseUrl.trim().trimEnd('/') != this.baseUrl.trim().trimEnd('/')) {
+        // 比较口径与凭据槽位键一致（canonicalBase）：scheme/host
+        // 大小写差异是同一后端，不误判为轮换期间切换。
+        if (AuthStore.canonicalBase(baseUrl) != AuthStore.canonicalBase(this.baseUrl)) {
             throw IllegalStateException("轮换期间后端已变更")
         }
     }

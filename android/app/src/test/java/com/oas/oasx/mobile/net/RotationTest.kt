@@ -243,6 +243,29 @@ class RotationTest {
         }
     }
 
+    /// 大小写/尾斜杠写法差异经 canonicalBase 是同一后端，
+    /// 不得误判为轮换期间切换（比较口径与槽位键一致）。
+    @Test
+    fun backendCaseDifferenceIsNotMismatch() {
+        store.current = "old"
+
+        assertEquals(
+            Api.RotationOutcome.Committed,
+            Api.performRotation("HTTP://127.0.0.1:22288/"),
+        )
+    }
+
+    @Test
+    fun backendHostCaseDifferenceIsNotMismatch() {
+        store.current = "old"
+        assertTrue(Api.updateBackend("http://Example.COM:22288", true))
+
+        assertEquals(
+            Api.RotationOutcome.Committed,
+            Api.performRotation("http://example.com:22288"),
+        )
+    }
+
     @Test(timeout = 20_000)
     fun concurrentRotationReturnsBusy() {
         store.pending = "cand-1"

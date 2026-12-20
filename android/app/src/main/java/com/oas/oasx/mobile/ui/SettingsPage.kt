@@ -312,6 +312,16 @@ fun SettingsPage(
                                             } catch (e: Api.HttpStatusException) {
                                                 if (e.code != 401) throw e
                                                 revokedBy401 = true
+                                            } catch (e: java.io.IOException) {
+                                                // 双保险：拦截器已豁免 revoke，
+                                                // 此处兜底其他 IOException 形态
+                                                // 的修复态拒绝——修复态下服务端
+                                                // 凭据已死，远程撤销无意义，
+                                                // 直接本地清除；非修复态的网络
+                                                // 不可达仍抛错，避免服务端留
+                                                // 孤儿有效凭据。
+                                                if (!AuthStore.needsRepair(base)) throw e
+                                                revokedBy401 = true
                                             }
                                             AuthStore.clearToken(base)
                                         }
