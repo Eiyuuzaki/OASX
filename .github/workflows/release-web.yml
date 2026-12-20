@@ -47,15 +47,24 @@ jobs:
           with:
             github-token: ${{ secrets.RELEASE_TOKEN }}
             script: |
-              const { data: releases } = await github.repos.listReleases({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-              });
-              const latestRelease = releases[0];
-              const version = latestRelease.tag_name.replace(/^v/, '') + '+1'
-              console.log(JSON.stringify(latestRelease, null, 2));
-              core.setOutput('upload_url', latestRelease.upload_url);
-              core.setOutput('tag_name', latestRelease.tag_name);
+              let release;
+              try {
+                const { data } = await github.repos.getLatestRelease({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                });
+                release = data;
+              } catch (error) {
+                if (error.status === 404) {
+                  core.setFailed('No release exists yet; create a release before building the web workflow.');
+                  return;
+                }
+                throw error;
+              }
+              const version = release.tag_name.replace(/^v/, '') + '+1'
+              console.log(JSON.stringify(release, null, 2));
+              core.setOutput('upload_url', release.upload_url);
+              core.setOutput('tag_name', release.tag_name);
               core.setOutput('version', version);
         # 修改 yaml 版本号
         - name: Update version

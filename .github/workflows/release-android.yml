@@ -41,21 +41,37 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
       # 最新的发布url
-      - name: Get latest release
+      - name: Get release for tag
         id: get_release
         uses: actions/github-script@v4
         with:
           github-token: ${{ secrets.RELEASE_TOKEN }}
           script: |
-            const { data: releases } = await github.repos.listReleases({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-            });
-            const latestRelease = releases[0];
-            const version = latestRelease.tag_name.replace(/^v/, '') + '+1'
-            console.log(JSON.stringify(latestRelease, null, 2));
-            core.setOutput('upload_url', latestRelease.upload_url);
-            core.setOutput('tag_name', latestRelease.tag_name);
+            const tag = context.ref.replace(/^refs\/tags\//, '');
+            let release;
+            for (let attempt = 1; attempt <= 30; attempt++) {
+              try {
+                const { data } = await github.repos.getReleaseByTag({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  tag,
+                });
+                release = data;
+                break;
+              } catch (error) {
+                if (error.status !== 404) throw error;
+                console.log(`Release for tag ${tag} not found yet (attempt ${attempt}/30).`);
+                if (attempt < 30) await new Promise(resolve => setTimeout(resolve, 10000));
+              }
+            }
+            if (!release) {
+              core.setFailed(`Release for tag ${tag} was not found after 30 attempts (approximately 5 minutes).`);
+              return;
+            }
+            const version = tag.replace(/^v/, '') + '+1'
+            console.log(JSON.stringify(release, null, 2));
+            core.setOutput('upload_url', release.upload_url);
+            core.setOutput('tag_name', release.tag_name);
             core.setOutput('version', version);
       # 修改 yaml 版本号
       - name: Update version
