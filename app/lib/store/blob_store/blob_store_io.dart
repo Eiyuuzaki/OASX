@@ -142,14 +142,24 @@ final class IoBlobStore implements BlobStore {
   String _path(Directory base, String blobPath) {
     final segments = _segments(blobPath);
     if (segments.isEmpty) return base.path;
-    return path.joinAll([base.path, ...segments]);
+    final normalizedBase = path.normalize(base.path);
+    final joined = path.normalize(path.joinAll([base.path, ...segments]));
+    if (!path.isWithin(normalizedBase, joined)) {
+      throw ArgumentError.value(blobPath, 'path', '不合法的 Blob 路径');
+    }
+    return joined;
   }
 
   List<String> _segments(String blobPath) {
     if (blobPath.isEmpty) return const [];
     final segments = blobPath.split('/');
     if (segments.any(
-      (segment) => segment.isEmpty || segment == '..' || segment == '.',
+      (segment) =>
+          segment.isEmpty ||
+          segment == '..' ||
+          segment == '.' ||
+          segment.contains(r'\') ||
+          RegExp(r'^[A-Za-z]:').hasMatch(segment),
     )) {
       throw ArgumentError.value(blobPath, 'path', '不合法的 Blob 路径');
     }

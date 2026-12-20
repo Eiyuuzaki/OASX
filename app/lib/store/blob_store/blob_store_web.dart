@@ -113,7 +113,12 @@ Future<void> _moveDirectory(
 List<String> _segments(String blobPath) {
   final segments = blobPath.split('/');
   if (segments.any(
-    (segment) => segment.isEmpty || segment == '..' || segment == '.',
+    (segment) =>
+        segment.isEmpty ||
+        segment == '..' ||
+        segment == '.' ||
+        segment.contains(r'\') ||
+        RegExp(r'^[A-Za-z]:').hasMatch(segment),
   )) {
     throw ArgumentError.value(blobPath, 'path', '不合法的 Blob 路径');
   }
@@ -262,6 +267,24 @@ final class _OpfsBackend implements _WebBackend {
 
   @override
   Future<void> delete(String path) async {
+    if (path.isEmpty) {
+      final names = <String>[];
+      final iterator = (root as JSObject).callMethod<JSObject>('entries'.toJS);
+      while (true) {
+        final step =
+            (await iterator.callMethod<JSPromise<JSAny?>>('next'.toJS).toDart)!
+                as JSObject;
+        if (step.getProperty<JSBoolean>('done'.toJS).toDart) break;
+        final pair = step.getProperty<JSArray<JSAny?>>('value'.toJS);
+        names.add((pair[0] as JSString).toDart);
+      }
+      for (final name in names) {
+        await root
+            .removeEntry(name, web.FileSystemRemoveOptions(recursive: true))
+            .toDart;
+      }
+      return;
+    }
     final segments = _segments(path);
     final parent = await _directory(
       segments.sublist(0, segments.length - 1).join('/'),

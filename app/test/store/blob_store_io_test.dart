@@ -64,6 +64,23 @@ void main() {
     expect(() => blobs.read('a/../../b'), throwsArgumentError);
   });
 
+  test('拒绝反斜杠与盘符路径', () async {
+    for (final path in [
+      r'..\..\outside',
+      r'a\b',
+      r'C:\evil',
+      'C:/evil',
+      'a/C:/b',
+    ]) {
+      await expectLater(
+        blobs.writeAtomic(path, Uint8List(1)),
+        throwsArgumentError,
+      );
+      await expectLater(blobs.read(path), throwsArgumentError);
+      expect(_names(root), isEmpty);
+    }
+  });
+
   test('usage 汇总已用字节', () async {
     await blobs.writeAtomic('a', Uint8List(10));
     await blobs.writeAtomic('b/c', Uint8List(5));
