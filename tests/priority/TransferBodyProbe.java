@@ -31,11 +31,17 @@ public final class TransferBodyProbe {
                 }
                 System.out.println("OK:" + Base64.getEncoder().encodeToString(
                     result.toString().getBytes(StandardCharsets.UTF_8)));
-            } catch (InvocationTargetException ex) {
-                System.out.println("REJECT:" + ex.getCause().getClass().getName());
-            } catch (IllegalArgumentException ex) {
-                System.out.println("REJECT:" + ex.getClass().getName());
+            } catch (Exception ex) {
+                Throwable cause = ex instanceof InvocationTargetException && ex.getCause() != null
+                    ? ex.getCause() : ex;
+                System.out.println("REJECT:" + cause.getClass().getName() + ":" + singleLine(cause.getMessage()));
             }
         }
+    }
+
+    private static String singleLine(String message) {
+        if (message == null) return "";
+        String result = message.replace('\n', ' ').replace('\r', ' ');
+        return result.length() > 200 ? result.substring(0, 200) : result;
     }
 }

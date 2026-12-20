@@ -89,7 +89,7 @@ internal static class MergeStatsTests
         var avg = battle is { } el && el.TryGetProperty("avg_duration_seconds", out var av)
             ? av.GetDouble() : -1;
         var count = battle is { } e2 && e2.TryGetProperty("count", out var c) ? c.GetInt32() : -1;
-        // 加权：(74×25 + 337×50) / 411 ≈ 43.06
+        // 加权：(74×25 + 337×50) / 411 = 18700/411 ≈ 45.50
         Check(count == 411 && Math.Abs(avg - (74 * 25.0 + 337 * 50.0) / 411) < 0.01,
             $"battle 平均时长按次数加权（count={count} avg={avg:0.00}）");
 

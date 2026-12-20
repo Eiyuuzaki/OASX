@@ -41,7 +41,9 @@ class StreamLifecycleTest {
         while (!checkNotNull(reader.readLine()).isEmpty()) continue
     }
 
-    @Test fun cancellingBeforeUpgradeClosesPendingSocket() = runBlocking {
+    // 防止取消失效时测试挂死 CI。
+    @Test(timeout = 20_000)
+    fun cancellingBeforeUpgradeClosesPendingSocket() = runBlocking {
         val collector = SchedulerSocket().connect("demo", base).launchIn(this)
         try {
             kotlinx.coroutines.withContext(Dispatchers.IO) {
@@ -56,7 +58,9 @@ class StreamLifecycleTest {
         }
     }
 
-    @Test fun cancellingAccountLoadDoesNotReportAnErrorOrLeaveLoadingSet() = runBlocking {
+    // 防止取消失效时测试挂死 CI。
+    @Test(timeout = 20_000)
+    fun cancellingAccountLoadDoesNotReportAnErrorOrLeaveLoadingSet() = runBlocking {
         val before = AccountContext.state.value
         val load = launch(Dispatchers.Default) { AccountContext.ensureLoaded(force = true) }
         server.accept().use { peer ->
@@ -69,7 +73,8 @@ class StreamLifecycleTest {
         assertEquals(before, AccountContext.state.value)
     }
 
-    @Test fun appendPreservesEscapedTextAndLegacyLines() {
+    @Test(timeout = 5_000)
+    fun appendPreservesEscapedTextAndLegacyLines() {
         assertEquals(listOf("a\"b", "legacy"), LogStream.parseLinesPayload(
             """{"lines":[{"text":"a\"b"},"legacy",{"text":""}]}"""
         ))

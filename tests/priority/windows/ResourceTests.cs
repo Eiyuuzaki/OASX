@@ -14,6 +14,7 @@ internal static class ResourceTests
     private static ResourcePage _page = null!;
     private static Window _window = null!;
     private static readonly List<Pending> PendingRequests = [];
+    private static readonly object PendingGate = new();
     private static FakeBackend _backend = null!;
     private static bool _holdStatus;
     private static ComboBox Accounts => Control<ComboBox>(_page, "AccountSelector");
@@ -41,7 +42,7 @@ internal static class ResourceTests
             Background = (Brush)Application.Current.FindResource("OasSurfaceBrush"),
         };
         _window.Show();
-        await Until(() => PendingRequests.Count == 1, "页面首次请求");
+        await Until(() => PendingCount() == 1, "页面首次请求");
         await RaceAccounts();
         await DelayedReadResults();
         await RaceDatesAndModes();
@@ -68,17 +69,24 @@ internal static class ResourceTests
         var initial = ctx.LoadAccountsAsync();
         var page = new ResourcePage();
         var host = new Window { Width = 1000, Height = 600, Content = page };
+        var baselineLoaded = InvocationCount(ctx, "AccountsLoaded");
+        var baselineChanged = InvocationCount(ctx, "CurrentChanged");
         host.Show();
         await Until(() => (bool)Field(typeof(ResourcePage), "_pageActive").GetValue(page)!, "初始化进入页");
+        Check(InvocationCount(ctx, "AccountsLoaded") == baselineLoaded + 1 &&
+            InvocationCount(ctx, "CurrentChanged") == baselineChanged + 1,
+            "资源页进入后确实订阅账号完成与当前账号事件");
         host.Content = null;
         await Until(() => !(bool)Field(typeof(ResourcePage), "_pageActive").GetValue(page)!, "初始化离页");
+        Check(InvocationCount(ctx, "AccountsLoaded") == baselineLoaded &&
+            InvocationCount(ctx, "CurrentChanged") == baselineChanged,
+            "离页后账号完成与当前账号事件订阅数回到基线");
         release.SetResult();
         await initial;
         await Task.Delay(40);
-        // 聚合端点（/resource/accounts）直接返回空列表：一轮只有 1 个请求
-        var combo = Control<ComboBox>(page, "AccountSelector");
         // 聚合端点被 FakeBackend 模拟为 501（旧后端）→ 回退：accounts +
         // config_list + roles = 3 个请求
+        var combo = Control<ComboBox>(page, "AccountSelector");
         Check(combo.ItemsSource is null && backend.Requests == 3,
             $"初始化未完成就离页不会重新绑定或渲染 (ItemsSource={combo.ItemsSource?.GetType().Name ?? "null"} Requests={backend.Requests} Paths={string.Join(",", backend.Paths)})");
         var callbacks = (Delegate?)Field(typeof(GlobalAccountContext), "AccountsLoaded").GetValue(ctx);
@@ -96,6 +104,24 @@ internal static class ResourceTests
         await Task.Delay(40);
     }
 
+    private static int InvocationCount(GlobalAccountContext ctx, string name)
+    {
+        var callbacks = (Delegate?)Field(typeof(GlobalAccountContext), name).GetValue(ctx);
+        return callbacks?.GetInvocationList().Length ?? 0;
+    }
+
+    private static int PendingCount()
+    {
+        lock (PendingGate)
+            return PendingRequests.Count;
+    }
+
+    private static Pending LastPending()
+    {
+        lock (PendingGate)
+            return PendingRequests[^1];
+    }
+
     private static Task<HttpResponseMessage> Respond(HttpRequestMessage request, CancellationToken token)
     {
         var path = request.RequestUri!.AbsolutePath;
@@ -104,7 +130,8 @@ internal static class ResourceTests
                 path.Split('/')[2], false)));
         if (!path.StartsWith("/resource/")) throw new InvalidOperationException(path);
         var pending = new Pending(request.RequestUri, token);
-        PendingRequests.Add(pending);
+        lock (PendingGate)
+            PendingRequests.Add(pending);
         return pending.Completion.Task;
     }
 
@@ -125,12 +152,12 @@ internal static class ResourceTests
 
     private static async Task RaceAccounts()
     {
-        var slowA = PendingRequests[^1];
+        var slowA = LastPending();
         var options = (IEnumerable<GlobalAccountContext.AccountOption>)Accounts.ItemsSource;
         Check(Accounts.SelectedItem == options.Single(o => o.Entry.Config == AccountTests.A.Config),
             "资源页按实际选项匹配当前账号而非原始列表索引");
         Select(AccountTests.B);
-        var fastB = PendingRequests[^1];
+        var fastB = LastPending();
         Check(!ShareEnabled && Cards.ItemsSource is null && slowA.Token.IsCancellationRequested,
             "切换账号立即清卡、禁分享并取消旧请求");
         fastB.Success(222);
@@ -139,9 +166,9 @@ internal static class ResourceTests
         await Task.Delay(50);
         VerifySnapshot(AccountTests.B, "2026-12-11", "222");
         Select(AccountTests.A);
-        var failedA = PendingRequests[^1];
+        var failedA = LastPending();
         Select(AccountTests.B);
-        PendingRequests[^1].Success(223);
+        LastPending().Success(223);
         await Until(() => ShareEnabled, "第二轮 B 渲染");
         failedA.Completion.SetException(new HttpRequestException("旧账号错误"));
         await Task.Delay(40);
@@ -153,15 +180,15 @@ internal static class ResourceTests
     {
         _holdStatus = true;
         var statusTask = CallAsync(_page, "RefreshCollectStatusAsync");
-        var oldStatus = PendingRequests[^1];
+        var oldStatus = LastPending();
         _holdStatus = false;
         Call(_page, "AssetCard_Click", new Border { Tag = "金币" },
             new System.Windows.Input.MouseButtonEventArgs(System.Windows.Input.Mouse.PrimaryDevice,
                 0, System.Windows.Input.MouseButton.Left));
-        var history = PendingRequests[^1];
+        var history = LastPending();
         Check(history.Uri.AbsolutePath.EndsWith("/history"), "历史读取使用已渲染快照的账号");
         Select(AccountTests.A);
-        PendingRequests[^1].Success(225);
+        LastPending().Success(225);
         await Until(() => ShareEnabled, "采集状态竞态的新账号");
         oldStatus.Completion.SetResult(FakeBackend.Json(
             new OasResourceApi.CollectorStatus(AccountTests.B.Config, true)));
@@ -171,26 +198,26 @@ internal static class ResourceTests
         Check(Control<TextBlock>(_page, "CollectStatusText").Text == "○ 未采集" &&
             !Status.Text.Contains("旧历史错误"), "旧采集状态和历史错误不覆盖新账号");
         Select(AccountTests.B);
-        PendingRequests[^1].Success(226);
+        LastPending().Success(226);
         await Until(() => ShareEnabled, "状态竞态后恢复 B");
     }
 
     private static async Task RaceDatesAndModes()
     {
         Dates.SelectedIndex = 1;
-        var oldDate = PendingRequests[^1];
+        var oldDate = LastPending();
         Dates.SelectedIndex = 0;
-        PendingRequests[^1].Success(330);
+        LastPending().Success(330);
         await Until(() => ShareEnabled, "新日期渲染");
         oldDate.Success(331);
         await Task.Delay(40);
         VerifySnapshot(AccountTests.B, "2026-12-11", "330");
         Dates.SelectedIndex = 1;
-        var oldDay = PendingRequests[^1];
+        var oldDay = LastPending();
         Modes.SelectedIndex = 1;
-        var oldLedger = PendingRequests[^1];
+        var oldLedger = LastPending();
         Modes.SelectedIndex = 2;
-        var ledger30 = PendingRequests[^1];
+        var ledger30 = LastPending();
         Check(ledger30.Uri.Query.Contains("days=30") && !Dates.IsEnabled,
             "账本请求保留选定区间且禁止单日日期编辑");
         ledger30.Success(430);
@@ -206,32 +233,32 @@ internal static class ResourceTests
     private static async Task NullPinAndErrors()
     {
         var pin = new System.Windows.Controls.Button { Tag = "icon_jinbi" };
-        var requestsBeforePin = PendingRequests.Count;
+        var requestsBeforePin = PendingCount();
         Call(_page, "PinButton_Click", pin, new RoutedEventArgs());
         // 置顶只是展示排序：用 _rendered 缓存重跑聚合管线，不发新请求、不闪空白
-        Check(PendingRequests.Count == requestsBeforePin,
+        Check(PendingCount() == requestsBeforePin,
             "Pin 用缓存重排且不重新请求后端");
         Check(Cards.Items.Cast<AssetCardVm>().Single().IsPinned, "置顶状态立即进入卡片");
         Check(ShareEnabled, "缓存重排保持可分享");
         Select(AccountTests.A);
-        var oldA = PendingRequests[^1];
+        var oldA = LastPending();
         GlobalAccountContext.Instance.SetCurrent(null);
         oldA.Success(501);
         await Task.Delay(40);
         Check(Cards.ItemsSource is null && !ShareEnabled && Accounts.SelectedItem is null,
             "切换 null 账号清屏且拒绝迟到响应");
         Select(AccountTests.B);
-        PendingRequests[^1].Completion.SetResult(FakeBackend.Error());
+        LastPending().Completion.SetResult(FakeBackend.Error());
         await Until(() => Status.Text.StartsWith("加载失败"), "当前请求真实错误");
         Check(!ShareEnabled && Cards.ItemsSource is null, "当前请求失败显示错误并保持不可分享");
         var retry = CallAsync(_page, "ReloadCurrentViewAsync");
-        PendingRequests[^1].Completion.SetException(new TaskCanceledException("模拟传输超时"));
+        LastPending().Completion.SetException(new TaskCanceledException("模拟传输超时"));
         await retry;
         Check(Status.Text.StartsWith("加载失败"), "非主动取消的超时不会静默吞掉");
         var mismatch = CallAsync(_page, "ReloadCurrentViewAsync");
         // 按角色模型下归属 = RoleKey（ConfigName 是数据来源不算归属），
         // 串号用错误 RoleKey 模拟
-        PendingRequests[^1].Success(502, roleOverride: "wrong-role");
+        LastPending().Success(502, roleOverride: "wrong-role");
         await mismatch;
         Check(Status.Text.Contains("不一致") && !ShareEnabled, "拒绝归属不匹配的资产响应");
     }
@@ -239,15 +266,15 @@ internal static class ResourceTests
     private static async Task LifecycleAndScreenshots()
     {
         var oldTask = CallAsync(_page, "ReloadCurrentViewAsync");
-        var oldRequest = PendingRequests[^1];
+        var oldRequest = LastPending();
         _window.Content = null;
         await Until(() => !(bool)Field(typeof(ResourcePage), "_pageActive").GetValue(_page)!, "离页解绑");
         Check(oldRequest.Token.IsCancellationRequested && !ShareEnabled, "离页使当前请求与快照失效");
         Select(AccountTests.A);
-        var count = PendingRequests.Count;
+        var count = PendingCount();
         _window.Content = _page;
-        await Until(() => PendingRequests.Count == count + 1, "重新入页发起新请求");
-        PendingRequests[^1].Success(602);
+        await Until(() => PendingCount() == count + 1, "重新入页发起新请求");
+        LastPending().Success(602);
         await Until(() => ShareEnabled, "重新入页渲染");
         oldRequest.Success(601);
         await oldTask;
@@ -261,7 +288,7 @@ internal static class ResourceTests
         SaveVisual(_page, "resource-ledger.png");
         await SharePreview(rendered);
         Modes.SelectedIndex = 0;
-        PendingRequests[^1].Success(603);
+        LastPending().Success(603);
         await Until(() => ShareEnabled, "单日截图准备");
         await Task.Delay(60);
         SaveVisual(_page, "resource-day.png");
@@ -295,11 +322,29 @@ internal static class ResourceTests
     private static async Task CapturePreview()
     {
         Window? preview = null;
-        await Until(() => (preview = Application.Current.Windows.Cast<Window>()
-            .FirstOrDefault(w => w.Title == "分享图已生成")) is not null, "等待正式预览窗口");
-        await Task.Delay(80);
-        SaveVisual((FrameworkElement)preview!.Content, "share-preview.png");
-        preview.Close();
+        try
+        {
+            await Until(() => (preview = Application.Current.Windows.Cast<Window>()
+                .FirstOrDefault(w => w.Title == "分享图已生成")) is not null, "等待正式预览窗口");
+            await Task.Delay(80);
+            SaveVisual((FrameworkElement)preview!.Content, "share-preview.png");
+            preview.Close();
+        }
+        catch (TimeoutException)
+        {
+            // 模态窗不关闭会挂住测试进程；全局看门狗是最后兜底。
+            foreach (Window window in Application.Current.Windows.Cast<Window>()
+                .Where(w => w.Title == "分享图已生成").ToArray())
+                {
+                    window.Close();
+                }
+            throw;
+        }
+        finally
+        {
+            if (preview is not null && preview.IsVisible)
+                preview.Close();
+        }
     }
 
     private sealed class Pending(Uri uri, CancellationToken token)

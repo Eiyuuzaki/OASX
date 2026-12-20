@@ -11,6 +11,7 @@
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <RestoreLockedMode Condition="'$(ContinuousIntegrationBuild)' == 'true'">true</RestoreLockedMode>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <OasxSigningCertSubject Condition="'$(OasxSigningCertSubject)' == ''">CN=OASX Dev</OasxSigningCertSubject>
   </PropertyGroup>
 
   <ItemGroup>
@@ -32,14 +33,10 @@
     <Content Include="Assets/currency/*.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <!-- 每次构建自动签名：未签名 exe 会触发"打开文件 - 安全警告"
-       （无法验证发布者），签名后该弹窗整条消失。
-       证书 CN=OASX Dev 为本机自签名（CurrentUser/My + TrustedPeople），
-       正式对外分发时换真证书并改用 /n 匹配的颁发者。 -->
-  <Target Name="SignOutput" AfterTargets="Build"
-          Condition="Exists('$(TargetPath)') And Exists('C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe')">
-    <Exec Command="&quot;C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe&quot; sign /fd SHA256 /n &quot;OASX Dev&quot; &quot;$(TargetDir)$(AssemblyName).exe&quot;"
-          ContinueOnError="true" />
+  <!-- 自动签名输出文件。缺少证书或 signtool 时默认警告并继续构建；
+       设置 OasxRequireSigning=true 后，缺少签名条件会使构建失败。 -->
+  <Target Name="SignOutput" AfterTargets="Build" Condition="Exists('$(TargetPath)')">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -Command &quot;$ErrorActionPreference='Stop'; $target='$(TargetPath)'; $required='$(OasxRequireSigning)'; $subject='$(OasxSigningCertSubject)'; $signer=$subject -replace '^CN=',''; $kits=Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'; $tool=Get-ChildItem -Path $kits -Filter signtool.exe -File -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -match '\\x64$' } | Sort-Object FullName | Select-Object -Last 1; $cert=Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -like &quot;*$subject*&quot; } | Select-Object -First 1; if (-not $tool -or -not $cert) { $reason=if (-not $tool) { '未找到 Windows SDK signtool.exe' } else { &quot;未找到证书 $subject&quot; }; if ($required -eq 'true') { Write-Error &quot;无法签名：$reason&quot;; exit 1 }; Write-Warning &quot;输出文件未签名：$reason&quot;; exit 0 }; &amp; $tool.FullName sign /fd SHA256 /n $signer $target; exit $LASTEXITCODE&quot;" />
   </Target>
 
 </Project>

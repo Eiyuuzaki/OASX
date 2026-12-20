@@ -135,16 +135,17 @@ internal static class RedirectTests
         Check((await configTask.WaitAsync(Limit)).SequenceEqual(["oas1"]) && config.Authorization == "Bearer " + Token,
             "正常 REST 请求与 Bearer 不受影响");
 
-        using var timeout = new CancellationTokenSource(Limit);
+        using var streamTimeout = new CancellationTokenSource(Limit);
         using var streaming = (HttpClient)typeof(OasApi).GetMethod("CreateStreamingClient", StaticPrivate)!
             .Invoke(null, [null])!;
-        var streamTask = streaming.GetAsync("/logs/oas1/stream", HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        var streamTask = streaming.GetAsync("/logs/oas1/stream", HttpCompletionOption.ResponseHeadersRead, streamTimeout.Token);
         using var stream = await server.NextAsync();
         stream.Json("event: ready\n\n");
         using var response = await streamTask;
         Check(response.IsSuccessStatusCode && stream.Authorization == "Bearer " + Token, "正常 SSE 首跳携带 Bearer");
 
-        var pending = Connect(server, timeout.Token);
+        using var socketTimeout = new CancellationTokenSource(Limit);
+        var pending = Connect(server, socketTimeout.Token);
         using var request = await server.NextAsync();
         request.Upgrade("oas." + Token);
         using var socket = await pending;
@@ -152,15 +153,17 @@ internal static class RedirectTests
 
         foreach (var protocol in new[] { null, "other", "oas." + Token.ToUpperInvariant() })
         {
-            var missing = Connect(server, timeout.Token);
+            using var rejectionTimeout = new CancellationTokenSource(Limit);
+            var missing = Connect(server, rejectionTimeout.Token);
             using var unconfirmed = await server.NextAsync();
             unconfirmed.Upgrade(protocol);
             await ExpectRejected(missing, "子协议");
         }
 
-        var blocked = Connect(server, timeout.Token);
+        using var cancelTimeout = new CancellationTokenSource(Limit);
+        var blocked = Connect(server, cancelTimeout.Token);
         using var waiting = await server.NextAsync();
-        timeout.Cancel();
+        cancelTimeout.Cancel();
         try { using var unexpected = await blocked.WaitAsync(Limit); }
         catch (OperationCanceledException) { Check(true, "WS 握手等待时可取消"); return; }
         throw new InvalidOperationException("WS 未响应取消");
@@ -169,54 +172,61 @@ internal static class RedirectTests
     private static async Task SwitchBackend(LoopbackServer first, LoopbackServer second)
     {
         var page = new SettingsPage();
-        var pair = OasAuthApi.PairAsync("12345678");
-        using var previous = await first.NextAsync();
-        Check(previous.Line.StartsWith("GET /auth/status ") && previous.Authorization == "Bearer " + Token,
-            "重新配对前先验证现有凭据");
-        previous.Unauthorized();
-        using var pairing = await first.NextAsync();
-        Check(pairing.Line.StartsWith("POST /auth/pair ") && pairing.Authorization is null, "重新配对不发送已有 Bearer");
-        Control<Wpf.Ui.Controls.TextBox>(page, "BackendBox").Text = second.Http.AbsoluteUri;
-        Call(page, "SaveBackend_Click", page, new RoutedEventArgs());
-        Check(!Control<Button>(page, "RotateTokenButton").IsEnabled &&
-            Control<TextBlock>(page, "PairStatusText").Text.StartsWith("未配对"), "设置页换端口刷新未配对状态");
-        pairing.Json(JsonSerializer.Serialize(new { token = "updated-a", client_id = "first-client" }));
-        await pair.WaitAsync(Limit);
-        Check(Stored(first) == "updated-a" && Stored(second) == "", "切换期间的配对结果只存入请求来源");
+        try
+        {
+            var pair = OasAuthApi.PairAsync("12345678");
+            using var previous = await first.NextAsync();
+            Check(previous.Line.StartsWith("GET /auth/status ") && previous.Authorization == "Bearer " + Token,
+                "重新配对前先验证现有凭据");
+            previous.Unauthorized();
+            using var pairing = await first.NextAsync();
+            Check(pairing.Line.StartsWith("POST /auth/pair ") && pairing.Authorization is null, "重新配对不发送已有 Bearer");
+            Control<Wpf.Ui.Controls.TextBox>(page, "BackendBox").Text = second.Http.AbsoluteUri;
+            Call(page, "SaveBackend_Click", page, new RoutedEventArgs());
+            Check(!Control<Button>(page, "RotateTokenButton").IsEnabled &&
+                Control<TextBlock>(page, "PairStatusText").Text.StartsWith("未配对"), "设置页换端口刷新未配对状态");
+            pairing.Json(JsonSerializer.Serialize(new { token = "updated-a", client_id = "first-client" }));
+            await pair.WaitAsync(Limit);
+            Check(Stored(first) == "updated-a" && Stored(second) == "", "切换期间的配对结果只存入请求来源");
 
-        var rest = OasApi.GetConfigListAsync();
-        using var actual = await second.NextAsync();
-        actual.Json("[]");
-        await rest.WaitAsync(Limit);
-        Check(actual.Authorization is null, "切换端口不发送原后端 Bearer");
-        using var timeout = new CancellationTokenSource(Limit);
-        var ws = Connect(second, timeout.Token);
-        using var handshake = await second.NextAsync();
-        handshake.Upgrade(null);
-        using var connected = await ws;
-        Check(handshake.Protocol is null && connected.SubProtocol is null, "切换端口不发送原后端 WS 子协议");
+            var rest = OasApi.GetConfigListAsync();
+            using var actual = await second.NextAsync();
+            actual.Json("[]");
+            await rest.WaitAsync(Limit);
+            Check(actual.Authorization is null, "切换端口不发送原后端 Bearer");
+            using var timeout = new CancellationTokenSource(Limit);
+            var ws = Connect(second, timeout.Token);
+            using var handshake = await second.NextAsync();
+            handshake.Upgrade(null);
+            using var connected = await ws;
+            Check(handshake.Protocol is null && connected.SubProtocol is null, "切换端口不发送原后端 WS 子协议");
 
-        SaveToken(second, "token-b");
-        Select(first);
-        var rotate = OasAuthApi.RotateAsync();
-        using var rotation = await first.NextAsync();
-        Select(second);
-        rotation.Json(JsonSerializer.Serialize(new { success = true, client_id = "first-client" }));
-        var rotated = await rotate.WaitAsync(Limit);
-        using var body = JsonDocument.Parse(rotation.Body);
-        Check(rotation.Line.StartsWith("POST /auth/rotate/commit ") &&
-            body.RootElement.GetProperty("next_hash").GetString() == Convert.ToHexString(
-                SHA256.HashData(Encoding.ASCII.GetBytes(rotated.Token))).ToLowerInvariant(), "轮换仅提交候选摘要");
-        Check(rotation.Authorization == "Bearer updated-a" && Stored(first) == rotated.Token && Stored(second) == "token-b",
-            "轮换跨越地址切换时不覆盖另一后端凭据");
-        Select(first);
-        var revoke = OasAuthApi.RevokeAsync();
-        using var revocation = await first.NextAsync();
-        Select(second);
-        revocation.Json("{\"success\":true}");
-        await revoke.WaitAsync(Limit);
-        Check(revocation.Authorization == "Bearer " + rotated.Token && Stored(first) == "" && Stored(second) == "token-b",
-            "撤销跨越地址切换时不清除另一后端凭据");
+            SaveToken(second, "token-b");
+            Select(first);
+            var rotate = OasAuthApi.RotateAsync();
+            using var rotation = await first.NextAsync();
+            Select(second);
+            rotation.Json(JsonSerializer.Serialize(new { success = true, client_id = "first-client" }));
+            var rotated = await rotate.WaitAsync(Limit);
+            using var body = JsonDocument.Parse(rotation.Body);
+            Check(rotation.Line.StartsWith("POST /auth/rotate/commit ") &&
+                body.RootElement.GetProperty("next_hash").GetString() == Convert.ToHexString(
+                    SHA256.HashData(Encoding.ASCII.GetBytes(rotated.Token))).ToLowerInvariant(), "轮换仅提交候选摘要");
+            Check(rotation.Authorization == "Bearer updated-a" && Stored(first) == rotated.Token && Stored(second) == "token-b",
+                "轮换跨越地址切换时不覆盖另一后端凭据");
+            Select(first);
+            var revoke = OasAuthApi.RevokeAsync();
+            using var revocation = await first.NextAsync();
+            Select(second);
+            revocation.Json("{\"success\":true}");
+            await revoke.WaitAsync(Limit);
+            Check(revocation.Authorization == "Bearer " + rotated.Token && Stored(first) == "" && Stored(second) == "token-b",
+                "撤销跨越地址切换时不清除另一后端凭据");
+        }
+        finally
+        {
+            UnloadPage(page);
+        }
     }
 
     private static async Task ExpectRejected(Task<WebSocket> pending, string reason)

@@ -64,9 +64,23 @@ internal static class FollowerTests
         FeedState(follower, "oas1", "RUNNING");
         Check(follower.ActiveConfig == "oas1", "重建前 oas1 运行中");
 
+        var sockets = follower.GetType()
+            .GetField("_sockets", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(follower) as Dictionary<string, OasScriptSocket>
+            ?? throw new InvalidOperationException("follower 未绑定");
+        var oldSockets = sockets.Values.ToList();
+        Check(oldSockets.Count > 0 && oldSockets.All(s => s.IsRunning),
+            "Rebind 前所有旧 socket 均已启动");
+
         follower.Rebind(["契灵", "英杰"], canonical: "契灵");
-        await Task.Delay(20);
-        Check(follower.ActiveConfig == "契灵", "Rebind 后运行态清零，回退新 canonical");
+        Check(oldSockets.All(s => !s.IsRunning), "Rebind 同步停止全部旧 socket");
+        // Rebind 整组替换 _sockets 字典，必须重新取字段（旧引用仍指向旧字典）
+        var newSockets = (follower.GetType()
+            .GetField("_sockets", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(follower) as Dictionary<string, OasScriptSocket>)!.Values.ToList();
+        Check(newSockets.All(s => oldSockets.All(old => !ReferenceEquals(old, s))),
+            "Rebind 为新绑定重建 socket");
+        await Until(() => follower.ActiveConfig == "契灵", "Rebind 后回退新 canonical");
         Check(follower.BoundSchedulers.SequenceEqual(["契灵", "英杰"]),
             "绑定列表更新为新账号的调度器");
     }

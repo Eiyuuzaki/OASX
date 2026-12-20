@@ -94,13 +94,16 @@ internal static class SecurityAndLifecycleTests
         var page = new LogPage();
         var stream = (OasLogStream)Field(typeof(LogPage), "_stream").GetValue(page)!;
         stream.Start("oas1");
+        var cts = (CancellationTokenSource)Field(typeof(OasLogStream), "_cts").GetValue(stream)!;
+        Check(!cts.IsCancellationRequested && stream.IsRunning,
+            "卸载前日志 SSE 流正在运行且取消令牌尚未取消");
         Check(CurrentChangedCount(ctx) == before + 1, "LogPage 构造后订阅了全局账号切换事件");
-        Check(stream.IsRunning, "LogPage 启动了日志 SSE 流");
 
         Call(page, "Page_Unloaded", page, new RoutedEventArgs());
-        await Task.Delay(30);
+        Check(cts.IsCancellationRequested, "LogPage 卸载同步取消了日志 SSE 流");
         Check(CurrentChangedCount(ctx) == before, "LogPage 卸载后取消了全局账号切换订阅（无内存泄漏）");
-        Check(!stream.IsRunning, "LogPage 卸载后停止了 SSE 流（无连接泄漏）");
+        // 503 假后端下 IsRunning 在重试中保持 true，cts 取消是清理动作的直接证据。
+        await Until(() => !stream.IsRunning, "LogPage 卸载后 SSE 流停止");
     }
 
     private static int CurrentChangedCount(GlobalAccountContext ctx)

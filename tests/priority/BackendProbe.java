@@ -86,14 +86,16 @@ public final class BackendProbe {
                     text(exchange, 401, "unauthorized");
                     return;
                 }
-                json(exchange, "\"success\"");
+                // 与真实后端和 Windows 端的纯文本响应形状对齐。
+                text(exchange, 200, "success");
             });
             candidate.createContext("/ok/home/execute_update", exchange -> {
                 if (!authorizedEmptyPost(exchange, "rotated-token")) {
                     text(exchange, 401, "unauthorized");
                     return;
                 }
-                json(exchange, "\"success\"");
+                // 与真实后端和 Windows 端的纯文本响应形状对齐。
+                text(exchange, 200, "success");
             });
             candidate.createContext("/large/config_list", exchange -> {
                 byte[] bytes = new byte[16 * 1024 * 1024 + 1];
@@ -117,7 +119,8 @@ public final class BackendProbe {
             check(Api.INSTANCE.getClient().callTimeoutMillis() == 0,
                 "WS/SSE client must not have an overall timeout");
 
-            expectFailure("HTTP without opt-in", () -> Api.INSTANCE.testBackend(root + "/ok", false));
+            expectFailure("HTTP without opt-in", IOException.class, "HTTP 未启用",
+                () -> Api.INSTANCE.testBackend(root + "/ok", false));
             assertCurrent(OLD_BASE, false);
 
             List<String> list = Api.INSTANCE.testBackend(root + "/ok", true);
@@ -128,9 +131,11 @@ public final class BackendProbe {
                 "same-origin redirect should remain valid");
             assertCurrent(OLD_BASE, false);
 
-            expectFailure("HTTP 500", () -> Api.INSTANCE.testBackend(root + "/bad", true));
+            expectFailure("HTTP 500", RuntimeException.class, "HTTP 500",
+                () -> Api.INSTANCE.testBackend(root + "/bad", true));
             assertCurrent(OLD_BASE, false);
-            expectFailure("cross-port redirect", () -> Api.INSTANCE.testBackend(root + "/cross", true));
+            expectFailure("cross-port redirect", IOException.class, "必须与已配置的 OAS 后端一致",
+                () -> Api.INSTANCE.testBackend(root + "/cross", true));
             check(!wrongTargetCalled.get(), "redirect target must not receive the request or token");
             assertCurrent(OLD_BASE, false);
 
@@ -140,7 +145,8 @@ public final class BackendProbe {
                 issued.getClientId().equals("stable-client-id"), "pair response mismatch");
             assertCurrent(OLD_BASE, false);
 
-            expectFailure("oversized chunked response", () -> Api.INSTANCE.testBackend(root + "/large", true));
+            expectFailure("oversized chunked response", IOException.class, "超过 16 MiB 上限",
+                () -> Api.INSTANCE.testBackend(root + "/large", true));
             assertCurrent(OLD_BASE, false);
 
             Api.INSTANCE.updateBackend(root + "/ok", true);
@@ -170,7 +176,8 @@ public final class BackendProbe {
                 @Override public void replaceToken(String base, String token) { tokens.put(base, token); }
                 @Override public String clientId() { return "stable-client-id"; }
             };
-            Api.INSTANCE.setTokenProvider(base -> tokens.getOrDefault(base, tokens.get(root + "/ok")));
+            // provider 按 origin 精确返回；跨源请求拿不到 token 才是被测语义。
+            Api.INSTANCE.setTokenProvider(base -> tokens.get(base));
             Api.INSTANCE.setRotationStore(memStore);
 
             Api.RotationOutcome outcome = Api.INSTANCE.performRotation(root + "/ok");
@@ -187,10 +194,9 @@ public final class BackendProbe {
             check(recovered == Api.RotationOutcome.Recovered, "pending was not recovered: " + recovered);
             check("staged-candidate".equals(tokens.get(root + "/ok")), "recovery promoted the wrong token");
 
-            Api.INSTANCE.setTokenProvider(base -> {
-                if (base.equals(OLD_BASE)) return "old-token";
-                return "rotated-token";
-            });
+            Api.INSTANCE.setTokenProvider(base ->
+                base.equals(root + "/ok") ? "rotated-token" :
+                    (base.equals(OLD_BASE) ? "old-token" : null));
             Api.INSTANCE.setRotationStore(Api.INSTANCE.getDefaultRotationStore());            check(Api.INSTANCE.revokeToken(), "revoke was not accepted");
             Api.INSTANCE.killServer();
             Api.INSTANCE.executeUpdate();
@@ -235,12 +241,17 @@ public final class BackendProbe {
             "candidate test changed the active backend");
     }
 
-    private static void expectFailure(String label, ThrowingRunnable action) throws Exception {
+    private static void expectFailure(
+        String label, Class<? extends Throwable> type, String messagePart, ThrowingRunnable action
+    ) throws Exception {
         try {
             action.run();
             throw new AssertionError(label + " unexpectedly succeeded");
-        } catch (IOException | RuntimeException expected) {
-            // Expected rejection from the real production client or endpoint.
+        } catch (Exception e) {
+            if (!type.isInstance(e) || e.getMessage() == null || !e.getMessage().contains(messagePart)) {
+                throw new AssertionError(label + " failed for an unexpected reason: " +
+                    e.getClass().getName() + ": " + e.getMessage(), e);
+            }
         }
     }
 

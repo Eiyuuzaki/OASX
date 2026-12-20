@@ -1,5 +1,7 @@
 import com.oas.oasx.mobile.data.AuthCrypto;
 import java.security.GeneralSecurityException;
+import java.util.Base64;
+import javax.crypto.AEADBadTagException;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -19,9 +21,14 @@ public final class AuthCryptoProbe {
         check(AuthCrypto.decrypt(key, first, backendA).equals(plaintext), "roundtrip failed");
 
         expectFailure(() -> AuthCrypto.decrypt(key, first, backendB), "backend AAD isolation failed");
-        char[] chars = first.toCharArray();
-        chars[chars.length - 1] = chars[chars.length - 1] == 'A' ? 'B' : 'A';
-        expectFailure(() -> AuthCrypto.decrypt(key, new String(chars), backendA), "tamper was accepted");
+        byte[] packed = Base64.getDecoder().decode(first);
+        packed[packed.length - 1] ^= 1;
+        String changedTag = Base64.getEncoder().encodeToString(packed);
+        expectFailure(() -> AuthCrypto.decrypt(key, changedTag, backendA), "tamper was accepted");
+        packed = Base64.getDecoder().decode(first);
+        packed[1] ^= 1;
+        String changedIv = Base64.getEncoder().encodeToString(packed);
+        expectFailure(() -> AuthCrypto.decrypt(key, changedIv, backendA), "IV tamper was accepted");
         System.out.println("PASS: real AuthCrypto roundtrip, random IV, backend AAD, and tamper rejection");
     }
 
@@ -29,8 +36,17 @@ public final class AuthCryptoProbe {
         try {
             action.run();
             throw new AssertionError(message);
-        } catch (GeneralSecurityException | IllegalArgumentException expected) {
-            // Expected authentication failure.
+        } catch (GeneralSecurityException | IllegalArgumentException e) {
+            Class<?> type = e.getClass();
+            if (type != AEADBadTagException.class &&
+                type != GeneralSecurityException.class &&
+                type != IllegalArgumentException.class) {
+                throw new AssertionError(message + ": unexpected exception " +
+                    type.getName() + ": " + e.getMessage(), e);
+            }
+            if (e.getMessage() != null && e.getMessage().isEmpty()) {
+                throw new AssertionError(message + ": exception message was empty", e);
+            }
         }
     }
 
