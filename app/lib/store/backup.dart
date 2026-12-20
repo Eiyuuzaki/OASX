@@ -22,6 +22,35 @@ final class BackupRestoreReport {
   final List<String> problems;
 }
 
+/// 恢复失败且回滚也失败：数据可能处于半恢复状态，见
+/// `docs/openspec/changes/storage-architecture/design.md`「Backup and restore」。
+final class BackupRestoreException implements Exception {
+  BackupRestoreException({
+    required this.cause,
+    required this.causeStackTrace,
+    required List<String> rollbackProblems,
+  }) : rollbackProblems = List.unmodifiable(rollbackProblems);
+
+  /// 恢复流程最初抛出的错误。
+  final Object cause;
+
+  /// 原始错误的堆栈，便于调用方记录根因。
+  final StackTrace causeStackTrace;
+
+  /// 每项包含回滚域、路径（如果适用）和回滚错误信息。
+  final List<String> rollbackProblems;
+
+  @override
+  String toString() {
+    final details = rollbackProblems
+        .map((problem) => '  - $problem')
+        .join('\n');
+    return 'BackupRestoreException: restore failed: $cause\n'
+        'Rollback problems:\n'
+        '$details';
+  }
+}
+
 /// 顶层备份服务：唯一允许同时编排结构化域和 Blob 域的地方。
 ///
 /// 包内容固定为 `manifest.json`、`structured.json` 与 `blobs/<逻辑路径>`；
@@ -118,8 +147,9 @@ final class BackupService {
       }
       structuredAttempted = true;
       await structured.restore(snapshot);
-    } on Object {
-      for (final path in written) {
+    } on Object catch (error, stackTrace) {
+      final rollbackProblems = <String>[];
+      for (final path in written.reversed) {
         try {
           final oldBytes = oldBlobs[path];
           if (oldBytes != null) {
@@ -127,16 +157,29 @@ final class BackupService {
           } else {
             await blobs.delete(path);
           }
-        } on Object {
-          // 回滚失败时继续恢复其余内容。
+        } on Object catch (rollbackError) {
+          rollbackProblems.add(
+            'Blob rollback failed for "$path": '
+            '${rollbackError.runtimeType}: $rollbackError',
+          );
         }
       }
       if (structuredAttempted) {
         try {
           await structured.restore(oldSnapshot);
-        } on Object {
-          // 回滚失败时保留原始错误。
+        } on Object catch (rollbackError) {
+          rollbackProblems.add(
+            'Structured rollback failed: '
+            '${rollbackError.runtimeType}: $rollbackError',
+          );
         }
+      }
+      if (rollbackProblems.isNotEmpty) {
+        throw BackupRestoreException(
+          cause: error,
+          causeStackTrace: stackTrace,
+          rollbackProblems: rollbackProblems,
+        );
       }
       rethrow;
     }

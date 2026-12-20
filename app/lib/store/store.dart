@@ -9,7 +9,8 @@ import 'package:oasx/store/structured_store/riverpod_storage.dart';
 import 'package:oasx/store/structured_store/structured_store.dart';
 import 'package:riverpod/experimental/persist.dart';
 
-export 'backup.dart' show BackupRestoreReport, BackupService;
+export 'backup.dart'
+    show BackupRestoreException, BackupRestoreReport, BackupService;
 export 'blob_store/blob.dart' show createBlobStore, nativeBlobRootPath;
 export 'blob_store/blob_store.dart' show BlobEntry, BlobMissing, BlobStore;
 export 'cache/memory_cache.dart' show MemoryCache;
