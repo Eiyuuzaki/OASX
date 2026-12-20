@@ -12,18 +12,21 @@ object CurrencyIcons {
     private var cache: Set<String>? = null
 
     /// assets/currency/ 下的 basename 集合（不含 .png）。
+    /// 读取失败（异常/null）不写缓存，下次调用重试，避免一次失败
+    /// 把空白名单钉到进程重启；成功读到目录才缓存（含空目录）。
     fun get(context: Context): Set<String> {
         cache?.let { return it }
-        val set = try {
+        val names = try {
             context.assets.list("currency")
-                ?.mapNotNull { name ->
-                    if (!name.endsWith(".png", ignoreCase = true)) null
-                    else name.substring(0, name.length - 4).lowercase()
-                }
-                ?.toSet() ?: emptySet()
         } catch (e: Exception) {
-            emptySet()
-        }
+            null
+        } ?: return emptySet()
+        val set = names
+            .mapNotNull { name ->
+                if (!name.endsWith(".png", ignoreCase = true)) null
+                else name.substring(0, name.length - 4).lowercase()
+            }
+            .toSet()
         cache = set
         return set
     }

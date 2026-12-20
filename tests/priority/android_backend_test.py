@@ -49,7 +49,7 @@ def main():
         "Api.testBackend(base, allowInsecure)",
         "Api.updateBackend(base, allowInsecure)",
         '.putString("backend", base)',
-        '.putBoolean("allowInsecureBackend", allowInsecure)',
+        'Prefs.setAllowInsecureFor(base, allowInsecure)',
     ]
     for token in required:
         assert token in source, token

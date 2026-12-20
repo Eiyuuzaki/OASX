@@ -66,19 +66,31 @@ fun SettingsPage(
     onDynamicColorChanged: (Boolean) -> Unit,
     onBackendSaved: (String) -> Unit,
 ) {
-    var url by remember { mutableStateOf(currentBackend) }
+    // 外部后端变化（保存成功回流）时输入框跟随，不显示旧地址。
+    var url by remember(currentBackend) { mutableStateOf(currentBackend) }
     var status by remember { mutableStateOf("") }
     var backendTestRunning by remember { mutableStateOf(false) }
     val backendTestScope = rememberCoroutineScope()
     var theme by remember { mutableStateOf(Prefs.themeMode) }
     var dynamicColor by remember { mutableStateOf(Prefs.dynamicColor) }
-    var allowInsecureBackend by remember { mutableStateOf(Prefs.allowInsecureBackend) }
+    var allowInsecureBackend by remember { mutableStateOf(Prefs.allowInsecureFor(currentBackend)) }
+    var lastInsecureOrigin by remember { mutableStateOf(Prefs.originOf(currentBackend)) }
     var showNotify by remember { mutableStateOf(false) }
     var showDevice by remember { mutableStateOf(false) }
     var showTransfer by remember { mutableStateOf(false) }
     var pairCode by remember { mutableStateOf("") }
     var paired by remember { mutableStateOf(false) }
     val context = LocalContext.current
+
+    // 明文许可按 origin 记录：输入地址的 origin 一变，开关刷新为该
+    // origin 的已存许可，旧主机的许可不自动延续到新主机。
+    LaunchedEffect(url) {
+        val origin = normalizeBackendInput(url)?.let { Prefs.originOf(it) }
+        if (origin != lastInsecureOrigin) {
+            lastInsecureOrigin = origin
+            allowInsecureBackend = origin?.let { Prefs.allowInsecureFor(it) } ?: false
+        }
+    }
 
     LaunchedEffect(currentBackend) {
         pairCode = ""
@@ -137,7 +149,7 @@ fun SettingsPage(
             ) {
                 Column(Modifier.weight(1f)) {
                     Text("允许不安全的 HTTP", style = MaterialTheme.typography.bodyMedium)
-                    OasCaption("仅用于已配置的 OAS 地址；优先使用 HTTPS。")
+                    OasCaption("按后端地址分别记录；换地址需重新允许。优先使用 HTTPS。")
                 }
                 Switch(
                     checked = allowInsecureBackend,
@@ -165,8 +177,8 @@ fun SettingsPage(
                             Api.updateBackend(base, allowInsecure)
                             Prefs.get().edit()
                                 .putString("backend", base)
-                                .putBoolean("allowInsecureBackend", allowInsecure)
                                 .apply()
+                            Prefs.setAllowInsecureFor(base, allowInsecure)
                             onBackendSaved(base)
                             status = "连接成功：$list"
                         } catch (e: CancellationException) {
@@ -213,8 +225,8 @@ fun SettingsPage(
                                 Api.updateBackend(base, allowInsecure)
                                 Prefs.get().edit()
                                     .putString("backend", base)
-                                    .putBoolean("allowInsecureBackend", allowInsecure)
                                     .apply()
+                                Prefs.setAllowInsecureFor(base, allowInsecure)
                                 paired = true
                                 pairCode = ""
                                 onBackendSaved(base)
