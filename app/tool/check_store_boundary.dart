@@ -26,7 +26,14 @@ const _driftFiles = {
 };
 
 void main() {
-  final violations = checkStoreBoundary(Directory.current);
+  final app = Directory.fromUri(Platform.script.resolve('../')).absolute;
+  final pubspec = File(p.join(app.path, 'pubspec.yaml'));
+  if (!pubspec.existsSync()) {
+    stderr.writeln('Expected app pubspec at ${pubspec.path}');
+    exitCode = 1;
+    return;
+  }
+  final violations = checkStoreBoundary(app);
   for (final violation in violations) {
     stderr.writeln(violation);
   }
@@ -37,7 +44,10 @@ List<String> checkStoreBoundary(Directory app) {
   final violations = <String>[];
   for (final area in ['lib', 'test', 'tool', 'web']) {
     final directory = Directory(p.join(app.path, area));
-    if (!directory.existsSync()) continue;
+    if (!directory.existsSync()) {
+      violations.add('$area missing_scan_dir');
+      continue;
+    }
     for (final file
         in directory
             .listSync(recursive: true, followLinks: false)
@@ -49,6 +59,10 @@ List<String> checkStoreBoundary(Directory app) {
         path: file.path,
         throwIfDiagnostics: false,
       );
+      for (final error in parsed.errors) {
+        final line = parsed.lineInfo.getLocation(error.offset).lineNumber;
+        violations.add('$from:$line parse_error ${error.message}');
+      }
       for (final directive in parsed.unit.directives) {
         if (from == _facade &&
             directive is ExportDirective &&

@@ -16,6 +16,9 @@ void main() {
 
   setUp(() {
     app = Directory.systemTemp.createTempSync('store_boundary');
+    for (final area in ['lib', 'test', 'tool', 'web']) {
+      Directory(p.join(app.path, area)).createSync(recursive: true);
+    }
     addTearDown(() => app.deleteSync(recursive: true));
   });
 
@@ -106,6 +109,35 @@ void main() {
       'lib/state/settings.dart:1 store_drift_internal package:drift/drift.dart',
       "lib/store/store.dart:1 store_explicit_export export 'structured_store/database.dart';",
     ]);
+  });
+
+  test('缺失扫描目录会报告 violation', () {
+    Directory(p.join(app.path, 'web')).deleteSync(recursive: true);
+
+    final violations = checkStoreBoundary(app);
+
+    expect(
+      violations.any(
+        (violation) =>
+            violation.contains('web') && violation.contains('missing_scan_dir'),
+      ),
+      isTrue,
+    );
+  });
+
+  test('语法错误会报告 parse_error', () {
+    write('lib/broken.dart', "import 'package:oasx/store/store.dart'");
+
+    final violations = checkStoreBoundary(app);
+
+    expect(
+      violations.any(
+        (violation) =>
+            violation.contains('parse_error') &&
+            violation.contains('lib/broken.dart'),
+      ),
+      isTrue,
+    );
   });
 
   test('应用代码通过存储边界检查', () {

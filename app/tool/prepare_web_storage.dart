@@ -2,6 +2,8 @@ import 'dart:io';
 import 'dart:isolate';
 
 Future<void> main() async {
+  final app = Directory.fromUri(Platform.script.resolve('../')).absolute;
+  final web = Directory('${app.path}/web')..createSync(recursive: true);
   final library = await Isolate.resolvePackageUri(
     Uri.parse('package:drift/drift.dart'),
   );
@@ -9,8 +11,16 @@ Future<void> main() async {
     throw StateError('请先运行 flutter pub get');
   }
   final drift = library.resolve('../');
-  await File.fromUri(drift.resolve('drift_worker.js'))
-      .copy('web/drift_worker.js');
-  await File.fromUri(drift.resolve('extension/devtools/build/sqlite3.wasm'))
-      .copy('web/sqlite3.wasm');
+  final sources = [
+    drift.resolve('drift_worker.js'),
+    drift.resolve('extension/devtools/build/sqlite3.wasm'),
+  ];
+  final destinations = ['drift_worker.js', 'sqlite3.wasm'];
+  for (var i = 0; i < sources.length; i++) {
+    final source = File.fromUri(sources[i]);
+    if (!source.existsSync()) {
+      throw StateError('Missing source file: ${source.path}');
+    }
+    await source.copy('${web.path}/${destinations[i]}');
+  }
 }
