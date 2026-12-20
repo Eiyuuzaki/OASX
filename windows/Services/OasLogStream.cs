@@ -12,6 +12,8 @@ namespace OASX.Services;
 ///   event: ready / heartbeat / lines / closed
 ///   data:  {json}
 /// lines 事件携带 text/event-stream 的日志增量（每行一条 log 记录）。
+/// 事件携带连接代次：订阅方以 Start 返回值过滤旧连接迟到事件
+/// （IsCurrent 门控与 Invoke 之间仍有竞态窗口，代次须订阅方复验）。
 /// </summary>
 public sealed class OasLogStream : IAsyncDisposable
 {
@@ -22,16 +24,17 @@ public sealed class OasLogStream : IAsyncDisposable
     private CancellationTokenSource? _cts;
     private long _generation;
 
-    /// <summary>收到一批日志行（增量）。</summary>
-    public event Action<string[]>? LinesReceived;
+    /// <summary>收到一批日志行（增量）。参数：连接代次、日志行。</summary>
+    public event Action<long, string[]>? LinesReceived;
 
-    /// <summary>连接状态变化（用于 UI 指示）。</summary>
-    public event Action<string>? StatusChanged;
+    /// <summary>连接状态变化（用于 UI 指示）。参数：连接代次、状态文本。</summary>
+    public event Action<long, string>? StatusChanged;
 
     public bool IsRunning { get; private set; }
 
-    /// <summary>启动流订阅；内部自动重连（指数退避上限 5s）。</summary>
-    public void Start(string script)
+    /// <summary>启动流订阅；内部自动重连（指数退避上限 5s）。
+    /// 返回本次连接代次，订阅方据此过滤旧连接迟到事件。</summary>
+    public long Start(string script)
     {
         Stop();
         CancellationTokenSource cts;
@@ -54,6 +57,7 @@ public sealed class OasLogStream : IAsyncDisposable
                 cts.Dispose();
             }
         });
+        return generation;
     }
 
     public void Stop()
@@ -161,7 +165,7 @@ public sealed class OasLogStream : IAsyncDisposable
 
     private void ReportStatus(long generation, CancellationToken ct, string status)
     {
-        if (IsCurrent(generation, ct)) StatusChanged?.Invoke(status);
+        if (IsCurrent(generation, ct)) StatusChanged?.Invoke(generation, status);
     }
 
     private void Dispatch(string eventName, List<string> dataLines,
@@ -177,7 +181,7 @@ public sealed class OasLogStream : IAsyncDisposable
                 {
                     var lines = ExtractLines(data);
                     if (lines.Length > 0 && IsCurrent(generation, ct))
-                        LinesReceived?.Invoke(lines);
+                        LinesReceived?.Invoke(generation, lines);
                 }
                 catch (JsonException)
                 {

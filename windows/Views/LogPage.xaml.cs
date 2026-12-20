@@ -70,8 +70,11 @@ public partial class LogPage : UserControl
     /// <summary>全量行缓存（筛选切换时重建 _lines，不丢数据）。</summary>
     private readonly List<LogRow> _allRows = [];
     private int _historyGen;
-    private Action<string[]>? _linesHandler;
-    private Action<string>? _statusHandler;
+    /// <summary>当前流连接代次（OasLogStream.Start 返回值）；
+    /// 旧连接迟到事件按此过滤，卸载时置 0 全丢。</summary>
+    private long _streamConnectionId;
+    private Action<long, string[]>? _linesHandler;
+    private Action<long, string>? _statusHandler;
 
     /// <summary>用户手动向上滚动时暂停自动跟随（滚回底部自动恢复）。</summary>
     private bool _followTail = true;
@@ -81,22 +84,45 @@ public partial class LogPage : UserControl
         InitializeComponent();
         LogList.ItemsSource = _lines;
         _lines.CollectionChanged += (_, _) => UpdateLogMeta();
-        _statusHandler = s =>
-        {
-            // 代次门：切脚本/卸载后迟到的状态回调不回写新列表的状态文本。
-            var gen = _historyGen;
-            Dispatcher.BeginInvoke(() =>
-            {
-                if (gen == _historyGen) SetStatus(s);
-            });
-        };
-        _stream.StatusChanged += _statusHandler;
+        EnsureStatusHandler();
         _ = LoadAsync();
 
         // 账号切换 → 日志页跟着换脚本
         var ctx = GlobalAccountContext.Instance;
         ctx.CurrentChanged += OnAccountChanged;
+        Loaded += Page_Loaded;
         Unloaded += Page_Unloaded;
+    }
+
+    /// <summary>订阅状态事件（幂等）：构造与重 Loaded 共用，
+    /// 页面缓存重显时 handler 已在 Unloaded 摘除，须在此恢复。</summary>
+    private void EnsureStatusHandler()
+    {
+        if (_statusHandler is not null) return;
+        _statusHandler = (connectionId, s) =>
+        {
+            // 连接代次门：旧连接迟到状态不回写新连接的状态文本；
+            // _historyGen 门再挡切脚本后排队中的回调。
+            if (connectionId != _streamConnectionId) return;
+            var gen = _historyGen;
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (gen == _historyGen && connectionId == _streamConnectionId) SetStatus(s);
+            });
+        };
+        _stream.StatusChanged += _statusHandler;
+    }
+
+    private void Page_Loaded(object sender, RoutedEventArgs e)
+    {
+        EnsureStatusHandler();
+        // 首次 Loaded 时 LoadAsync 可能尚未选出脚本（SelectedItem
+        // 为 null），由 SelectionChanged 启动流，此处不动作；
+        // 缓存页重显时流已在 Unloaded 停止，按当前选中重启。
+        if (ScriptSelector.SelectedItem is string && !_stream.IsRunning)
+        {
+            StartStreamForSelection();
+        }
     }
 
     private void Page_Unloaded(object sender, RoutedEventArgs e)
@@ -113,6 +139,7 @@ public partial class LogPage : UserControl
             _statusHandler = null;
         }
         _historyGen++;
+        _streamConnectionId = 0;
         _stream.Stop();
     }
 
@@ -155,12 +182,20 @@ public partial class LogPage : UserControl
         }
     }
 
-    private async void ScriptSelector_SelectionChanged(object sender,
+    private void ScriptSelector_SelectionChanged(object sender,
         SelectionChangedEventArgs e)
+    {
+        StartStreamForSelection();
+    }
+
+    /// <summary>按当前选中脚本（重）启动日志流：停旧流、清列表、
+    /// 拉历史、订阅增量。SelectionChanged 与缓存页重 Loaded 共用。</summary>
+    private async void StartStreamForSelection()
     {
         if (ScriptSelector.SelectedItem is not string script) return;
         var gen = ++_historyGen;
         _stream.Stop();
+        _streamConnectionId = 0;
         if (_linesHandler is not null)
         {
             _stream.LinesReceived -= _linesHandler;
@@ -192,9 +227,12 @@ public partial class LogPage : UserControl
         }
 
         if (gen != _historyGen) return;
-        _linesHandler = lines => OnLinesReceived(lines, gen);
+        _linesHandler = (connectionId, lines) =>
+        {
+            if (connectionId == _streamConnectionId) OnLinesReceived(lines, gen);
+        };
         _stream.LinesReceived += _linesHandler;
-        _stream.Start(script);
+        _streamConnectionId = _stream.Start(script);
         await RefreshStateAsync(script, gen);
         if (gen == _historyGen) ScrollToEnd();
     }

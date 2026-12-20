@@ -92,7 +92,7 @@ internal static class RedirectTests
         }
         await using var logs = new OasLogStream();
         await using var statistics = new OasStatsStream();
-        logs.StatusChanged += Report;
+        logs.StatusChanged += (_, message) => Report(message);
         statistics.StatusChanged += Report;
         if (stats) statistics.Start("oas1", "today");
         else logs.Start("oas1");
