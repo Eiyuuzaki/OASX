@@ -47,8 +47,8 @@ Map<String, TextStyle> dshHighlightTheme(
     void paint(Color? color, List<String> scopes) {
       if (color == null) return;
       for (final scope in scopes) {
-        // Some of these the default map leaves plain (`title.function`,
-        // `title.class`): a pack that names the role colours them too.
+        // Some of these the default map leaves plain (`title.function_`,
+        // `title.class_`): a pack that names the role colours them too.
         themed[scope] =
             themed[scope]?.copyWith(color: color) ?? TextStyle(color: color);
       }
@@ -62,20 +62,20 @@ Map<String, TextStyle> dshHighlightTheme(
       'selector-tag',
       'name',
     ]);
-    paint(syntax.string, const ['string', 'regexp', 'char.escape']);
+    paint(syntax.string, const ['string', 'regexp', 'char.escape_']);
     paint(syntax.number, const ['number', 'symbol', 'bullet']);
     paint(syntax.comment, const ['comment', 'quote']);
     paint(syntax.function, const [
       'title',
-      'title.function',
-      'title.function.invoke',
+      'title.function_',
+      'title.function_.invoke__',
       'function',
       'section',
       'link',
     ]);
     paint(syntax.type, const [
-      'title.class',
-      'title.class.inherited',
+      'title.class_',
+      'title.class_.inherited__',
       'type',
       'built_in',
       'selector-class',

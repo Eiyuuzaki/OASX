@@ -285,9 +285,10 @@ class WallpaperRenderer {
         return cached.image;
       }
     }
+    ui.ImmutableBuffer? buffer;
     ui.Codec? codec;
     try {
-      final buffer = await ui.ImmutableBuffer.fromFilePath(w.path);
+      buffer = await ui.ImmutableBuffer.fromFilePath(w.path);
       var iw = 0, ih = 0;
       codec = await ui.instantiateImageCodecWithSize(
         buffer,
@@ -312,6 +313,7 @@ class WallpaperRenderer {
       return null;
     } finally {
       codec?.dispose();
+      buffer?.dispose();
     }
   }
 
@@ -435,11 +437,12 @@ class WallpaperRenderer {
       height: rows,
       pixelFormat: ui.PixelFormat.rgba8888,
     );
-    final codec = await descriptor.instantiateCodec();
+    ui.Codec? codec;
     try {
+      codec = await descriptor.instantiateCodec();
       return (await codec.getNextFrame()).image;
     } finally {
-      codec.dispose();
+      codec?.dispose();
       descriptor.dispose();
       buffer.dispose();
     }
