@@ -31,12 +31,20 @@
     <Resource Include="Assets/Icons/*.png" />
     <!-- Content 复制到输出目录：CurrencyIconRegistry 运行时枚举磁盘白名单用 -->
     <Content Include="Assets/currency/*.png" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 发布目录随附脚本：install_trust.ps1 供用户导入信任，sign-output.ps1 供复核/重签 -->
+    <Content Include="install_trust.ps1" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="sign-output.ps1" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <!-- 自动签名输出文件。缺少证书或 signtool 时默认警告并继续构建；
-       设置 OasxRequireSigning=true 后，缺少签名条件会使构建失败。 -->
+  <!-- 自动签名输出文件，签名脚本位于 windows/sign-output.ps1。缺少证书或 signtool 时默认警告并继续构建；
+       设置 OasxRequireSigning=true 后，缺少签名条件会使构建失败。
+       SignOutput 签 bin 下 Build 产物（本地运行）；SignPublish 签发布目录产物——publish 复制的是
+       obj 下 apphost，只签 Build 产物不能保证发布目录中的 oasx.exe 已签名，故两处都签。 -->
   <Target Name="SignOutput" AfterTargets="Build" Condition="Exists('$(TargetPath)')">
-    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -Command &quot;$ErrorActionPreference='Stop'; $target='$(TargetPath)'; $required='$(OasxRequireSigning)'; $subject='$(OasxSigningCertSubject)'; $signer=$subject -replace '^CN=',''; $kits=Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'; $tool=Get-ChildItem -Path $kits -Filter signtool.exe -File -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -match '\\x64$' } | Sort-Object FullName | Select-Object -Last 1; $cert=Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -like &quot;*$subject*&quot; } | Select-Object -First 1; if (-not $tool -or -not $cert) { $reason=if (-not $tool) { '未找到 Windows SDK signtool.exe' } else { &quot;未找到证书 $subject&quot; }; if ($required -eq 'true') { Write-Error &quot;无法签名：$reason&quot;; exit 1 }; Write-Warning &quot;输出文件未签名：$reason&quot;; exit 0 }; &amp; $tool.FullName sign /fd SHA256 /n $signer $target; exit $LASTEXITCODE&quot;" />
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\sign-output.ps1&quot; -TargetPath &quot;$(TargetPath)&quot; -Required &quot;$(OasxRequireSigning)&quot; -Subject &quot;$(OasxSigningCertSubject)&quot;" />
+  </Target>
+  <Target Name="SignPublish" AfterTargets="Publish" Condition="Exists('$(PublishDir)$(TargetFileName)')">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\sign-output.ps1&quot; -TargetPath &quot;$(PublishDir)$(TargetFileName)&quot; -Required &quot;$(OasxRequireSigning)&quot; -Subject &quot;$(OasxSigningCertSubject)&quot;" />
   </Target>
 
 </Project>

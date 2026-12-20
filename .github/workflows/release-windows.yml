@@ -5,9 +5,13 @@ on:
     tags:
       - "v*"
   workflow_dispatch: {}
+  pull_request:
 
 permissions:
   contents: read
+
+env:
+  ContinuousIntegrationBuild: "true"
 
 jobs:
   test-windows:
@@ -61,10 +65,12 @@ jobs:
       - name: Setup Gradle 8.13
         uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
+          # 以 android/gradle/wrapper/gradle-wrapper.properties 中的 wrapper 8.13 为准；setup-gradle 版本须与 wrapper 同步。
           gradle-version: "8.13"
 
       - name: Run Android unit tests and build debug APK
-        run: ./gradlew -p android testDebugUnitTest assembleDebug --no-daemon
+        working-directory: android
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
 
       - name: Run Android Java probe drivers
         run: |
@@ -83,11 +89,13 @@ jobs:
 
   build-windows:
     runs-on: windows-latest
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     needs: test-windows
     timeout-minutes: 30
     outputs:
       signing_status: ${{ steps.signing.outputs.signing_status }}
       signing_subject: ${{ steps.signing.outputs.signing_subject }}
+      signing_thumbprint: ${{ steps.signing.outputs.signing_thumbprint }}
 
     steps:
       - name: Check out repository
@@ -131,15 +139,18 @@ jobs:
             $subject = $signature.SignerCertificate.Subject
             "signing_status=signed" >> $env:GITHUB_OUTPUT
             "signing_subject=$subject" >> $env:GITHUB_OUTPUT
+            "signing_thumbprint=$($signature.SignerCertificate.Thumbprint)" >> $env:GITHUB_OUTPUT
             Write-Output "Windows executable is signed by $subject"
           } elseif ($signature.SignerCertificate -and $signature.Status -eq "NotTrusted") {
             $subject = $signature.SignerCertificate.Subject
             "signing_status=signed-untrusted" >> $env:GITHUB_OUTPUT
             "signing_subject=$subject" >> $env:GITHUB_OUTPUT
+            "signing_thumbprint=$($signature.SignerCertificate.Thumbprint)" >> $env:GITHUB_OUTPUT
             Write-Output "Windows executable is signed (untrusted chain) by $subject"
           } else {
             "signing_status=unsigned" >> $env:GITHUB_OUTPUT
             "signing_subject=" >> $env:GITHUB_OUTPUT
+            "signing_thumbprint=" >> $env:GITHUB_OUTPUT
             Write-Output "Windows executable is unsigned: $($signature.Status)"
           }
 
@@ -150,6 +161,12 @@ jobs:
         run: |
           $dir = "windows/bin/Release/net8.0-windows/win-x64/publish"
           Get-ChildItem $dir -Filter *.log -ErrorAction SilentlyContinue | Remove-Item -Force
+          $signature = Get-AuthenticodeSignature (Join-Path $dir "oasx.exe")
+          if ($signature.SignerCertificate) {
+            Export-Certificate -Cert $signature.SignerCertificate -FilePath (Join-Path $dir "oasx-dev.cer") -Type CERT | Out-Null
+          } else {
+            Write-Warning "oasx.exe 未签名，跳过证书导出。"
+          }
           $zip = "OASX-Win-$env:VERSION.zip"
           Compress-Archive -Path "$dir/*" -DestinationPath $zip -Force
           Get-Item $zip | Select-Object Name, @{n='SizeMB';e={[math]::Round($_.Length/1MB,1)}}
@@ -163,6 +180,7 @@ jobs:
 
   build-android:
     runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     needs: test-android
     timeout-minutes: 30
 
@@ -179,6 +197,7 @@ jobs:
       - name: Setup Gradle 8.13
         uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
+          # 以 android/gradle/wrapper/gradle-wrapper.properties 中的 wrapper 8.13 为准；setup-gradle 版本须与 wrapper 同步。
           gradle-version: "8.13"
 
       - name: Resolve version
@@ -201,7 +220,8 @@ jobs:
       - name: Build debug APK
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: ./gradlew -p android assembleDebug --no-daemon -PoasxVersionName="$VERSION" -PoasxVersionCode="$GITHUB_RUN_NUMBER"
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon -PoasxVersionName="$VERSION" -PoasxVersionCode="$GITHUB_RUN_NUMBER"
 
       - name: Name debug APK
         env:
@@ -222,6 +242,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
 
     steps:
       - name: Download Windows artifact
@@ -242,6 +264,7 @@ jobs:
           TAG: ${{ github.ref_name }}
           SIGNING_STATUS: ${{ needs.build-windows.outputs.signing_status }}
           SIGNING_SUBJECT: ${{ needs.build-windows.outputs.signing_subject }}
+          SIGNING_THUMBPRINT: ${{ needs.build-windows.outputs.signing_thumbprint }}
         shell: bash
         run: |
           mapfile -t files < <(find release/windows release/android -type f)
@@ -254,12 +277,12 @@ jobs:
           body_file="$(mktemp)"
           notes_file="$(mktemp)"
           gh release view "$TAG" --json body -q .body > "$body_file"
-          python3 - "$body_file" "$notes_file" "$SIGNING_STATUS" "$SIGNING_SUBJECT" <<'PY'
+          python3 - "$body_file" "$notes_file" "$SIGNING_STATUS" "$SIGNING_SUBJECT" "$SIGNING_THUMBPRINT" <<'PY'
           import pathlib
           import re
           import sys
 
-          body_path, notes_path, signing_status, signing_subject = sys.argv[1:]
+          body_path, notes_path, signing_status, signing_subject, thumbprint = sys.argv[1:]
           body = pathlib.Path(body_path).read_text()
           body = re.sub(
               r"(?s)<!-- oasx-signing-status -->.*?<!-- /oasx-signing-status -->\s*",
@@ -267,19 +290,25 @@ jobs:
               body,
           ).rstrip()
           if signing_status == "signed":
-              windows = f"Windows：已签名，签名主体为 {signing_subject}。"
+              windows = f"Windows：已签名，签名主体为 {signing_subject}。运行 install_trust.ps1 时使用 -ExpectedThumbprint {thumbprint or '见 zip 内 oasx-dev.cer 指纹'}。"
           elif signing_status == "signed-untrusted":
               windows = (
                   f"Windows：已签名（自签名证书，签名主体为 {signing_subject}）；"
-                  "未导入信任的机器上仍可能出现 SmartScreen 提示，可运行 install_trust.ps1 导入信任。"
+                  f"未导入信任的机器上仍可能出现 SmartScreen 提示，可运行 install_trust.ps1 -ExpectedThumbprint {thumbprint or '见 zip 内 oasx-dev.cer 指纹'} 导入信任。"
               )
           else:
               windows = "Windows：本版本 Windows 产物未签名，首次运行可能出现 SmartScreen 提示。"
+          zip_contents = (
+              "- Windows zip 内含 oasx.exe、install_trust.ps1、sign-output.ps1 与 oasx-dev.cer（已签名版本）。"
+              if signing_status in ("signed", "signed-untrusted")
+              else "- Windows zip 内含 oasx.exe、install_trust.ps1 与 sign-output.ps1；未签名版本不含 oasx-dev.cer。"
+          )
           signing = (
               "<!-- oasx-signing-status -->\n"
               "### 签名状态\n\n"
               f"- {windows}\n"
               "- Android：APK 为 debug 签名，非正式发布签名。\n"
+              f"{zip_contents}\n"
               "<!-- /oasx-signing-status -->"
           )
           pathlib.Path(notes_path).write_text(
