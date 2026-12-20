@@ -72,6 +72,7 @@ internal static class Program
             try
             {
                 await AccountTests.Run();
+                await AccountNullSafetyTests.Run();
                 await ResourceTests.Run();
                 await FollowerTests.Run();
                 await MergeStatsTests.Run();
@@ -82,6 +83,9 @@ internal static class Program
                 await RedirectTests.Run();
                 await ErrorImageTests.Run();
                 await ErrorCleanupTests.Run();
+                await WeeklyCrossWeekTests.Run();
+                await ErrorRaceTests.Run();
+                await UpdateCheckerTests.Run();
                 await SecurityAndLifecycleTests.Run();
                 Console.WriteLine($"通过 {_checks} 个断言，证据目录：{Output}");
             }
