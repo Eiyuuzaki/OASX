@@ -92,6 +92,27 @@ void main() {
     expect((await blobs.list('')).map((entry) => entry.path), ['themes/a.txt']);
   });
 
+  test('ADS 与保留名 Blob 路径时恢复不改变原状态', () async {
+    await blobs.writeAtomic('themes/a.txt', Uint8List.fromList([9]));
+    for (final badPath in ['themes/foo:stream', 'themes/con.txt']) {
+      final archive = Archive()
+        ..addFile(
+          ArchiveFile.string('manifest.json', '{"format":1,"schemaVersion":1}'),
+        )
+        ..addFile(
+          ArchiveFile.string('structured.json', '{"version":1,"kv":[]}'),
+        )
+        ..addFile(ArchiveFile.bytes('blobs/$badPath', [2]));
+      await expectLater(
+        backup.restore(Uint8List.fromList(ZipEncoder().encode(archive))),
+        throwsArgumentError,
+        reason: badPath,
+      );
+    }
+    expect(await blobs.read('themes/a.txt'), [9]);
+    expect((await blobs.list('')).map((entry) => entry.path), ['themes/a.txt']);
+  });
+
   test('Blob 中途写失败时回滚已写内容与结构化数据', () async {
     await store.write('ui.theme_mode', '"light"', domain: 'ui');
     await blobs.writeAtomic('themes/a.txt', Uint8List.fromList([9]));

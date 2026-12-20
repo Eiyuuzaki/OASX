@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
+import 'package:oasx/store/blob_store/blob_path_segment.dart';
 import 'package:oasx/store/blob_store/blob_store.dart';
 import 'package:oasx/store/structured_store/structured_store.dart';
 
@@ -211,13 +212,8 @@ final class BackupService {
   }
 
   void _validateBlobPath(String path) {
-    // 与 BlobStore 分段规则保持一致，见 docs/openspec/changes/storage-architecture/design.md「BlobStore」。
     for (final segment in path.split('/')) {
-      if (segment.isEmpty ||
-          segment == '.' ||
-          segment == '..' ||
-          segment.contains(r'\') ||
-          RegExp(r'^[A-Za-z]:').hasMatch(segment)) {
+      if (!isValidBlobPathSegment(segment)) {
         throw ArgumentError.value(path, 'path', '非法 Blob 路径');
       }
     }

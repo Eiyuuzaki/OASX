@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:oasx/store/blob_store/blob_path_segment.dart';
 import 'package:oasx/store/blob_store/blob_store.dart';
 import 'package:oasx/store/common/storage_paths.dart';
 import 'package:path/path.dart' as path;
@@ -153,14 +154,7 @@ final class IoBlobStore implements BlobStore {
   List<String> _segments(String blobPath) {
     if (blobPath.isEmpty) return const [];
     final segments = blobPath.split('/');
-    if (segments.any(
-      (segment) =>
-          segment.isEmpty ||
-          segment == '..' ||
-          segment == '.' ||
-          segment.contains(r'\') ||
-          RegExp(r'^[A-Za-z]:').hasMatch(segment),
-    )) {
+    if (segments.any((segment) => !isValidBlobPathSegment(segment))) {
       throw ArgumentError.value(blobPath, 'path', '不合法的 Blob 路径');
     }
     return segments;

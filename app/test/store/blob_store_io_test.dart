@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:oasx/store/blob_store/blob_path_segment.dart';
 import 'package:oasx/store/blob_store/blob_store.dart';
 import 'package:oasx/store/blob_store/blob_store_io.dart';
 
@@ -78,6 +79,40 @@ void main() {
       );
       await expectLater(blobs.read(path), throwsArgumentError);
       expect(_names(root), isEmpty);
+    }
+  });
+
+  test('拒绝 ADS、保留名与尾部点空格路径', () async {
+    for (final path in [
+      'themes/foo:stream',
+      'a:b:c',
+      'con',
+      'themes/con.txt',
+      'PRN.log',
+      'aux',
+      'nul.dat',
+      r'CLOCK$',
+      'COM1',
+      'com0.txt',
+      'lpt9.log',
+      'name.',
+      'themes/name ',
+    ]) {
+      await expectLater(
+        blobs.writeAtomic(path, Uint8List(1)),
+        throwsArgumentError,
+        reason: path,
+      );
+      expect(_names(root), isEmpty, reason: path);
+    }
+  });
+
+  test('分段规则不误伤普通名称', () {
+    for (final segment in ['a.b', 'com10', 'auxiliary', 'a b', '.hidden']) {
+      expect(isValidBlobPathSegment(segment), isTrue, reason: segment);
+    }
+    for (final segment in ['', '.', '..', r'a\b', 'foo:stream']) {
+      expect(isValidBlobPathSegment(segment), isFalse, reason: segment);
     }
   });
 

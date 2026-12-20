@@ -3,6 +3,7 @@ import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
 
+import 'package:oasx/store/blob_store/blob_path_segment.dart';
 import 'package:oasx/store/blob_store/blob_store.dart';
 import 'package:web/web.dart' as web;
 
@@ -112,14 +113,7 @@ Future<void> _moveDirectory(
 /// 分段校验：只收相对路径，拒绝跳出存储根。
 List<String> _segments(String blobPath) {
   final segments = blobPath.split('/');
-  if (segments.any(
-    (segment) =>
-        segment.isEmpty ||
-        segment == '..' ||
-        segment == '.' ||
-        segment.contains(r'\') ||
-        RegExp(r'^[A-Za-z]:').hasMatch(segment),
-  )) {
+  if (segments.any((segment) => !isValidBlobPathSegment(segment))) {
     throw ArgumentError.value(blobPath, 'path', '不合法的 Blob 路径');
   }
   return segments;
