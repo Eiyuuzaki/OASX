@@ -126,6 +126,10 @@ public partial class ActivityPage : UserControl
     private string _weeklyWeek = "";
     private string _weeklyScope = "";
 
+    /// <summary>最近一次成功抓取 board 的周标识：本会话首次进入
+    /// 新周时强制绕过后端 30 秒缓存（旧周缓存数据不得标成新周）。</summary>
+    private string _lastBoardWeek = "";
+
     /// <summary>周常存储按账号作用域隔离：手动标记与完成状态属于当前账号，
     /// 账号切换后不串扰；未选账号时用旧的全局键。</summary>
     private static string WeeklyStorageKey()
@@ -417,11 +421,11 @@ public partial class ActivityPage : UserControl
     /// <summary>正在应用自动判定（此时不算用户手动操作）。</summary>
     private bool _applyingSignals;
 
-    /// <summary>清单所属周与当前周不一致时先重载本周清单。
-    /// 返回 false 表示刚发生换周重载——调用方应丢弃基于旧周清单的本次修改。</summary>
+    /// <summary>清单所属周或账号作用域与当前不一致时先重载。
+    /// 返回 false 表示刚发生重载——调用方应丢弃基于旧清单的本次修改。</summary>
     private bool EnsureWeeklyCurrent()
     {
-        if (_weeklyWeek == CurrentWeekKey())
+        if (_weeklyWeek == CurrentWeekKey() && _weeklyScope == WeeklyStorageKey())
         {
             return true;
         }
@@ -439,9 +443,13 @@ public partial class ActivityPage : UserControl
 
         try
         {
-            OasSettings.Set(WeeklyStorageKey(), JsonSerializer.Serialize(new
+            // 写入键与周标识都用内存清单所属的 _weeklyScope/_weeklyWeek：
+            // 调用时重算 WeeklyStorageKey() 在账号刚切换、清单未重载
+            // 时会把旧账号清单写进新账号键。EnsureWeeklyCurrent 已
+            // 保证 scope 变化时先重载并返回 false（上方直接返回）。
+            OasSettings.Set(_weeklyScope, JsonSerializer.Serialize(new
             {
-                week = CurrentWeekKey(),
+                week = _weeklyWeek,
                 done = _weekly.Where(x => x.Done).Select(x => x.Id).ToArray(),
                 manual = _manualIds.ToArray(),
             }));
@@ -831,8 +839,12 @@ public partial class ActivityPage : UserControl
         try
         {
             // board 周标识在请求发出前捕获：响应跨越周界时信号按旧周丢弃。
+            // 本会话首次进入该周时强制 force 绕过后端 30 秒缓存——
+            // 请求在周界后发出仍可能命中周界前缓存的旧周数据，
+            // 按请求时刻标新周会把旧周信号误应用到新周清单。
             var boardWeek = CurrentWeekKey();
-            var board = await OasActivityApi.GetBoardAsync(entry.Config, force);
+            var board = await OasActivityApi.GetBoardAsync(entry.Config,
+                force || _lastBoardWeek != boardWeek);
             if (generation != _loadGen || !ReferenceEquals(ctx.Current, entry))
             {
                 return;
@@ -851,6 +863,7 @@ public partial class ActivityPage : UserControl
             }
 
             _lastBoard = board;
+            _lastBoardWeek = boardWeek;
             _lastBoardConfig = entry.Config;
             _lastHasTasks = (board.Daily?.Count ?? 0) > 0;
             UpdateLiveRoleBanner(board.LiveRole);
