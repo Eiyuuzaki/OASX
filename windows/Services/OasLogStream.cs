@@ -33,8 +33,11 @@ public sealed class OasLogStream : IAsyncDisposable
     public bool IsRunning { get; private set; }
 
     /// <summary>启动流订阅；内部自动重连（指数退避上限 5s）。
-    /// 返回本次连接代次，订阅方据此过滤旧连接迟到事件。</summary>
-    public long Start(string script)
+    /// 代次在锁内确定后、后台任务启动前，于调用方线程同步调用
+    /// onStarted：订阅方在回调中就绪代次字段，任何事件派发前
+    /// 字段已设置，不丢首批事件。返回本次连接代次，订阅方据此
+    /// 过滤旧连接迟到事件。</summary>
+    public long Start(string script, Action<long>? onStarted = null)
     {
         Stop();
         CancellationTokenSource cts;
@@ -46,6 +49,9 @@ public sealed class OasLogStream : IAsyncDisposable
             generation = ++_generation;
             IsRunning = true;
         }
+        // 锁外同步回调：后台任务尚未启动，无事件可派发；
+        // 回调只应就绪订阅方字段，不得重入 Start/Stop。
+        onStarted?.Invoke(generation);
         _ = Task.Run(async () =>
         {
             try

@@ -70,8 +70,9 @@ public partial class LogPage : UserControl
     /// <summary>全量行缓存（筛选切换时重建 _lines，不丢数据）。</summary>
     private readonly List<LogRow> _allRows = [];
     private int _historyGen;
-    /// <summary>当前流连接代次（OasLogStream.Start 返回值）；
-    /// 旧连接迟到事件按此过滤，卸载时置 0 全丢。</summary>
+    /// <summary>当前流连接代次（OasLogStream.Start 的 onStarted 回调写入）；
+    /// 旧连接迟到事件按此过滤，卸载时置 0 全丢。UI 线程写、SSE
+    /// 线程池读，全部读写须走 Volatile。</summary>
     private long _streamConnectionId;
     private Action<long, string[]>? _linesHandler;
     private Action<long, string>? _statusHandler;
@@ -103,11 +104,11 @@ public partial class LogPage : UserControl
         {
             // 连接代次门：旧连接迟到状态不回写新连接的状态文本；
             // _historyGen 门再挡切脚本后排队中的回调。
-            if (connectionId != _streamConnectionId) return;
+            if (connectionId != Volatile.Read(ref _streamConnectionId)) return;
             var gen = _historyGen;
             Dispatcher.BeginInvoke(() =>
             {
-                if (gen == _historyGen && connectionId == _streamConnectionId) SetStatus(s);
+                if (gen == _historyGen && connectionId == Volatile.Read(ref _streamConnectionId)) SetStatus(s);
             });
         };
         _stream.StatusChanged += _statusHandler;
@@ -144,7 +145,7 @@ public partial class LogPage : UserControl
             _statusHandler = null;
         }
         _historyGen++;
-        _streamConnectionId = 0;
+        Volatile.Write(ref _streamConnectionId, 0);
         _stream.Stop();
     }
 
@@ -200,7 +201,7 @@ public partial class LogPage : UserControl
         if (ScriptSelector.SelectedItem is not string script) return;
         var gen = ++_historyGen;
         _stream.Stop();
-        _streamConnectionId = 0;
+        Volatile.Write(ref _streamConnectionId, 0);
         if (_linesHandler is not null)
         {
             _stream.LinesReceived -= _linesHandler;
@@ -234,10 +235,12 @@ public partial class LogPage : UserControl
         if (gen != _historyGen) return;
         _linesHandler = (connectionId, lines) =>
         {
-            if (connectionId == _streamConnectionId) OnLinesReceived(lines, gen);
+            if (connectionId == Volatile.Read(ref _streamConnectionId)) OnLinesReceived(lines, gen);
         };
         _stream.LinesReceived += _linesHandler;
-        _streamConnectionId = _stream.Start(script);
+        // 代次经 onStarted 在后台任务启动前同步写入：首批事件
+        // 派发时字段已就绪，不再被旧值 0 误丢。
+        _stream.Start(script, id => Volatile.Write(ref _streamConnectionId, id));
         await RefreshStateAsync(script, gen);
         if (gen == _historyGen) ScrollToEnd();
     }

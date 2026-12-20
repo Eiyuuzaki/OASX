@@ -43,6 +43,7 @@ internal static class RedirectTests
             await Probe(first, second, 200);
             await NormalRequests(first);
             await SwitchBackend(first, second);
+            await LogStreamGenerationAssignedBeforeFirstEvent(first);
         }
         finally
         {
@@ -103,6 +104,38 @@ internal static class RedirectTests
         request.Redirect(status, second.Http);
         var message = await error.Task.WaitAsync(Limit);
         Check(message.Contains(status.ToString()) && !second.Pending, $"{route} SSE {status} 拒绝跳转且第二端口无连接");
+    }
+
+    /// <summary>代次竞态回归（MF2）：Start 的 onStarted 须在返回前同步
+    /// 确定代次，订阅方字段在首批事件派发前已就绪——旧写法
+    /// `_field = stream.Start(...)` 会被 Task.Run 抢先派发而误丢首批。</summary>
+    private static async Task LogStreamGenerationAssignedBeforeFirstEvent(LoopbackServer server)
+    {
+        Select(server);
+        SaveToken(server, Token);
+        await using var logs = new OasLogStream();
+        long field = 0;
+        var syncFired = false;
+        var dropped = 0;
+        var received = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        logs.LinesReceived += (id, lines) =>
+        {
+            if (System.Threading.Volatile.Read(ref field) == id) received.TrySetResult(lines);
+            else System.Threading.Interlocked.Increment(ref dropped);
+        };
+        var gen = logs.Start("oas1", id =>
+        {
+            System.Threading.Volatile.Write(ref field, id);
+            syncFired = true;
+        });
+        Check(syncFired && System.Threading.Volatile.Read(ref field) == gen,
+            "onStarted 在 Start 返回前同步确定代次（事件派发前字段已就绪）");
+        using var request = await server.NextAsync();
+        Check(request.Line.StartsWith("GET /logs/oas1/stream"), "日志流请求已发出");
+        request.Json("event: lines\ndata: {\"lines\":[\"首批日志\"]}\n\n");
+        var lines = await received.Task.WaitAsync(Limit);
+        Check(lines.SequenceEqual(["首批日志"]) && System.Threading.Volatile.Read(ref dropped) == 0,
+            "Start 后立即派发的首批日志不被代次门误丢");
     }
 
     private static async Task WebSocketRedirect(LoopbackServer first, LoopbackServer second, int status)
