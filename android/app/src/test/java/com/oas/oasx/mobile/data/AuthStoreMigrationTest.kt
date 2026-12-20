@@ -120,6 +120,74 @@ class AuthStoreMigrationTest {
         assertFalse(fake.contains(oldKey))
     }
 
+    @Test
+    fun multiSpellingLegacySlotsDoNotResurrectAfterClear() {
+        val upper = "HTTP://MyHost:1"
+        val lower = "http://MyHost:1"
+        val upperKey = legacyKey("auth.token.", upper)
+        val lowerKey = legacyKey("auth.token.", lower)
+        fake.edit()
+            .putString(upperKey, AuthCrypto.encrypt(key, "upper-token", legacyCanonical(upper)))
+            .putString(lowerKey, AuthCrypto.encrypt(key, "lower-token", legacyCanonical(lower)))
+            .commit()
+
+        AuthStore.clearToken(lower)
+
+        assertNull(AuthStore.tokenFor(upper))
+        assertFalse(fake.contains(upperKey))
+        AuthStore.saveToken(lower, "new-token")
+        assertEquals("new-token", AuthStore.tokenFor(upper))
+    }
+
+    @Test
+    fun damagedNewKeyFallsBackToLegacyInOneRead() {
+        val baseUrl = "HTTP://MyHost:1"
+        val newKey = newKey("auth.token.", baseUrl)
+        val oldKey = legacyKey("auth.token.", baseUrl)
+        fake.edit()
+            .putString(newKey, "not-valid-base64%%%")
+            .putString(oldKey, AuthCrypto.encrypt(key, "legacy-token", legacyCanonical(baseUrl)))
+            .commit()
+
+        assertEquals("legacy-token", AuthStore.tokenFor(baseUrl))
+        assertTrue(fake.contains(newKey))
+        assertFalse(fake.contains(oldKey))
+    }
+
+    @Test
+    fun migrationCommitFailureRetainsLegacyAndRetries() {
+        val baseUrl = "HTTP://MyHost:1"
+        val oldKey = legacyKey("auth.token.", baseUrl)
+        val migratedKey = newKey("auth.token.", baseUrl)
+        fake.edit()
+            .putString(oldKey, AuthCrypto.encrypt(key, "legacy-token", legacyCanonical(baseUrl)))
+            .commit()
+
+        fake.failCommits = true
+        assertEquals("legacy-token", AuthStore.tokenFor(baseUrl))
+        assertTrue(fake.contains(oldKey))
+        assertFalse(fake.contains(migratedKey))
+
+        fake.failCommits = false
+        assertEquals("legacy-token", AuthStore.tokenFor(baseUrl))
+        assertFalse(fake.contains(oldKey))
+        assertTrue(fake.contains(migratedKey))
+    }
+
+    @Test
+    fun commitPendingMigratesLegacyPending() {
+        val baseUrl = "http://MyHost:1"
+        val oldKey = legacyKey("auth.rotation.", baseUrl)
+        fake.edit()
+            .putString(oldKey, AuthCrypto.encrypt(key, "cand", legacyCanonical(baseUrl)))
+            .commit()
+
+        AuthStore.commitPending(baseUrl, "cand")
+
+        assertEquals("cand", AuthStore.tokenFor(baseUrl))
+        assertNull(AuthStore.pendingToken(baseUrl))
+    }
+
     private fun legacyCanonical(baseUrl: String): String =
         baseUrl.trim().trimEnd('/')
 
@@ -135,6 +203,7 @@ class AuthStoreMigrationTest {
 
     private class FakeSharedPreferences : SharedPreferences {
         private val values = mutableMapOf<String, Any?>()
+        var failCommits: Boolean = false
 
         override fun getAll(): Map<String, *> = values.toMap()
 
@@ -200,6 +269,8 @@ class AuthStoreMigrationTest {
             }
 
             override fun commit(): Boolean {
+                // 写失败时不应用任何更新；apply() 仍调用 commit()，同样模拟不落盘。
+                if (failCommits) return false
                 if (clearAll) values.clear()
                 removals.forEach(values::remove)
                 updates.forEach { (k, v) ->

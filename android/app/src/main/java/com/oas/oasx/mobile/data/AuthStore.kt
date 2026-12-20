@@ -15,6 +15,9 @@ object AuthStore {
     private const val TokenPrefix = "auth.token."
     private const val PendingPrefix = "auth.rotation."
     private const val RepairPrefix = "auth.repair."
+    private const val TokenTombstonePrefix = "auth.tombstone.token."
+    private const val PendingTombstonePrefix = "auth.tombstone.rotation."
+    private const val RepairTombstonePrefix = "auth.tombstone.repair."
     private val lock = Any()
 
     /// 测试注入点：JVM 单元测试无 Android Context，经此注入假
@@ -57,18 +60,23 @@ object AuthStore {
         val prefs = prefs()
         val newKey = prefix + sha256(canonical)
         prefs.getString(newKey, null)?.let { encoded ->
-            return try {
-                AuthCrypto.decrypt(masterKey(), encoded, canonical)
+            try {
+                return AuthCrypto.decrypt(masterKey(), encoded, canonical)
             } catch (e: java.security.GeneralSecurityException) {
                 prefs.edit().remove(newKey).apply()
-                null
+                // 新键损坏时继续检查 tombstone 并回退旧键，本次读取内完成迁移。
             } catch (e: java.security.ProviderException) {
                 prefs.edit().remove(newKey).apply()
-                null
+                // 新键损坏时继续检查 tombstone 并回退旧键，本次读取内完成迁移。
             }
         }
         val legacyCanonical = legacyCanonicalBase(baseUrl)
         val oldKey = prefix + sha256(legacyCanonical)
+        // 清除后写入的 tombstone 阻止其他旧拼写遗留键复活；重新配对或写入会清除标记。
+        if (prefs.contains(tombstoneKey(prefix, canonical))) {
+            if (oldKey != newKey) prefs.edit().remove(oldKey).apply()
+            return null
+        }
         if (oldKey == newKey) return null
         val oldEncoded = prefs.getString(oldKey, null) ?: return null
         val plaintext = try {
@@ -97,11 +105,15 @@ object AuthStore {
         val encoded = AuthCrypto.encrypt(masterKey(), token, canonical)
         // 重新配对成功即解除「需重新配对」终态标志，并清掉旧候选，
         // 避免孤儿 pending 被后续轮换误恢复；旧键一并删除防复活。
+        // 重新写入同时清除 tombstone，避免新凭据被旧的清除标记遮蔽。
         check(
             prefs().edit().putString(tokenKey(canonical), encoded)
                 .remove(repairKey(canonical)).remove(pendingKey(canonical))
                 .remove(legacyTokenKey(baseUrl)).remove(legacyPendingKey(baseUrl))
-                .remove(legacyRepairKey(baseUrl)).commit()
+                .remove(legacyRepairKey(baseUrl))
+                .remove(tombstoneKey(TokenPrefix, canonical))
+                .remove(tombstoneKey(PendingPrefix, canonical))
+                .remove(tombstoneKey(RepairPrefix, canonical)).commit()
         ) { "配对凭据保存失败" }
     }
 
@@ -114,6 +126,10 @@ object AuthStore {
         // 旧键迁移：新键不存在而旧键存在时搬运并删旧键（防旧值
         // 在后续写入/清除后重新生效）；迁移写失败仍返回旧值。
         val oldKey = legacyRepairKey(baseUrl)
+        if (prefs.contains(tombstoneKey(RepairPrefix, canonicalBase(baseUrl)))) {
+            if (oldKey != newKey) prefs.edit().remove(oldKey).apply()
+            return@synchronized false
+        }
         if (oldKey == newKey || !prefs.contains(oldKey)) return@synchronized false
         val value = prefs.getBoolean(oldKey, false)
         prefs.edit().putBoolean(newKey, value).remove(oldKey).commit()
@@ -121,9 +137,11 @@ object AuthStore {
     }
 
     fun setNeedsRepair(baseUrl: String, value: Boolean) = synchronized(lock) {
+        val canonical = canonicalBase(baseUrl)
         check(
-            prefs().edit().putBoolean(repairKey(baseUrl), value)
-                .remove(legacyRepairKey(baseUrl)).commit()
+            prefs().edit().putBoolean(repairKey(canonical), value)
+                .remove(legacyRepairKey(baseUrl))
+                .remove(tombstoneKey(RepairPrefix, canonical)).commit()
         ) {
             "重新配对标志保存失败"
         }
@@ -140,7 +158,8 @@ object AuthStore {
         val encoded = AuthCrypto.encrypt(masterKey(), token, canonical)
         check(
             prefs().edit().putString(pendingKey(canonical), encoded)
-                .remove(legacyPendingKey(baseUrl)).commit()
+                .remove(legacyPendingKey(baseUrl))
+                .remove(tombstoneKey(PendingPrefix, canonical)).commit()
         ) { "候选凭据保存失败" }
     }
 
@@ -158,15 +177,19 @@ object AuthStore {
         val encoded = checkNotNull(prefs.getString(pending, null))
         check(
             prefs.edit().putString(tokenKey(canonical), encoded).remove(pending)
-                .remove(legacyTokenKey(baseUrl)).remove(legacyPendingKey(baseUrl)).commit()
+                .remove(legacyTokenKey(baseUrl)).remove(legacyPendingKey(baseUrl))
+                .remove(tombstoneKey(TokenPrefix, canonical))
+                .remove(tombstoneKey(PendingPrefix, canonical)).commit()
         ) {
             "轮换凭据保存失败"
         }
     }
 
     fun clearPending(baseUrl: String) = synchronized(lock) {
+        val canonical = canonicalBase(baseUrl)
         check(
-            prefs().edit().remove(pendingKey(baseUrl))
+            prefs().edit().putBoolean(tombstoneKey(PendingPrefix, canonical), true)
+                .remove(pendingKey(canonical))
                 .remove(legacyPendingKey(baseUrl)).commit()
         ) { "候选凭据清除失败" }
     }
@@ -174,8 +197,13 @@ object AuthStore {
     fun clearToken(baseUrl: String) = synchronized(lock) {
         val canonical = canonicalBase(baseUrl)
         // 新旧键全删：只删新键时旧键回退读取会复活已撤销凭据。
+        // tombstone 使其他旧拼写遗留键也不能复活；重新配对/写入会清除标记。
         check(
-            prefs().edit().remove(tokenKey(canonical)).remove(pendingKey(canonical))
+            prefs().edit()
+                .putBoolean(tombstoneKey(TokenPrefix, canonical), true)
+                .putBoolean(tombstoneKey(PendingPrefix, canonical), true)
+                .putBoolean(tombstoneKey(RepairPrefix, canonical), true)
+                .remove(tokenKey(canonical)).remove(pendingKey(canonical))
                 .remove(repairKey(canonical))
                 .remove(legacyTokenKey(baseUrl)).remove(legacyPendingKey(baseUrl))
                 .remove(legacyRepairKey(baseUrl)).commit()
@@ -183,6 +211,14 @@ object AuthStore {
             "配对凭据清除失败"
         }
     }
+
+    private fun tombstoneKey(prefix: String, canonical: String): String =
+        when (prefix) {
+            TokenPrefix -> TokenTombstonePrefix + sha256(canonical)
+            PendingPrefix -> PendingTombstonePrefix + sha256(canonical)
+            RepairPrefix -> RepairTombstonePrefix + sha256(canonical)
+            else -> throw IllegalArgumentException("未知凭据前缀")
+        }
 
     private fun repairKey(baseUrl: String): String = RepairPrefix + sha256(canonicalBase(baseUrl))
 
