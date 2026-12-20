@@ -21,6 +21,10 @@ namespace OASX.Services;
 public sealed class SchedulerFollower : IDisposable
 {
     private readonly object _gate = new();
+
+    /// <summary>仅供回归测试在 OnState 两段锁之间注入 Rebind，
+    /// 验证过期冲突不回推；生产恒为 null。</summary>
+    private static Action? OnStateBetweenSegmentsForTest;
     private Dictionary<string, OasScriptSocket> _sockets = [];
     private List<string> _bindOrder = [];
     private readonly HashSet<string> _running = [];
@@ -191,15 +195,24 @@ public sealed class SchedulerFollower : IDisposable
             _conflicts = conflicts;
         }
         Log($"OnState {config} state={state.State} serial={state.Serial ?? "?"} isRunning={isRunning}");
+        OnStateBetweenSegmentsForTest?.Invoke();
         ComputeActive();
         bool forward;
+        bool notifyConflict;
+        IReadOnlyList<string> currentConflicts;
         lock (_gate)
         {
-            forward = _sockets.TryGetValue(config, out var current)
-                && ReferenceEquals(current, sender) && _active == config;
+            var stillCurrent = _sockets.TryGetValue(config, out var current)
+                && ReferenceEquals(current, sender);
+            forward = stillCurrent && _active == config;
+            currentConflicts = _conflicts;
+            // 第二段锁复验：Rebind 已在间隙清空冲突并发出清空通知时，
+            // 本次捕获的过期 conflicts 不得再推给订阅方；状态未被
+            // 改动（仍与捕获值相等）才按当前快照通知。
+            notifyConflict = stillCurrent && changed && _conflicts.SequenceEqual(conflicts);
         }
         if (forward) StateReceived?.Invoke(config, state.State);
-        if (changed) ConflictChanged?.Invoke(conflicts);
+        if (notifyConflict) ConflictChanged?.Invoke(currentConflicts);
     }
 
     private IReadOnlyList<string> ComputeConflictsLocked() =>

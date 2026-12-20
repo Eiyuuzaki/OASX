@@ -13,6 +13,7 @@ internal static class FollowerTests
         {
             RunningFollowAndSticky(follower);
             ConflictDoesNotOscillateOnDispatch();
+            RebindBetweenOnStateSegmentsDoesNotRepushStaleConflicts();
             await RebindResetsRunningKeepsSticky(follower);
             UnbindClearsAll(follower);
             OnStateSingleLockSourceGuard();
@@ -103,7 +104,50 @@ internal static class FollowerTests
         Check(true, "Dispose 幂等");
     }
 
-    /// <summary>驱动某 config 的状态回调（绕过真实 WS——FakeBackend 无端点）。
+    /// <summary>Rebind 落在 OnState 两段锁之间：第一段捕获的过期冲突
+    /// 不得在 Rebind 的清空通知之后再推给订阅方（S1 竞态回归）。</summary>
+    private static void RebindBetweenOnStateSegmentsDoesNotRepushStaleConflicts()
+    {
+        var follower = new SchedulerFollower();
+        var history = new List<string>();
+        try
+        {
+            follower.Rebind(["oas1", "御灵"], canonical: "oas1");
+            follower.ConflictChanged += c => history.Add(string.Join(",", c));
+            FeedState(follower, "oas1", "running", "127.0.0.1:16384");
+            FeedState(follower, "御灵", "running", "127.0.0.1:16384");
+            Check(history.Count(x => x == "oas1,御灵") == 1, "初始冲突只通知一次");
+
+            var field = typeof(SchedulerFollower).GetField(
+                "OnStateBetweenSegmentsForTest",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            Check(field is not null, "未找到 OnState 两段锁测试接缝");
+            field!.SetValue(null, (Action)(() =>
+            {
+                field.SetValue(null, null);
+                follower.Rebind(["契灵"], canonical: "契灵");
+            }));
+
+            // oas1 停止：第一段锁算出冲突解除（changed），接缝处
+            // Rebind 清空并发清空通知；第二段锁复验 sender 已非
+            // 当前 socket，不得再推任何冲突事件。
+            FeedState(follower, "oas1", "stopped", "127.0.0.1:16384");
+            Check(history.Count(x => x == "oas1,御灵") == 1, "过期冲突不得再次通知");
+            Check(history.Count > 0 && history[^1] == "", "Rebind 应通知冲突已清空");
+            var lastEmpty = history.LastIndexOf("");
+            Check(!history.Skip(lastEmpty + 1).Contains("oas1,御灵"), "清空后不得回推旧冲突");
+        }
+        finally
+        {
+            typeof(SchedulerFollower).GetField(
+                "OnStateBetweenSegmentsForTest",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                ?.SetValue(null, null);
+            follower.Dispose();
+        }
+    }
+
+    /// <summary>驱动某 config 的状态回调（绕过真实 WS——FakeBackend 无端点）。</summary>
     /// 直接驱动真实 OasScriptSocket.Dispatch(json)，与生产路径一致。</summary>
     private static void FeedState(SchedulerFollower follower, string config, string state, string? serial = null)
     {
