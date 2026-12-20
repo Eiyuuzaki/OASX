@@ -173,7 +173,6 @@ public final class BackendProbe {
                 }
                 @Override public void clearPending(String base) { pending.remove(base); }
                 @Override public String currentToken(String base) { return tokens.get(base); }
-                @Override public void replaceToken(String base, String token) { tokens.put(base, token); }
                 @Override public String clientId() { return "stable-client-id"; }
             };
             // provider 按 origin 精确返回；跨源请求拿不到 token 才是被测语义。

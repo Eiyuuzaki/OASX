@@ -5,12 +5,15 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -39,6 +42,71 @@ class StreamLifecycleTest {
         val reader = getInputStream().bufferedReader()
         assertEquals("GET $path HTTP/1.1", reader.readLine())
         while (!checkNotNull(reader.readLine()).isEmpty()) continue
+    }
+
+    // 显式凭据核验必须带显式 Authorization 头，拦截器不得用
+    // tokenProvider 的当前凭据覆盖（否则候选核验变成旧凭据核验）。
+    // 无 MockWebServer 依赖，用原始 ServerSocket 捕获请求头等价断言。
+    @Test(timeout = 20_000)
+    fun verifyTokenSendsExplicitAuthorization() = runBlocking {
+        Api.tokenProvider = { "provider-token" }
+        val deferred = async(Dispatchers.IO) { Api.verifyToken("explicit-token") }
+        server.accept().use { peer ->
+            peer.soTimeout = 5000
+            val reader = peer.getInputStream().bufferedReader()
+            assertEquals("GET /auth/status HTTP/1.1", reader.readLine())
+            val headers = mutableListOf<String>()
+            while (true) {
+                val line = checkNotNull(reader.readLine())
+                if (line.isEmpty()) break
+                headers += line
+            }
+            assertTrue(headers.any { it.equals("Authorization: Bearer explicit-token", true) })
+            assertTrue(headers.none { it.contains("provider-token") })
+            val body = """{"auth_required":true,"paired":true,"authenticated":true,"client_id":"me"}"""
+            val response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+                "Content-Length: ${body.toByteArray(Charsets.UTF_8).size}\r\n\r\n$body"
+            peer.getOutputStream().write(response.toByteArray(Charsets.UTF_8))
+            peer.getOutputStream().flush()
+        }
+        assertEquals("me", deferred.await())
+    }
+
+    // 慢消费者下日志行不丢、不乱序；取消收集后服务端连接关闭。
+    @Test(timeout = 20_000)
+    fun logStreamSlowConsumerLosesNoLines() = runBlocking {
+        val writer = launch(Dispatchers.IO) {
+            server.accept().use { peer ->
+                peer.readHeaders("/logs/demo/stream")
+                peer.getOutputStream().write(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+                        .toByteArray(Charsets.UTF_8)
+                )
+                for (n in 1..30) {
+                    val event = "event: append\ndata: {\"lines\":[{\"text\":\"line-$n\"}]}\n\n"
+                    peer.getOutputStream().write(event.toByteArray(Charsets.UTF_8))
+                    peer.getOutputStream().flush()
+                }
+                // 保持连接直到客户端取消后断开（read 返回 -1）。
+                peer.getInputStream().read()
+            }
+        }
+        val lines = mutableListOf<String>()
+        val collector = launch {
+            LogStream().connect("demo", base).collect { event ->
+                if (event is LogStream.Event.Lines) {
+                    lines += event.lines
+                    delay(20)
+                }
+            }
+        }
+        try {
+            while (lines.size < 30) delay(10)
+            assertEquals((1..30).map { "line-$it" }, lines)
+        } finally {
+            collector.cancelAndJoin()
+            writer.cancelAndJoin()
+        }
     }
 
     // 防止取消失效时测试挂死 CI。

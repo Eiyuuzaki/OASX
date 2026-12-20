@@ -22,33 +22,44 @@ class RotationTest {
     private lateinit var originalRotationStore: Api.RotationStore
     private lateinit var originalRotationHttp: Api.RotationHttp
     private lateinit var originalRepairFlagStore: (String, Boolean) -> Unit
+    private lateinit var originalRepairFlagReader: (String) -> Boolean
+    private var originalAllowInsecure: Boolean = false
 
     private lateinit var store: FakeRotationStore
     private lateinit var http: FakeRotationHttp
     private var needsRepair = false
+    private val events = mutableListOf<String>()
 
     @Before
     fun setUp() {
         originalBaseUrl = Api.baseUrl
+        originalAllowInsecure = Api.allowInsecureBackend
         originalRotationStore = Api.rotationStore
         originalRotationHttp = Api.rotationHttp
         originalRepairFlagStore = Api.repairFlagStore
+        originalRepairFlagReader = Api.repairFlagReader
 
         store = FakeRotationStore()
         http = FakeRotationHttp()
         needsRepair = false
+        events.clear()
         Api.rotationStore = store
         Api.rotationHttp = http
-        Api.repairFlagStore = { _, value -> needsRepair = value }
+        Api.repairFlagStore = { _, value ->
+            needsRepair = value
+            if (value) events += "flag"
+        }
+        Api.repairFlagReader = { needsRepair }
         Api.updateBackend("http://127.0.0.1:22288", true)
     }
 
     @After
     fun tearDown() {
-        Api.baseUrl = originalBaseUrl
+        Api.updateBackend(originalBaseUrl, originalAllowInsecure)
         Api.rotationStore = originalRotationStore
         Api.rotationHttp = originalRotationHttp
         Api.repairFlagStore = originalRepairFlagStore
+        Api.repairFlagReader = originalRepairFlagReader
     }
 
     @Test
@@ -106,6 +117,7 @@ class RotationTest {
 
         assertEquals(Api.RotationOutcome.Committed, Api.performRotation(Api.baseUrl))
         assertEquals(listOf("cand-1"), http.commitCandidates)
+        assertEquals(listOf("cand-1", "old"), http.verifyTokens)
         assertEquals(0, store.stageCount)
         assertEquals("cand-1", store.current)
     }
@@ -121,6 +133,64 @@ class RotationTest {
     }
 
     @Test
+    fun commitRejectedClearsPending() {
+        store.current = "old"
+        http.commitAction = { throw Api.RotationRejectedException("rejected") }
+
+        assertThrows<Api.RotationRejectedException> {
+            Api.performRotation(Api.baseUrl)
+        }
+        assertNull(store.pending)
+    }
+
+    @Test
+    fun commit401KeepsPending() {
+        store.current = "old"
+        http.commitAction = { throw Api.HttpStatusException(401, "unauthorized") }
+
+        assertEquals(Api.RotationOutcome.Pending, Api.performRotation(Api.baseUrl))
+        assertNotNull(store.pending)
+    }
+
+    @Test
+    fun busyFlagResetsAfterFailure() {
+        store.current = "old"
+        http.commitAction = { throw Api.HttpStatusException(400, "x") }
+
+        assertThrows<Api.HttpStatusException> {
+            Api.performRotation(Api.baseUrl)
+        }
+        // 失败后 busy 标志须已复位：再次轮换不得返回 Busy。
+        http.commitAction = { "me" }
+        store.current = "old"
+        store.pending = null
+
+        assertEquals(Api.RotationOutcome.Committed, Api.performRotation(Api.baseUrl))
+    }
+
+    @Test
+    fun needsRepairRejectsRotation() {
+        needsRepair = true
+
+        assertThrows<Api.RotationIdentityMismatchException> {
+            Api.performRotation(Api.baseUrl)
+        }
+        assertEquals(0, store.stageCount)
+        assertTrue(http.commitCandidates.isEmpty())
+    }
+
+    @Test
+    fun noCredentialsThrowsNotPaired() {
+        store.pending = null
+        store.current = null
+
+        assertThrows<IllegalStateException> {
+            Api.performRotation(Api.baseUrl)
+        }
+        assertEquals(0, store.stageCount)
+    }
+
+    @Test
     fun identityMismatchIsTerminal() {
         store.pending = "cand-1"
         http.verifyAction = { "other" }
@@ -130,6 +200,18 @@ class RotationTest {
         }
         assertNull(store.pending)
         assertTrue(needsRepair)
+    }
+
+    @Test
+    fun identityMismatchSetsFlagBeforeClearingPending() {
+        store.pending = "cand-1"
+        store.onClearPending = { events += "clear" }
+        http.verifyAction = { "other" }
+
+        assertThrows<Api.RotationIdentityMismatchException> {
+            Api.performRotation(Api.baseUrl)
+        }
+        assertEquals(listOf("flag", "clear"), events)
     }
 
     @Test
@@ -211,6 +293,7 @@ class RotationTest {
         var pending: String? = null
         var current: String? = null
         var stageCount: Int = 0
+        var onClearPending: (() -> Unit)? = null
 
         override fun pendingToken(baseUrl: String): String? = pending
 
@@ -226,14 +309,11 @@ class RotationTest {
         }
 
         override fun clearPending(baseUrl: String) {
+            onClearPending?.invoke()
             pending = null
         }
 
         override fun currentToken(baseUrl: String): String? = current
-
-        override fun replaceToken(baseUrl: String, token: String) {
-            current = token
-        }
 
         override fun clientId(): String = "me"
     }

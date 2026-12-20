@@ -87,8 +87,8 @@ fun HomePage(
     // 发起启停时的状态；WS 推来不同状态即视为后端已确认。
     var schedBusyFrom by remember(acctKey) { mutableStateOf<String?>(null) }
     val schedScope = androidx.compose.runtime.rememberCoroutineScope()
-    // 状态未知（未连接/连接中）时不允许启停，避免把"未知"当成"已停止"。
-    val schedKnown = wsState.isNotBlank() && wsState != "连接中…"
+    // 状态未知（未连接/连接中/已断开/连接失败）时不允许启停，避免把"未知"当成"已停止"。
+    val schedKnown = wsState.isNotBlank() && wsState != "连接中…" && wsState != "已断开" && !wsState.startsWith("连接失败")
     fun toggleScheduler() {
         val script = account?.config ?: return
         if (schedBusy || !schedKnown) return
