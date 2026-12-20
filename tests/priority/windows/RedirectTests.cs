@@ -108,9 +108,11 @@ internal static class RedirectTests
 
     /// <summary>代次竞态回归（MF2）：确定性验证 onStarted 在后台任务启动前
     /// 就绪代次字段、旧写法存在字段未就绪窗口、首批日志不误丢，
-    /// 以及 onStarted 抛异常时回滚且后续 Start 可用。
+    /// onStarted 抛异常时回滚且后续 Start 可用；并固化同实例
+    /// Stop→Start 重启的重置语义（LogPage 单实例模式）与 onStarted
+    /// 重入 Stop 的硬拦截。
     /// seam 为 internal 字段且无 InternalsVisibleTo，沿 FollowerTests
-    /// 先例以反射赋值。</summary>
+    /// 先例以反射赋值；赋值一律 try/finally 置空防残留。</summary>
     private static async Task LogStreamGenerationAssignedBeforeFirstEvent(LoopbackServer server)
     {
         Select(server);
@@ -141,8 +143,16 @@ internal static class RedirectTests
                 seamFired = true;
             }));
 
-            var gen = logs.Start("oas1", id => System.Threading.Volatile.Write(ref field, id));
-            seam!.SetValue(logs, null);
+            long gen;
+            try
+            {
+                gen = logs.Start("oas1", id => System.Threading.Volatile.Write(ref field, id));
+            }
+            finally
+            {
+                seam!.SetValue(logs, null);
+            }
+
             Check(seamFired && seamGeneration == gen && seamField == gen,
                 "onStarted 在后台任务启动前就绪代次字段（确定性）");
 
@@ -169,8 +179,16 @@ internal static class RedirectTests
                 seamFired = true;
             }));
 
-            var gen2 = logs.Start("oas1");
-            seam!.SetValue(logs, null);
+            long gen2;
+            try
+            {
+                gen2 = logs.Start("oas1");
+            }
+            finally
+            {
+                seam!.SetValue(logs, null);
+            }
+
             System.Threading.Volatile.Write(ref field, gen2);
             Check(seamFired && seamField == 0 && seamGeneration == gen2 && gen2 != 0,
                 "旧写法在后台任务启动前字段仍为旧值（确定性）");
@@ -201,6 +219,108 @@ internal static class RedirectTests
             Check(request.Line.StartsWith("GET /logs/oas1/stream"), "异常回滚后正常流请求已发出");
             logs.Stop();
             Check(!logs.IsRunning, "停止正常流后状态为未运行");
+        }
+
+        // ④ 同一实例 Stop→Start：重置字段后以单调写入设置新代次。
+        await using (var logs = new OasLogStream())
+        {
+            long field = 0;
+            long seamField = -1;
+            long seamGeneration = 0;
+            var seamFired = false;
+            var dropped = 0;
+            var received = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            void WriteMonotonic(long id)
+            {
+                while (true)
+                {
+                    var current = System.Threading.Volatile.Read(ref field);
+                    if (id <= current) return;
+                    if (System.Threading.Interlocked.CompareExchange(ref field, id, current) == current) return;
+                }
+            }
+
+            logs.LinesReceived += (id, lines) =>
+            {
+                if (id == System.Threading.Volatile.Read(ref field)) received.TrySetResult(lines);
+                else System.Threading.Interlocked.Increment(ref dropped);
+            };
+
+            var gen1 = logs.Start("oas1", WriteMonotonic);
+            Check(gen1 > 0 && System.Threading.Volatile.Read(ref field) == gen1,
+                "同实例首次启动写入代次字段");
+
+            using (var request = await server.NextAsync())
+            {
+                Check(request.Line.StartsWith("GET /logs/oas1/stream"), "同实例首次启动日志流请求已发出");
+                request.Json("event: lines\ndata: {\"lines\":[\"首批日志\"]}\n\n");
+            }
+
+            var firstLines = await received.Task.WaitAsync(Limit);
+            Check(firstLines.SequenceEqual(["首批日志"]) && System.Threading.Volatile.Read(ref dropped) == 0,
+                "同实例首次启动首批日志未被代次门误丢");
+
+            logs.Stop();
+            System.Threading.Volatile.Write(ref field, 0);
+            Check(!logs.IsRunning, "同实例停止后状态为未运行");
+
+            received = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            seam!.SetValue(logs, (Action<long>)(generation =>
+            {
+                seamField = System.Threading.Volatile.Read(ref field);
+                seamGeneration = generation;
+                seamFired = true;
+            }));
+
+            long gen2;
+            try
+            {
+                gen2 = logs.Start("oas1", WriteMonotonic);
+            }
+            finally
+            {
+                seam!.SetValue(logs, null);
+            }
+
+            Check(seamFired && seamGeneration == gen2 && seamField == gen2,
+                "同实例重启时 onStarted 在后台任务启动前就绪代次字段");
+            Check(gen2 > gen1 && System.Threading.Volatile.Read(ref field) == gen2,
+                "同实例重启写入更大的新代次");
+
+            using (var request = await server.NextAsync())
+            {
+                Check(request.Line.StartsWith("GET /logs/oas1/stream"), "同实例重启日志流请求已发出");
+                request.Json("event: lines\ndata: {\"lines\":[\"重启后日志\"]}\n\n");
+            }
+
+            var restartedLines = await received.Task.WaitAsync(Limit);
+            Check(restartedLines.SequenceEqual(["重启后日志"]) && System.Threading.Volatile.Read(ref dropped) == 0,
+                "同实例重启后新代次日志未串扰或误丢");
+            logs.Stop();
+        }
+
+        // ⑤ onStarted 中重入 Stop 必须硬拦截；随后正常 Start 仍可用。
+        await using (var logs = new OasLogStream())
+        {
+            var threw = false;
+            try
+            {
+                logs.Start("oas1", _ => logs.Stop());
+            }
+            catch (InvalidOperationException)
+            {
+                threw = true;
+            }
+
+            Check(threw, "onStarted 中重入 Stop 后 Start 抛出 InvalidOperationException");
+            Check(!logs.IsRunning, "onStarted 中重入 Stop 后流未运行");
+
+            logs.Start("oas1");
+            Check(logs.IsRunning, "重入硬拦截后可再次正常启动");
+            using var request = await server.NextAsync();
+            Check(request.Line.StartsWith("GET /logs/oas1/stream"), "重入硬拦截后正常流请求已发出");
+            logs.Stop();
         }
     }
 
