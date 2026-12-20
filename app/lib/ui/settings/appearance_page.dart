@@ -61,13 +61,13 @@ class AppearancePage extends ConsumerWidget {
       context,
       () => ThemeRevealHost.run(context, () => actions.selectThemePack(id)),
     );
+    final container = ProviderScope.containerOf(context);
     Future<void> refreshLibrary() async {
-      if (!context.mounted) return;
-      ref.invalidate(userThemesProvider);
-      final id = ref.read(appearanceProvider).themePackId;
+      container.invalidate(userThemesProvider);
+      final id = container.read(appearanceProvider).themePackId;
       if (id != null) {
-        ref.invalidate(themePackByIdProvider(id));
-        ref.invalidate(themeLoadedFontsProvider(id));
+        container.invalidate(themePackByIdProvider(id));
+        container.invalidate(themeLoadedFontsProvider(id));
       }
     }
 
@@ -193,11 +193,13 @@ class AppearancePage extends ConsumerWidget {
                   tooltip: '删除主题',
                   icon: const Icon(Icons.delete_outlined),
                   onPressed: () => _run(context, () async {
-                    await ref.read(themeLibraryProvider).remove(pack.id);
                     try {
-                      if (context.mounted &&
-                          ref.read(appearanceProvider).themePackId == pack.id) {
-                        await actions.selectThemePack(null);
+                      await ref.read(themeLibraryProvider).remove(pack.id);
+                      if (container.read(appearanceProvider).themePackId ==
+                          pack.id) {
+                        await container
+                            .read(appearanceProvider.notifier)
+                            .selectThemePack(null);
                       }
                     } finally {
                       await refreshLibrary();
@@ -228,11 +230,13 @@ class AppearancePage extends ConsumerWidget {
                 if (!context.mounted) return;
                 final bytes = await _readThemeArchive(file);
                 if (!context.mounted) return;
-                final saved = await ref
-                    .read(themeLibraryProvider)
-                    .installBytes(bytes);
                 try {
-                  if (context.mounted) await actions.selectThemePack(saved.id);
+                  final saved = await ref
+                      .read(themeLibraryProvider)
+                      .installBytes(bytes);
+                  if (context.mounted) {
+                    await actions.selectThemePack(saved.id);
+                  }
                 } finally {
                   await refreshLibrary();
                 }
