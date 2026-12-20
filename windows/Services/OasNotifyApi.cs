@@ -208,12 +208,18 @@ public static class OasNotifyApi
         try
         {
             using var doc = JsonDocument.Parse(text);
-            if (doc.RootElement.TryGetProperty("result", out var r))
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("result", out var r))
             {
-                return prefix + (r.GetString() ?? "");
+                return prefix + (r.ValueKind switch
+                {
+                    JsonValueKind.String => r.GetString() ?? "",
+                        JsonValueKind.Null or JsonValueKind.Undefined => "",
+                        _ => r.GetRawText(),
+                });
             }
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
             // 非 JSON 原样返回
         }

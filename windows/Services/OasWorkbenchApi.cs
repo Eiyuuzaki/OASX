@@ -31,7 +31,7 @@ public static class OasWorkbenchApi
         var url = $"/{Uri.EscapeDataString(script)}/{Uri.EscapeDataString(task)}/sync_next_run" +
                   $"?target_dt={Uri.EscapeDataString(target)}";
         using var req = new HttpRequestMessage(HttpMethod.Put, url);
-        var res = await OasApi.Http.SendAsync(req, cts.Token);
+        using var res = await OasApi.Http.SendAsync(req, cts.Token);
         return res.IsSuccessStatusCode;
     }
 }

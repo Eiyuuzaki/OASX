@@ -27,7 +27,7 @@ public static class OasArgsApi
                   $"{Uri.EscapeDataString(group)}/{Uri.EscapeDataString(argName)}/value" +
                   $"?types={Uri.EscapeDataString(type)}&value={Uri.EscapeDataString(value)}";
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var res = await OasApi.Http.PutAsync(url, null, cts.Token);
+        using var res = await OasApi.Http.PutAsync(url, null, cts.Token);
         return res.IsSuccessStatusCode;
     }
 }

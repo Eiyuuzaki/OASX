@@ -64,23 +64,33 @@ public static class OasAuthApi
 
     internal static async Task<bool> PairLaunchedAsync(HttpClient http, byte[] key, Func<bool> current)
     {
-        var uri = http.BaseAddress!;
-        if (!IsLocalBackend(uri) || !current() || OasAuthStore.HasPairingHistory(uri)) return false;
-        var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-        var request = new HttpRequestMessage(HttpMethod.Get, "/auth/status");
-        request.Headers.Add("X-OASX-Launch-Probe", "1");
-        request.Headers.Add("X-OASX-Challenge", nonce);
-        var status = await OasApi.SendJsonAsync<LaunchStatus>(http, request, OasApi.JsonOptions, maxBytes: 4096);
-        if (status is not { AuthRequired: true, Loopback: true, Paired: false, AdminConfigured: false,
-                            LaunchProof.Length: 64 }) return false;
-        var expected = HMACSHA256.HashData(key, Encoding.ASCII.GetBytes(nonce));
-        if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(status.LaunchProof),
+        // 与手动配对/轮换/撤销同门：等待而非直接放弃，避免启动期
+        // 与 VerifyCurrentAsync 撞门时白白错过自动配对（门内已复查历史）。
+        await CredentialGate.WaitAsync();
+        try
+        {
+            var uri = http.BaseAddress!;
+            if (!IsLocalBackend(uri) || !current() || OasAuthStore.HasPairingHistory(uri)) return false;
+            var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var request = new HttpRequestMessage(HttpMethod.Get, "/auth/status");
+            request.Headers.Add("X-OASX-Launch-Probe", "1");
+            request.Headers.Add("X-OASX-Challenge", nonce);
+            var status = await OasApi.SendJsonAsync<LaunchStatus>(http, request, OasApi.JsonOptions, maxBytes: 4096);
+            if (status is not { AuthRequired: true, Loopback: true, Paired: false, AdminConfigured: false,
+                    LaunchProof.Length: 64 }) return false;
+            var expected = HMACSHA256.HashData(key, Encoding.ASCII.GetBytes(nonce));
+            if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(status.LaunchProof),
                 Encoding.ASCII.GetBytes(Convert.ToHexString(expected).ToLowerInvariant()))) return false;
-        if (!current() || OasAuthStore.HasPairingHistory(uri)) return false;
-        var code = await StartPairAsync(http);
-        if (!current() || OasAuthStore.HasPairingHistory(uri)) return false;
-        await ExchangeAsync(http, code.Code);
-        return true;
+            if (!current() || OasAuthStore.HasPairingHistory(uri)) return false;
+            var code = await StartPairAsync(http);
+            if (!current() || OasAuthStore.HasPairingHistory(uri)) return false;
+            await ExchangeAsync(http, code.Code);
+            return true;
+        }
+        finally
+        {
+            CredentialGate.Release();
+        }
     }
 
     private static async Task<OasPairResponse> ExchangeAsync(HttpClient http, string code)

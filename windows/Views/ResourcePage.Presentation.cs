@@ -39,6 +39,7 @@ public partial class ResourcePage
         IReadOnlyDictionary<string, long>? FirstByName);
 
     private DateTime _lastShareAt = DateTime.MinValue;
+    private static ulong AbsMagnitude(long d) => d >= 0 ? (ulong)d : (ulong)(-(d + 1)) + 1UL;
     private const int CoreIdCutoff = 901000;
 
     private void RecomputeCardWidth(double available)
@@ -71,7 +72,7 @@ public partial class ResourcePage
         }
         return byIcon.Values
             .OrderByDescending(x => _pinned.Contains(CurrencyIconRegistry.BaseName(x.Icon)))
-            .ThenByDescending(x => Math.Abs(x.Delta ?? 0))
+            .ThenByDescending(x => AbsMagnitude(x.Delta ?? 0))
             .ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
@@ -139,11 +140,12 @@ public partial class ResourcePage
     private static string FormatDelta(long d)
     {
         var sign = d > 0 ? "+" : "";
-        var v = Math.Abs(d) switch
+        var mag = AbsMagnitude(d);
+        var v = mag switch
         {
-            >= 100_000_000 => $"{Math.Abs(d) / 100_000_000.0:0.0}亿",
-            >= 10_000 => $"{Math.Abs(d) / 10_000.0:0.0}万",
-            _ => Math.Abs(d).ToString("N0"),
+            >= 100_000_000 => $"{mag / 100_000_000.0:0.0}亿",
+                >= 10_000 => $"{mag / 10_000.0:0.0}万",
+                _ => mag.ToString("N0"),
         };
         return $"{sign}{v}";
     }

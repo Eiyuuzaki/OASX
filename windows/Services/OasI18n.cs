@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Threading;
 
 namespace OASX.Services;
 
@@ -13,7 +14,9 @@ namespace OASX.Services;
 public static class OasI18n
 {
     private static Dictionary<string, string>? _map;
-    private static bool _loading;
+    private static readonly object Gate = new();
+    private static int _generation;
+    private static int _loadingGen = -1;
 
     /// <summary>已加载的映射条数（0 表示没加载成功，或后端未提供）。</summary>
     public static int Count => _map?.Count ?? 0;
@@ -21,15 +24,25 @@ public static class OasI18n
     /// <summary>拉取完整翻译表（进程内只拉一次；失败不阻塞调用方）。</summary>
     public static async Task EnsureLoadedAsync()
     {
-        if (_map is not null || _loading) return;
-        _loading = true;
+        int gen;
+        lock (Gate)
+        {
+            if (_map is not null || _loadingGen >= 0) return;
+            gen = _generation;
+            _loadingGen = gen;
+        }
+
         try
         {
             var data = await OasApi.GetJsonAsync<Dictionary<string, string>>(
                 OasApi.Http, "/home/i18n_full", OasApi.JsonOptions);
-            if (data is not null && data.Count > 0)
+            if (data is { Count: > 0 })
             {
-                _map = new Dictionary<string, string>(data, StringComparer.Ordinal);
+                lock (Gate)
+                {
+                    if (gen == _generation)
+                    _map = new Dictionary<string, string>(data, StringComparer.Ordinal);
+                }
             }
         }
         catch
@@ -38,18 +51,30 @@ public static class OasI18n
         }
         finally
         {
-            _loading = false;
+            lock (Gate)
+            {
+                if (_loadingGen == gen) _loadingGen = -1;
+            }
         }
     }
 
     /// <summary>后端地址变更后清空缓存。</summary>
-    public static void Reset() => _map = null;
+    public static void Reset()
+    {
+        lock (Gate)
+        {
+            _generation++;
+            _map = null;
+            _loadingGen = -1;
+        }
+    }
 
     /// <summary>翻译：后端映射 → 本地菜单表 → 原文。</summary>
     public static string Tr(string? key)
     {
         if (string.IsNullOrEmpty(key)) return "";
-        if (_map is not null && _map.TryGetValue(key, out var v) && v.Length > 0)
+        var map = Volatile.Read(ref _map);
+        if (map is not null && map.TryGetValue(key, out var v) && v.Length > 0)
             return v;
         return I18nMenu.Tr(key);
     }

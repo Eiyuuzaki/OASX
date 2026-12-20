@@ -272,6 +272,7 @@ public partial class SettingsPage
             return;
         }
         if (kind == AuthAction.Pair && _authState is AuthState.Verified or AuthState.Unverified) return;
+        if (kind == AuthAction.Pair && IsInsecureRemoteBackend() && !ConfirmInsecurePairing()) return;
         if (kind is AuthAction.Revoke or AuthAction.Rotate && (!_managing || _authState != AuthState.Verified)) return;
         var wasLoaded = IsLoaded;
         var version = ++_probeVersion;
@@ -368,4 +369,16 @@ public partial class SettingsPage
         _codeExpiry.Interval = remaining;
         _codeExpiry.Start();
     }
+    private bool IsInsecureRemoteBackend() =>
+        Uri.TryCreate(OasSettings.BackendAddress, UriKind.Absolute, out var uri) &&
+        uri.Scheme == "http" &&
+        !OasAuthApi.IsLocalBackend(uri);
+
+    private bool ConfirmInsecurePairing() =>
+        MessageBox.Show(
+        "当前后端为非本机 HTTP 地址，配对令牌与后续请求将以明文发送，同一网络中的他人可能截获。仅在可信网络中继续。\n\n确定要继续配对吗？",
+        "明文连接警告",
+        MessageBoxButton.YesNo,
+        MessageBoxImage.Warning) == MessageBoxResult.Yes;
+
 }

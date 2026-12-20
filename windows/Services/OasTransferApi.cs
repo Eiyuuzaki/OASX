@@ -83,7 +83,7 @@ public static class OasTransferApi
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             return await OasApi.GetTextAsync(OasApi.Http,
-                $"/config/export?name={Uri.EscapeDataString(name)}&mode={mode}", cts.Token);
+                $"/config/export?name={Uri.EscapeDataString(name)}&mode={Uri.EscapeDataString(mode)}", cts.Token);
         }
         catch (Exception ex)
         {
@@ -100,7 +100,7 @@ public static class OasTransferApi
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             return await OasApi.GetTextAsync(OasApi.Http,
                 $"/config/task/export?config_name={Uri.EscapeDataString(configName)}" +
-                $"&task_name={Uri.EscapeDataString(taskName)}&mode={mode}", cts.Token);
+                $"&task_name={Uri.EscapeDataString(taskName)}&mode={Uri.EscapeDataString(mode)}", cts.Token);
         }
         catch (Exception ex)
         {

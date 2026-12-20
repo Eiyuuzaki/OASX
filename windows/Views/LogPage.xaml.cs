@@ -69,6 +69,7 @@ public partial class LogPage : UserControl
     private readonly ObservableCollection<LogRow> _lines = [];
     /// <summary>全量行缓存（筛选切换时重建 _lines，不丢数据）。</summary>
     private readonly List<LogRow> _allRows = [];
+    private int _historyGen;
 
     /// <summary>用户手动向上滚动时暂停自动跟随（滚回底部自动恢复）。</summary>
     private bool _followTail = true;
@@ -92,6 +93,7 @@ public partial class LogPage : UserControl
     {
         GlobalAccountContext.Instance.CurrentChanged -= OnAccountChanged;
         _stream.LinesReceived -= OnLinesReceived;
+        _historyGen++;
         _stream.Stop();
     }
 
@@ -138,39 +140,46 @@ public partial class LogPage : UserControl
         SelectionChangedEventArgs e)
     {
         if (ScriptSelector.SelectedItem is not string script) return;
+        var gen = ++_historyGen;
         _lines.Clear();
+        _allRows.Clear();
+        UpdateLogMeta();
         try
         {
             var history = await OasApi.GetLogHistoryAsync(script);
+            if (gen != _historyGen) return;
             if (history?.Lines is { Count: > 0 } lines)
             {
-                _allRows.Clear();
-                _lines.Clear();
                 foreach (var line in lines)
                 {
                     var row = ParseLine(line.Text);
                     _allRows.Add(row);
-                    _lines.Add(row);
+                    if (PassesFilter(row)) _lines.Add(row);
                 }
             }
             SetConn(true);
         }
         catch (Exception ex)
         {
+            if (gen != _historyGen) return;
             SetStatus($"历史日志加载失败：{ex.Message}");
             SetConn(false);
         }
+
+        if (gen != _historyGen) return;
         _stream.Start(script);
-        await RefreshStateAsync(script);
-        ScrollToEnd();
+        await RefreshStateAsync(script, gen);
+        if (gen == _historyGen) ScrollToEnd();
     }
 
     private void OnLinesReceived(string[] lines)
     {
         // SSE 循环跑在线程池（OasLogStream.Start 用 Task.Run 启动），
         // 这里必须封送回 UI 线程——WPF 的 Dispatcher。
+        var gen = _historyGen;
         Dispatcher.BeginInvoke(() =>
         {
+            if (gen != _historyGen) return;
             foreach (var raw in lines)
             {
                 var row = ParseLine(raw);
@@ -187,11 +196,12 @@ public partial class LogPage : UserControl
         });
     }
 
-    private async Task RefreshStateAsync(string script)
+    private async Task RefreshStateAsync(string script, int gen)
     {
         try
         {
             var state = await OasApi.GetScriptStateAsync(script);
+            if (gen != _historyGen) return;
             StartButton.IsEnabled = !IsRunningState(state?.State);
             StopButton.IsEnabled = IsRunningState(state?.State);
             if (state is not null) SetStatus($"状态：{state.State}");
@@ -205,34 +215,42 @@ public partial class LogPage : UserControl
     private async void StartButton_Click(object sender, RoutedEventArgs e)
     {
         if (ScriptSelector.SelectedItem is not string script) return;
+        var gen = _historyGen;
         StartButton.IsEnabled = false;
         try
         {
             var (ok, body) = await OasApi.StartScriptAsync(script);
-            SetStatus(ok ? "已发送启动" : $"启动失败：{body}");
-            await RefreshStateAsync(script);
+            if (gen == _historyGen) SetStatus(ok ? "已发送启动" : $"启动失败：{body}");
+            await RefreshStateAsync(script, gen);
         }
         catch (Exception ex)
         {
-            SetStatus($"启动失败：{ex.Message}");
-            StartButton.IsEnabled = true;
+            if (gen == _historyGen)
+            {
+                SetStatus($"启动失败：{ex.Message}");
+                StartButton.IsEnabled = true;
+            }
         }
     }
 
     private async void StopButton_Click(object sender, RoutedEventArgs e)
     {
         if (ScriptSelector.SelectedItem is not string script) return;
+        var gen = _historyGen;
         StopButton.IsEnabled = false;
         try
         {
             var (ok, body) = await OasApi.StopScriptAsync(script);
-            SetStatus(ok ? "已发送停止" : $"停止失败：{body}");
-            await RefreshStateAsync(script);
+            if (gen == _historyGen) SetStatus(ok ? "已发送停止" : $"停止失败：{body}");
+            await RefreshStateAsync(script, gen);
         }
         catch (Exception ex)
         {
-            SetStatus($"停止失败：{ex.Message}");
-            StopButton.IsEnabled = true;
+            if (gen == _historyGen)
+            {
+                SetStatus($"停止失败：{ex.Message}");
+                StopButton.IsEnabled = true;
+            }
         }
     }
 

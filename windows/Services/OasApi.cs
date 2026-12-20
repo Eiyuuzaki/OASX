@@ -195,7 +195,7 @@ public static class OasApi
         string config, string? date = null)
     {
         var url = $"/resource/{Uri.EscapeDataString(config)}";
-        if (!string.IsNullOrEmpty(date)) url += $"?date={date}";
+        if (!string.IsNullOrEmpty(date)) url += $"?date={Uri.EscapeDataString(date)}";
         return await GetJsonAsync<ResourceDay>(Http, url, JsonOptions);
     }
 

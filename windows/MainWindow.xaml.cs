@@ -117,8 +117,15 @@ public partial class MainWindow : FluentWindow
         {
             var left = double.Parse(parts[0], CultureInfo.InvariantCulture);
             var top = double.Parse(parts[1], CultureInfo.InvariantCulture);
-            Width = double.Parse(parts[2], CultureInfo.InvariantCulture);
-            Height = double.Parse(parts[3], CultureInfo.InvariantCulture);
+            var width = double.Parse(parts[2], CultureInfo.InvariantCulture);
+            var height = double.Parse(parts[3], CultureInfo.InvariantCulture);
+            if (!double.IsFinite(left) || !double.IsFinite(top) ||
+                !double.IsFinite(width) || !double.IsFinite(height) ||
+                width <= 0 || width >= 100000 || height <= 0 || height >= 100000)
+            return;
+
+            Width = width;
+            Height = height;
             // 多显示器拔掉后旧坐标可能落在屏幕外——超界则交还系统居中
             var vsLeft = SystemParameters.VirtualScreenLeft;
             var vsTop = SystemParameters.VirtualScreenTop;
@@ -131,7 +138,7 @@ public partial class MainWindow : FluentWindow
                 Top = top;
             }
         }
-        catch (FormatException)
+        catch (Exception ex) when (ex is FormatException or OverflowException or ArgumentException)
         {
             // 坏数据忽略，用默认位置
         }
@@ -642,15 +649,17 @@ public partial class MainWindow : FluentWindow
     /// <summary>刷新"当前在线角色"缓存（失败静默；仅用于菜单标注）。</summary>
     private async Task RefreshLiveRoleAsync()
     {
-        var ctx = GlobalAccountContext.Instance;
-        var config = ctx.Current?.Config;
-        if (string.IsNullOrEmpty(config))
+        try
         {
-            return;
+            var ctx = GlobalAccountContext.Instance;
+            var config = ctx.Current?.Config;
+            if (string.IsNullOrEmpty(config)) return;
+            await OasRoleApi.GetLiveAsync(config);
+            // 成功时 GetLiveAsync 内部已更新 OasRoleApi.Cached，菜单下次打开即显示在线标注
         }
-        var role = await OasRoleApi.GetLiveAsync(config);
-        if (role is { Success: true })
+        catch (Exception ex)
         {
+            LogPaths.Append("startup.log", $"在线角色刷新失败：{ex.GetType().Name}");
         }
     }
 

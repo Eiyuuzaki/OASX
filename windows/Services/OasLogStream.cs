@@ -100,7 +100,7 @@ public sealed class OasLogStream : IAsyncDisposable
                     var eventBytes = 0;
                     var dataLines = new List<string>();
                     while (IsCurrent(generation, ct) &&
-                           await reader.ReadLineAsync(ct) is { } line)
+                        await reader.ReadLineAsync(ct) is { } line)
                     {
                         if (line.Length == 0)
                         {
@@ -112,7 +112,7 @@ public sealed class OasLogStream : IAsyncDisposable
                         }
                         eventBytes += Encoding.UTF8.GetByteCount(line) + 1;
                         if (eventBytes > MaxEventBytes)
-                            throw new InvalidDataException("SSE 事件超过允许上限");
+                        throw new InvalidDataException("SSE 事件超过允许上限");
                         if (line.StartsWith("event:", StringComparison.Ordinal))
                         {
                             eventName = line["event:".Length..].Trim();
@@ -122,6 +122,7 @@ public sealed class OasLogStream : IAsyncDisposable
                             dataLines.Add(line["data:".Length..].TrimStart());
                         }
                     }
+                    if (dataLines.Count > 0) Dispatch(eventName, dataLines, generation, ct);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {

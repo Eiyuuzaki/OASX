@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Threading;
 using System.IO;
 using System.Reflection;
 using System.Windows;
@@ -43,6 +44,12 @@ public partial class SettingsPage : UserControl
         Unloaded += (_, _) =>
         {
             ClearPairCode();
+            FlushNotifyOnUnload();
+            _probeVersion++;
+            ClearProtectedSettings();
+        };
+        {
+            ClearPairCode();
             _probeVersion++;
             ClearProtectedSettings();
         };
@@ -80,6 +87,8 @@ public partial class SettingsPage : UserControl
     private OasNotifyApi.ProviderInfo? _currentProvider;
     private bool _loadingNotify;
     private readonly Dictionary<string, string> _paramValues = [];
+    private readonly SemaphoreSlim _notifySaveGate = new(1, 1);
+    private bool _notifyDirty;
 
     private int _settingsVersion;
 
@@ -89,6 +98,7 @@ public partial class SettingsPage : UserControl
         _loadingNotify = _loadingAlert = true;
         NotifySection.IsEnabled = AlertSection.IsEnabled = false;
         _paramValues.Clear();
+        _notifyDirty = false;
         _providers = null;
         _currentProvider = null;
         NotifyFieldsPanel.Children.Clear();
@@ -226,18 +236,19 @@ public partial class SettingsPage : UserControl
             var label = new TextBlock
             {
                 Text = name + (info.Required.Contains(name) ? " *" : ""),
-                FontSize = 13,
-                VerticalAlignment = VerticalAlignment.Center,
+                    FontSize = 13,
+                    VerticalAlignment = VerticalAlignment.Center,
             };
             var box = new Wpf.Ui.Controls.TextBox
             {
                 PlaceholderText = info.Required.Contains(name)
-                    ? "必填" : "选填",
-                Text = _paramValues.TryGetValue(name, out var v) ? v : "",
+                ? "必填" : "选填",
+                    Text = _paramValues.TryGetValue(name, out var v) ? v : "",
             };
             box.TextChanged += (o, _) =>
             {
                 _paramValues[name] = box.Text;
+                _notifyDirty = true;
             };
             Grid.SetColumn(label, 0);
             Grid.SetColumn(box, 1);
@@ -247,38 +258,84 @@ public partial class SettingsPage : UserControl
         }
     }
 
-    private async Task SaveNotifyAsync()
+    private async Task<bool> SaveNotifyAsync()
     {
+        if (_currentProvider is not null)
+        {
+            var missing = _currentProvider.Required
+            .Where(r => !_paramValues.TryGetValue(r, out var v)
+            || string.IsNullOrWhiteSpace(v))
+            .ToList();
+            if (missing.Count > 0)
+            {
+                NotifyStatusText.Text = $"缺少必填参数：{string.Join("、", missing)}";
+                return false;
+            }
+        }
+
+        var version = _settingsVersion;
+        await _notifySaveGate.WaitAsync();
         try
         {
-            var provider = NotifyProviderBox.SelectedItem is ComboBoxItem { Tag: string t }
-                ? t : "null";
-            var enable = NotifyEnableSwitch.IsChecked == true;
-            const int cycle = 6; // 寄养周期固定 6h（游戏机制）
-            // 必填校验
-            if (_currentProvider is not null)
+            // 离页/切后端后 ClearProtectedSettings 已清 UI 快照源，
+            // 排队中的旧保存若继续快照会把空配置写回，覆盖离页快照。
+            if (version != _settingsVersion) return false;
+            while (true)
             {
-                var missing = _currentProvider.Required
-                    .Where(r => !_paramValues.TryGetValue(r, out var v)
-                                || string.IsNullOrWhiteSpace(v))
-                    .ToList();
-                if (missing.Count > 0)
-                {
-                    NotifyStatusText.Text = $"缺少必填参数：{string.Join("、", missing)}";
-                    return;
-                }
-            }
-            var manualCard = ManualCardBox.SelectedItem is ComboBoxItem { Tag: string mc }
+                var provider = NotifyProviderBox.SelectedItem is ComboBoxItem { Tag: string t }
+                ? t : "null";
+                var enable = NotifyEnableSwitch.IsChecked == true;
+                var parameters = new Dictionary<string, string>(_paramValues);
+                var manualCard = ManualCardBox.SelectedItem is ComboBoxItem { Tag: string mc }
                 ? mc : "";
-            var ok = await OasNotifyApi.SaveConfigAsync(
-                enable, provider, _paramValues, cycle, manualCard);
-            NotifyStatusText.Text = ok
-                ? $"已保存 {DateTime.Now:HH:mm:ss}" + (enable ? "（已启用）" : "")
-                : "保存失败";
+                var snapshot = (Provider: provider, Enable: enable, Params: parameters, ManualCard: manualCard);
+                _notifyDirty = false;
+
+                if (snapshot.Provider != "null" &&
+                    _providers is not null &&
+                    _providers.TryGetValue(snapshot.Provider, out var providerInfo))
+                {
+                    var missing = providerInfo.Required
+                    .Where(r => !snapshot.Params.TryGetValue(r, out var v)
+                    || string.IsNullOrWhiteSpace(v))
+                    .ToList();
+                    if (missing.Count > 0)
+                    {
+                        NotifyStatusText.Text = $"缺少必填参数：{string.Join("、", missing)}";
+                        _notifyDirty = true;
+                        return false;
+                    }
+                }
+
+                try
+                {
+                    const int cycle = 6; // 寄养周期固定 6h（游戏机制）
+                    var ok = await OasNotifyApi.SaveConfigAsync(
+                        snapshot.Enable, snapshot.Provider, snapshot.Params, cycle, snapshot.ManualCard);
+                    if (!ok)
+                    {
+                        _notifyDirty = true;
+                        NotifyStatusText.Text = "保存失败";
+                        return false;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _notifyDirty = true;
+                    NotifyStatusText.Text = $"保存失败：{ex.Message}";
+                    return false;
+                }
+
+                if (version != _settingsVersion) return false;
+                if (_notifyDirty) continue;
+                NotifyStatusText.Text = $"已保存 {DateTime.Now:HH:mm:ss}" +
+                    (snapshot.Enable ? "（已启用）" : "");
+                return true;
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            NotifyStatusText.Text = $"保存失败：{ex.Message}";
+            _notifySaveGate.Release();
         }
     }
 
@@ -287,10 +344,20 @@ public partial class SettingsPage : UserControl
         NotifyTestButton.IsEnabled = false;
         try
         {
-            await SaveNotifyAsync();
+            var saved = await SaveNotifyAsync();
+            if (!saved)
+            {
+                NotifyStatusText.Text += "（未执行测试）";
+                return;
+            }
+
             NotifyStatusText.Text = "测试中…";
             var result = await OasNotifyApi.TestAsync();
             NotifyStatusText.Text = $"测试：{result}";
+        }
+        catch (Exception ex)
+        {
+            NotifyStatusText.Text = $"测试失败：{ex.Message}";
         }
         finally
         {
@@ -494,13 +561,20 @@ public partial class SettingsPage : UserControl
                 $"后端返回错误：{body[..Math.Min(body.Length, 160)]}");
             using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
-            var ok = root.TryGetProperty("success", out var sEl) && sEl.GetBoolean();
-            var path = root.TryGetProperty("path", out var pEl) ? pEl.GetString() ?? "" : "";
+            var ok = root.ValueKind == JsonValueKind.Object
+            && root.TryGetProperty("success", out var sEl)
+            && sEl.ValueKind is JsonValueKind.True or JsonValueKind.False
+            && sEl.GetBoolean();
+            var path = root.ValueKind == JsonValueKind.Object
+            && root.TryGetProperty("path", out var pEl)
+            && pEl.ValueKind == JsonValueKind.String
+            ? pEl.GetString() ?? ""
+            : "";
             if (ok && path.Length > 0)
             {
                 BackendStatusText.Text = $"已导出：{path}";
                 if (Uri.TryCreate(OasSettings.BackendAddress, UriKind.Absolute, out var backendUri)
-                    && TryResolveLocalDiagnosticZipPath(backendUri, path, out var safePath))
+                && TryResolveLocalDiagnosticZipPath(backendUri, path, out var safePath))
                 {
                     var psi = new ProcessStartInfo("explorer.exe") { UseShellExecute = false };
                     psi.ArgumentList.Add("/select,");
@@ -510,7 +584,11 @@ public partial class SettingsPage : UserControl
             }
             else
             {
-                var err = root.TryGetProperty("error", out var eEl) ? eEl.GetString() : "";
+                var err = root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("error", out var eEl)
+                && eEl.ValueKind == JsonValueKind.String
+                ? eEl.GetString() ?? ""
+                : "";
                 BackendStatusText.Text = $"导出失败：{err}";
             }
         }
@@ -529,29 +607,36 @@ public partial class SettingsPage : UserControl
             var dialog = new ContentDialog(host)
             {
                 Title = "停止后端",
-                Content = new TextBlock
+                    Content = new TextBlock
                 {
                     Text = "将向后端发送停止指令。停止后需重新启动 OAS 才能继续使用（可开启「启动时自动拉起后端」）。",
-                    TextWrapping = TextWrapping.Wrap,
-                    MaxWidth = 360,
+                        TextWrapping = TextWrapping.Wrap,
+                        MaxWidth = 360,
                 },
-                PrimaryButtonText = "停止",
-                CloseButtonText = "取消",
-                DefaultButton = ContentDialogButton.Primary,
-                DialogWidth = 420,
+                    PrimaryButtonText = "停止",
+                    CloseButtonText = "取消",
+                    DefaultButton = ContentDialogButton.Primary,
+                    DialogWidth = 420,
             };
             if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         }
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-            await OasApi.StopServerAsync(cts.Token);
-            BackendStatusText.Text = "已发送停止指令";
-            BackendDot.Fill = new SolidColorBrush(Color.FromRgb(0x8A, 0x8A, 0x8A));
+            var (ok, body) = await OasApi.StopServerAsync(cts.Token);
+            if (ok)
+            {
+                BackendStatusText.Text = "已发送停止指令";
+                BackendDot.Fill = new SolidColorBrush(Color.FromRgb(0x8A, 0x8A, 0x8A));
+            }
+            else
+            {
+                BackendStatusText.Text = $"停止失败：{body[..Math.Min(body.Length, 160)]}";
+            }
         }
-        catch
+        catch (Exception ex)
         {
-            BackendStatusText.Text = "已发送（后端可能已退出）";
+            BackendStatusText.Text = $"未能确认停止结果：{ex.Message}（后端可能已退出，请测试连接确认）";
         }
     }
 
@@ -636,4 +721,50 @@ public partial class SettingsPage : UserControl
                 MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
+    private void FlushNotifyOnUnload()
+    {
+        if (!_notifyDirty || !NotifySection.IsEnabled) return;
+
+        var provider = NotifyProviderBox.SelectedItem is ComboBoxItem { Tag: string t }
+        ? t : "null";
+        var enable = NotifyEnableSwitch.IsChecked == true;
+        var parameters = new Dictionary<string, string>(_paramValues);
+        var manualCard = ManualCardBox.SelectedItem is ComboBoxItem { Tag: string mc }
+        ? mc : "";
+        // 必填未齐的半成品不落盘（与 SaveNotifyAsync 校验口径一致）
+        if (_currentProvider is not null &&
+            _currentProvider.Required.Any(r =>
+            !parameters.TryGetValue(r, out var v) || string.IsNullOrWhiteSpace(v)))
+        {
+            _notifyDirty = false;
+            LogPaths.Append("startup.log", "通知配置离页未保存：缺少必填参数");
+            return;
+        }
+        var snapshot = (Provider: provider, Enable: enable, Params: parameters, ManualCard: manualCard);
+        _notifyDirty = false;
+        _ = SaveNotifySnapshotAsync(snapshot);
+    }
+
+    private async Task SaveNotifySnapshotAsync(
+        (string Provider, bool Enable, Dictionary<string, string> Params, string ManualCard) snap)
+    {
+        await _notifySaveGate.WaitAsync();
+        try
+        {
+            const int cycle = 6; // 寄养周期固定 6h（游戏机制）
+            var ok = await OasNotifyApi.SaveConfigAsync(
+                snap.Enable, snap.Provider, snap.Params, cycle, snap.ManualCard);
+            if (!ok)
+            LogPaths.Append("startup.log", "通知配置离页保存失败：后端返回失败");
+        }
+        catch (Exception ex)
+        {
+            LogPaths.Append("startup.log", $"通知配置离页保存失败：{ex.Message}");
+        }
+        finally
+        {
+            _notifySaveGate.Release();
+        }
+    }
+
 }

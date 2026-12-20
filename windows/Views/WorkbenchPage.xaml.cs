@@ -31,6 +31,7 @@ public partial class WorkbenchPage : UserControl
 {
     private List<string> _configs = [];
     private bool _menuLoaded;
+    private int _stateGen;
 
     public WorkbenchPage()
     {
@@ -130,10 +131,20 @@ public partial class WorkbenchPage : UserControl
             WorkbenchState.ActiveScript is string script)
         {
             // 阻止行级 MouseLeftButtonDown 触发参数页导航
-            var ok = await OasWorkbenchApi.SyncNextRunAsync(script, task);
-            StateText.Text = ok
-                ? $"{I18nMenu.Tr(task)} 已调度立即执行"
-                : $"{I18nMenu.Tr(task)} 调度失败（脚本未运行？）";
+            try
+            {
+                var ok = await OasWorkbenchApi.SyncNextRunAsync(script, task);
+                if (WorkbenchState.ActiveScript == script)
+                {
+                    StateText.Text = ok
+                    ? $"{I18nMenu.Tr(task)} 已调度立即执行"
+                    : $"{I18nMenu.Tr(task)} 调度失败（脚本未运行？）";
+                }
+            }
+            catch (Exception ex)
+            {
+                StateText.Text = $"{I18nMenu.Tr(task)} 调度失败：{ex.Message}";
+            }
         }
     }
 
@@ -301,29 +312,77 @@ public partial class WorkbenchPage : UserControl
 
     private async Task RefreshStateAsync(string script)
     {
+        // 已切到其他配置时不碰 UI：新选择的刷新负责状态文案与按钮
+        if (ConfigList.SelectedItem as string != script) return;
+        var gen = ++_stateGen;
         StateText.Text = "状态查询中…";
-        var state = await OasApi.GetScriptStateAsync(script);
-        StateText.Text = state is null ? "状态：未知" : $"状态：{state.State}";
-        StartButton.IsEnabled = !IsRunningState(state?.State);
-        StopButton.IsEnabled = IsRunningState(state?.State);
+        try
+        {
+            var state = await OasApi.GetScriptStateAsync(script);
+            if (gen != _stateGen || ConfigList.SelectedItem as string != script) return;
+            StateText.Text = state is null ? "状态：未知" : $"状态：{state.State}";
+            StartButton.IsEnabled = !IsRunningState(state?.State);
+            StopButton.IsEnabled = IsRunningState(state?.State);
+        }
+        catch (Exception ex)
+        {
+            if (gen != _stateGen) return;
+            StateText.Text = $"状态查询失败：{ex.Message}";
+            StartButton.IsEnabled = true;
+            StopButton.IsEnabled = true;
+        }
     }
 
     private async void StartButton_Click(object sender, RoutedEventArgs e)
     {
         if (WorkbenchState.ActiveScript is not string script) return;
         StartButton.IsEnabled = false;
-        var (ok, body) = await OasApi.StartScriptAsync(script);
-        StateText.Text = ok ? "已发送启动" : $"启动失败：{body}";
-        await RefreshStateAsync(script);
+        try
+        {
+            var (ok, body) = await OasApi.StartScriptAsync(script);
+            if (ConfigList.SelectedItem as string == script)
+            {
+                StateText.Text = ok ? "已发送启动" : $"启动失败：{body}";
+            }
+        }
+        catch (Exception ex)
+        {
+            if (ConfigList.SelectedItem as string == script)
+            {
+                StateText.Text = $"启动失败：{ex.Message}";
+            }
+        }
+        finally
+        {
+            if (ConfigList.SelectedItem as string == script)
+            await RefreshStateAsync(script);
+        }
     }
 
     private async void StopButton_Click(object sender, RoutedEventArgs e)
     {
         if (WorkbenchState.ActiveScript is not string script) return;
         StopButton.IsEnabled = false;
-        var (ok, body) = await OasApi.StopScriptAsync(script);
-        StateText.Text = ok ? "已发送停止" : $"停止失败：{body}";
-        await RefreshStateAsync(script);
+        try
+        {
+            var (ok, body) = await OasApi.StopScriptAsync(script);
+            if (ConfigList.SelectedItem as string == script)
+            {
+                StateText.Text = ok ? "已发送停止" : $"停止失败：{body}";
+            }
+        }
+        catch (Exception ex)
+        {
+            if (ConfigList.SelectedItem as string == script)
+            {
+                StateText.Text = $"停止失败：{ex.Message}";
+            }
+        }
+        finally
+        {
+            if (ConfigList.SelectedItem as string == script)
+            await RefreshStateAsync(script);
+        }
     }
 
     /// <summary>脚本是否处于运行态（大小写不敏感，兼容 RUNNING/running）。</summary>
