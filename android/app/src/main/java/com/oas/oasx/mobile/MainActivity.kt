@@ -60,8 +60,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         Prefs.init(this)
-        // 启动时无轮换在途，tryLock 必然成功，返回值可忽略。
-        Api.updateBackend(Prefs.backend, Prefs.allowInsecureFor(Prefs.backend))
+        // 启动路径无并发凭据操作，updateBackend 失败意味着 Api
+        // 配置未应用（后续请求会因后端未配置报错），属编程错误，
+        // 大声暴露而非忽略返回值。
+        val applied = Api.updateBackend(Prefs.backend, Prefs.allowInsecureFor(Prefs.backend))
+        check(applied) { "启动时应用已保存后端失败" }
 
         setContent {
             var themeMode by remember { mutableStateOf(Prefs.themeMode) }

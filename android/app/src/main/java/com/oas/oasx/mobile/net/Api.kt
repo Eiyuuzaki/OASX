@@ -28,33 +28,14 @@ object Api {
     @Volatile
     private var backendConfig = BackendConfig("", false)
 
-    var baseUrl: String
+    // 后端配置只经 updateBackend 写入：曾有公开 setter 在主线程被
+    // 调用时 check(tryLock) 抛 IllegalStateException 的崩溃隐患，
+    // 且 updateBackend 已是唯一正路，setter 收口为只读。
+    val baseUrl: String
         get() = backendConfig.baseUrl
-        set(value) {
-            // 配置切换使用 tryLock：轮换在途时不阻塞主线程，拒绝切换，
-            // 避免轮换的候选提交到错误后端。
-            check(rotationLock.tryLock()) { "凭据操作进行中，请稍后重试" }
-            try {
-                synchronized(backendLock) {
-                    backendConfig = backendConfig.copy(baseUrl = value)
-                }
-            } finally {
-                rotationLock.unlock()
-            }
-        }
 
-    var allowInsecureBackend: Boolean
+    val allowInsecureBackend: Boolean
         get() = backendConfig.allowInsecureBackend
-        set(value) {
-            check(rotationLock.tryLock()) { "凭据操作进行中，请稍后重试" }
-            try {
-                synchronized(backendLock) {
-                    backendConfig = backendConfig.copy(allowInsecureBackend = value)
-                }
-            } finally {
-                rotationLock.unlock()
-            }
-        }
 
     /// 设置页保存使用 tryLock：主线程不得等待轮换 HTTP，失败即报「凭据操作进行中」；
     /// 轮换在途时拒绝切换，避免轮换的候选提交到错误后端。
@@ -121,9 +102,19 @@ object Api {
         if (request.header("Authorization") != null) {
             chain.proceed(request)
         } else {
-            val token = tokenProvider(config().baseUrl)?.takeIf { it.isNotBlank() }
-            if (token == null || isWebSocket(request) ||
-                request.url.encodedPath.endsWith("/auth/pair")) {
+            val backend = config()
+            val isPairRequest = request.url.encodedPath.endsWith("/auth/pair")
+            val isWebSocketRequest = isWebSocket(request)
+            // 修复态守卫集中在拦截器：身份不一致终态下普通请求不带
+            // 死凭据出门（各页面直调 Api 的路径一并拦下），直接给出
+            // 重新配对提示。显式 Authorization（候选核验）已在上方
+            // 分支放行；配对请求是恢复路径本身，WS 由 SchedulerSocket
+            // 自行守卫，均不在此拦截。
+            if (repairFlagReader(backend.baseUrl) && !isPairRequest && !isWebSocketRequest) {
+                throw java.io.IOException("凭据身份不一致，请在设置中重新配对")
+            }
+            val token = tokenProvider(backend.baseUrl)?.takeIf { it.isNotBlank() }
+            if (token == null || isWebSocketRequest || isPairRequest) {
                 // WS 凭据走 Sec-WebSocket-Protocol（SchedulerSocket 负责），
                 // 不再叠加 Bearer——避免令牌同时出现在两个头里。
                 chain.proceed(request)
@@ -434,8 +425,8 @@ object Api {
 
     /// 轮换的 HTTP 调用走当前配置后端，store 键却按 baseUrl 取；
     /// 两者不一致时会把 A 后端的候选提交到 B 后端，必须先拦下。
-    /// 当前全部后端写入路径（updateBackend/setter 经 tryLock、
-    /// withCredentialGate 经 lock()）在轮换持锁期间都无法改动后端，
+    /// 当前全部后端写入路径（updateBackend、withCredentialGate 经
+    /// lock()）在轮换持锁期间都无法改动后端，
     /// 复查为纵深防御（防未来新增门外写入路径）；入口复查另防
     /// 「点击时捕获的 baseUrl 与执行时配置不一致」。
     private fun checkBackendUnchanged(baseUrl: String) {
@@ -447,7 +438,9 @@ object Api {
     fun performRotation(baseUrl: String): RotationOutcome {
         if (!rotationBusy.compareAndSet(false, true)) return RotationOutcome.Busy
         try {
-            rotationLock.lock()
+            // 凭据门被配对/撤销等操作占用时立即返回 Busy，不阻塞
+            // 排队再轮换（对齐 Windows CredentialGate.Wait(0) 口径）。
+            if (!rotationLock.tryLock()) return RotationOutcome.Busy
             try {
                 checkBackendUnchanged(baseUrl)
                 // 身份不一致终态在编排层拦截：标志置位后拒绝轮换，
@@ -457,7 +450,7 @@ object Api {
                 }
                 val store = rotationStore
                 val pending = store.pendingToken(baseUrl)
-                if (pending != null) {
+                return if (pending != null) {
                     recoverPending(baseUrl, store, pending)
                 } else {
                     // 无当前凭据时 commit 无鉴权凭据可用，stage 只会
