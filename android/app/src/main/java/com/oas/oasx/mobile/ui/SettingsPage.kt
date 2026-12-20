@@ -320,7 +320,7 @@ fun SettingsPage(
                                     needsRepair = false
                                     pairCode = ""
                                     status = if (revokedBy401) {
-                                        "服务端凭据已失效，已清除本地配对，请重新配对"
+                                        "服务端未接受凭据，已清除本地配对，请重新配对"
                                     } else "已撤销配对，请重新配对"
                                 } catch (e: CancellationException) {
                                     throw e

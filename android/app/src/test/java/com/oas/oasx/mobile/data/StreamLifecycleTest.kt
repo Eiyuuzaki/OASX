@@ -14,7 +14,6 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -24,16 +23,21 @@ class StreamLifecycleTest {
     private val previousBackend = Api.baseUrl
     private val previousAllowHttp = Api.allowInsecureBackend
     private val previousProvider = Api.tokenProvider
+    private val previousRepairReader = Api.repairFlagReader
 
     @Before fun setUp() {
         server.soTimeout = 5000
         Api.updateBackend(base, true)
         Api.tokenProvider = { null }
+        // JVM 测试无 Prefs init：修复态守卫走接缝注入（生产默认读
+        // AuthStore，未 init 时大声抛错，不再静默 fail-open）。
+        Api.repairFlagReader = { false }
     }
 
     @After fun tearDown() {
         server.close()
         Api.tokenProvider = previousProvider
+        Api.repairFlagReader = previousRepairReader
         Api.updateBackend(previousBackend, previousAllowHttp)
     }
 
@@ -72,9 +76,12 @@ class StreamLifecycleTest {
         assertEquals("me", deferred.await())
     }
 
-    // 慢消费者下日志行不丢、不乱序；取消收集后服务端连接关闭。
-    @Test(timeout = 20_000)
+    // 慢消费者真反压：1500 条 > channelFlow 缓冲 1024，生产者
+    // trySendBlocking 必须阻塞 OkHttp 读线程而非丢行；断言不丢、
+    // 不乱序、不重复。取消收集后服务端连接关闭。
+    @Test(timeout = 60_000)
     fun logStreamSlowConsumerLosesNoLines() = runBlocking {
+        val total = 1500
         val writer = launch(Dispatchers.IO) {
             server.accept().use { peer ->
                 peer.readHeaders("/logs/demo/stream")
@@ -82,7 +89,7 @@ class StreamLifecycleTest {
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
                         .toByteArray(Charsets.UTF_8)
                 )
-                for (n in 1..30) {
+                for (n in 1..total) {
                     val event = "event: append\ndata: {\"lines\":[{\"text\":\"line-$n\"}]}\n\n"
                     peer.getOutputStream().write(event.toByteArray(Charsets.UTF_8))
                     peer.getOutputStream().flush()
@@ -96,13 +103,13 @@ class StreamLifecycleTest {
             LogStream().connect("demo", base).collect { event ->
                 if (event is LogStream.Event.Lines) {
                     lines += event.lines
-                    delay(20)
+                    delay(1)
                 }
             }
         }
         try {
-            while (lines.size < 30) delay(10)
-            assertEquals((1..30).map { "line-$it" }, lines)
+            while (lines.size < total) delay(10)
+            assertEquals((1..total).map { "line-$it" }, lines)
         } finally {
             collector.cancelAndJoin()
             writer.cancelAndJoin()

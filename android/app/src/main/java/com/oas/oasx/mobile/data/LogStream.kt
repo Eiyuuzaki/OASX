@@ -29,6 +29,8 @@ class LogStream {
     sealed class Event {
         data object Ready : Event()
         data class Lines(val lines: List<String>) : Event()
+        /// 凭据身份不一致终态：UI 应提示重新配对而非一直「连接中」。
+        data object RepairNeeded : Event()
         data object Closed : Event()
     }
 
@@ -80,9 +82,11 @@ class LogStream {
 
         fun dial() {
             if (closed.get()) return
-            // 凭据身份不一致终态：不带死凭据拨号，延时重试，
-            // 重新配对后自动续连。
+            // 凭据身份不一致终态：不带死凭据拨号，发状态提示后
+            // 延时重试，重新配对后自动续连。提示重复发送无害
+            // （消费方赋值覆盖），trySendBlocking 与其它事件同序。
             if (Api.repairFlagReader(baseUrl)) {
+                trySendBlocking(Event.RepairNeeded)
                 reconnect()
                 return
             }

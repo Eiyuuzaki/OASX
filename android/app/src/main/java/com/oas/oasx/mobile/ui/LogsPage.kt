@@ -59,6 +59,7 @@ fun LogsPage(backend: String, onBack: () -> Unit = {}) {
                             lines.subList(0, lines.size - 400).clear()
                         }
                     }
+                    is LogStream.Event.RepairNeeded -> status = "凭据身份不一致，请在设置中重新配对"
                     is LogStream.Event.Closed -> status = "脚本已停止"
                 }
             }
