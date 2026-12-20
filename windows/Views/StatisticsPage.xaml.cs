@@ -201,37 +201,37 @@ public partial class StatisticsPage : UserControl
                 // ★ SSE 回调在后台线程：必须封送回 UI 线程，否则控件更新不生效
                 _stream.SnapshotReceived += day =>
                     Dispatcher.Invoke(() =>
-                {
-                    if (gen != _dayGen
-                    || ConfigSelector.SelectedItem as string != config
-                    || CurrentDate != date)
                     {
-                        return;
-                    }
-                    ApplyDay(day);
-                });
+                        if (gen != _dayGen
+                        || ConfigSelector.SelectedItem as string != config
+                        || CurrentDate != date)
+                        {
+                            return;
+                        }
+                        ApplyDay(day);
+                    });
                 _stream.UpdateReceived += upd =>
                     Dispatcher.Invoke(() =>
-                {
-                    if (gen != _dayGen
-                    || ConfigSelector.SelectedItem as string != config
-                    || CurrentDate != date)
                     {
-                        return;
-                    }
-                    ApplyUpdate(upd);
-                });
+                        if (gen != _dayGen
+                        || ConfigSelector.SelectedItem as string != config
+                        || CurrentDate != date)
+                        {
+                            return;
+                        }
+                        ApplyUpdate(upd);
+                    });
                 _stream.StatusChanged += msg =>
                     Dispatcher.Invoke(() =>
-                {
-                    if (gen != _dayGen
-                    || ConfigSelector.SelectedItem as string != config
-                    || CurrentDate != date)
                     {
-                        return;
-                    }
-                    StatusText.Text = msg;
-                });
+                        if (gen != _dayGen
+                        || ConfigSelector.SelectedItem as string != config
+                        || CurrentDate != date)
+                        {
+                            return;
+                        }
+                        StatusText.Text = msg;
+                    });
                 _stream.Start(config, date);
                 return;
             }
@@ -327,6 +327,7 @@ public partial class StatisticsPage : UserControl
         _loadGen++;
         _dayGen++;
         _trendCts?.Cancel();
+        // Dispose 由在途 LoadTrendAsync 的 finally 负责。
         _stream?.Stop();
     }
 
@@ -382,6 +383,15 @@ public partial class StatisticsPage : UserControl
                 EmptyText.Visibility = Visibility.Visible;
                 EmptyText.Text = $"趋势加载失败：{ex.Message}";
             }
+        }
+        finally
+        {
+            if (ReferenceEquals(_trendCts, cts))
+            {
+                _trendCts = null;
+            }
+
+            cts.Dispose();
         }
     }
 

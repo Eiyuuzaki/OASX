@@ -91,12 +91,12 @@ public partial class ArgsPage : Page
         return new Border
         {
             CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(20, 16, 20, 16),
-                Margin = new Thickness(0, 0, 0, 16),
-                Background = FindBrush("OasSurfaceBrush"),
-                BorderBrush = FindBrush("OasBorderBrush"),
-                BorderThickness = new Thickness(1),
-                Child = new StackPanel
+            Padding = new Thickness(20, 16, 20, 16),
+            Margin = new Thickness(0, 0, 0, 16),
+            Background = FindBrush("OasSurfaceBrush"),
+            BorderBrush = FindBrush("OasBorderBrush"),
+            BorderThickness = new Thickness(1),
+            Child = new StackPanel
             {
                 Children =
                 {
@@ -104,14 +104,14 @@ public partial class ArgsPage : Page
                     {
                         // 参数组名也是 i18n 键（device→模拟器设置）
                         Text = $"{OasI18n.Tr(group)}（{args.Count}）",
-                            FontSize = 14,
-                            FontWeight = FontWeights.SemiBold,
-                            FontFamily = (FontFamily)Application.Current
+                        FontSize = 14,
+                        FontWeight = FontWeights.SemiBold,
+                        FontFamily = (FontFamily)Application.Current
                         .FindResource("AppFontFamily"),
-                            Foreground = FindBrush("OasTextPrimaryBrush"),
-                            Margin = new Thickness(0, 0, 0, 14),
+                        Foreground = FindBrush("OasTextPrimaryBrush"),
+                        Margin = new Thickness(0, 0, 0, 14),
                     },
-                        stack,
+                    stack,
                 },
             },
         };
@@ -340,7 +340,7 @@ public partial class ArgsPage : Page
 
     private static string GetStringOrEmpty(JsonElement obj, string prop) =>
         obj.TryGetProperty(prop, out var value) && value.ValueKind == JsonValueKind.String
-    ? value.GetString() ?? ""
-    : "";
+        ? value.GetString() ?? ""
+        : "";
 
 }

@@ -48,11 +48,6 @@ public partial class SettingsPage : UserControl
             _probeVersion++;
             ClearProtectedSettings();
         };
-        {
-            ClearPairCode();
-            _probeVersion++;
-            ClearProtectedSettings();
-        };
 
         BackendBox.Text = OasSettings.BackendAddress;
         ThemeSelector.SelectedIndex = OasSettings.ThemeMode switch
@@ -236,14 +231,14 @@ public partial class SettingsPage : UserControl
             var label = new TextBlock
             {
                 Text = name + (info.Required.Contains(name) ? " *" : ""),
-                    FontSize = 13,
-                    VerticalAlignment = VerticalAlignment.Center,
+                FontSize = 13,
+                VerticalAlignment = VerticalAlignment.Center,
             };
             var box = new Wpf.Ui.Controls.TextBox
             {
                 PlaceholderText = info.Required.Contains(name)
                 ? "必填" : "选填",
-                    Text = _paramValues.TryGetValue(name, out var v) ? v : "",
+                Text = _paramValues.TryGetValue(name, out var v) ? v : "",
             };
             box.TextChanged += (o, _) =>
             {
@@ -607,16 +602,16 @@ public partial class SettingsPage : UserControl
             var dialog = new ContentDialog(host)
             {
                 Title = "停止后端",
-                    Content = new TextBlock
+                Content = new TextBlock
                 {
                     Text = "将向后端发送停止指令。停止后需重新启动 OAS 才能继续使用（可开启「启动时自动拉起后端」）。",
-                        TextWrapping = TextWrapping.Wrap,
-                        MaxWidth = 360,
+                    TextWrapping = TextWrapping.Wrap,
+                    MaxWidth = 360,
                 },
-                    PrimaryButtonText = "停止",
-                    CloseButtonText = "取消",
-                    DefaultButton = ContentDialogButton.Primary,
-                    DialogWidth = 420,
+                PrimaryButtonText = "停止",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Primary,
+                DialogWidth = 420,
             };
             if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         }

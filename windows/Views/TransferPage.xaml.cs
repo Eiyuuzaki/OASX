@@ -190,8 +190,8 @@ public partial class TransferPage : UserControl
         var dlg = new Microsoft.Win32.SaveFileDialog
         {
             Title = "导出配置",
-                FileName = defaultName,
-                Filter = "JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*",
+            FileName = defaultName,
+            Filter = "JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*",
         };
         if (dlg.ShowDialog() != true) return;
 
