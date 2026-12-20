@@ -256,7 +256,21 @@ public partial class LogPage : UserControl
         _stream.LinesReceived += _linesHandler;
         // 代次经 onStarted 在后台任务启动前同步单调写入：首批事件
         // 派发时字段已就绪，且旧代次回调不会覆盖新代次。
-        _stream.Start(script, WriteStreamConnectionId);
+        try
+        {
+            _stream.Start(script, WriteStreamConnectionId);
+        }
+        catch (Exception ex)
+        {
+            // async void 中 Start 重抛的异常若不捕获会成为未观察异常；
+            // onStarted 回滚后流保持未运行，记录并提示即可。
+            if (gen == _historyGen)
+            {
+                SetStatus($"日志流启动失败：{ex.Message}");
+                SetConn(false);
+            }
+            return;
+        }
         await RefreshStateAsync(script, gen);
         if (gen == _historyGen) ScrollToEnd();
     }

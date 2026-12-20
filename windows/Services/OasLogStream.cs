@@ -23,9 +23,12 @@ public sealed class OasLogStream : IAsyncDisposable
     private readonly object _lifecycleGate = new();
     private CancellationTokenSource? _cts;
     private long _generation;
+    // onStarted/测试 seam 回调执行期间置 1，重入 Start/Stop 时硬拦截。
+    private int _inStartCallback;
     /// <summary>测试 seam：onStarted 成功后、Task.Run 前同步调用，传入本次代次，
     /// 供回归测试确定性证明代次字段就绪时序；生产路径恒为 null。
-    /// 仅测试赋值，用完须置 null 防串扰。</summary>
+    /// 仅测试赋值，用完须置 null 防串扰；测试须以 try/finally 置 null。
+    /// 此为实例字段，实例释放即失效，但同实例多段测试间须置空防串扰。</summary>
     internal Action<long>? BeforeBackgroundStartForTest;
 
     /// <summary>收到一批日志行（增量）。参数：连接代次、日志行。</summary>
@@ -42,10 +45,12 @@ public sealed class OasLogStream : IAsyncDisposable
     /// 字段已设置，不丢首批事件。返回本次连接代次，订阅方据此
     /// 过滤旧连接迟到事件。
     /// Start/Stop 由 UI 线程调用，以与订阅方代次字段的写入线程一致；
-    /// onStarted 不得重入 Start/Stop，以免与回滚判定产生竞态。
+    /// onStarted/测试 seam 回调执行期间重入 Start/Stop 会被标志硬拦截，
+    /// 抛出 InvalidOperationException 并触发本次 Start 回滚。
     /// onStarted 抛出异常时 Start 回滚并重新抛出，流保持未运行。</summary>
     public long Start(string script, Action<long>? onStarted = null)
     {
+        if (Volatile.Read(ref _inStartCallback) != 0) throw new InvalidOperationException("onStarted 回调内不得重入 Start/Stop");
         Stop();
         CancellationTokenSource cts;
         long generation;
@@ -57,9 +62,12 @@ public sealed class OasLogStream : IAsyncDisposable
             IsRunning = true;
         }
         // 锁外同步回调：后台任务尚未启动，无事件可派发；
-        // 回调只应就绪订阅方字段，不得重入 Start/Stop。
+        // 回调只应就绪订阅方字段。回调期间 _inStartCallback 置 1，
+        // 重入 Start/Stop 被硬拦截抛 InvalidOperationException，
+        // 传播至此触发回滚（Start 自身首行 Stop 发生在置位前，不受影响）。
         // seam 同样在后台任务启动前同步执行；任一回调抛出异常均回滚，
         // 避免留下 IsRunning=true 但没有后台任务的僵尸流。
+        Interlocked.Exchange(ref _inStartCallback, 1);
         try
         {
             onStarted?.Invoke(generation);
@@ -80,6 +88,10 @@ public sealed class OasLogStream : IAsyncDisposable
             cts.Dispose();
             throw;
         }
+        finally
+        {
+            Interlocked.Exchange(ref _inStartCallback, 0);
+        }
         _ = Task.Run(async () =>
         {
             try
@@ -96,6 +108,7 @@ public sealed class OasLogStream : IAsyncDisposable
 
     public void Stop()
     {
+        if (Volatile.Read(ref _inStartCallback) != 0) throw new InvalidOperationException("onStarted 回调内不得重入 Start/Stop");
         CancellationTokenSource? cts;
         lock (_lifecycleGate)
         {
