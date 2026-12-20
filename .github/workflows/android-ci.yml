@@ -1,0 +1,42 @@
+# Android 源级静态检查（纯 Python 扫描，无需 JDK/SDK）。
+# 自 release-windows.yml 迁出：PR（android/ 或静态测试变更）与
+# 发布标签均触发，发布链的 Android 构建门控仍由 release-windows.yml
+# 的 test-android（单元测试+探针）承担。
+name: Android CI
+
+on:
+  pull_request:
+    paths:
+      - "android/**"
+      - "tests/priority/android_*"
+      - ".github/workflows/android-ci.yml"
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+# PR 新提交取消旧运行；tag/手动构建不取消（与 release-windows.yml 同口径）。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  android-static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run Android static checks
+        run: |
+          python3 tests/priority/android_auth_fallback_test.py
+          python3 tests/priority/android_error_image_test.py
+          python3 tests/priority/android_hardening_test.py
+          python3 tests/priority/android_more_page_test.py
+          python3 tests/priority/android_scheduler_toggle_test.py
+          python3 tests/priority/android_http_fail_scan_test.py

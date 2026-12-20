@@ -17,10 +17,43 @@ def main():
     api = (mobile / "net/Api.kt").read_text(encoding="utf-8")
     errors = (mobile / "data/ErrorsApi.kt").read_text(encoding="utf-8")
 
-    status_sites = [ln for ln in api.splitlines() if "!resp.isSuccessful" in ln]
+    # 判定点定位走全文正则（容忍 `! resp.isSuccessful` 带空格与
+    # 判定/fail( 分行）；窗口取判定所在 if 块（大括号配平），
+    # 无块时取本行+下一行，避免单行检查漏报多行判定。
+    status_sites = list(re.finditer(r"!\s*resp\.isSuccessful", api))
     assert status_sites, "Api.kt 未找到 !resp.isSuccessful 判定点"
-    for ln in status_sites:
-        assert "fail(" in ln, f"非 2xx 判定点未走 fail(): {ln.strip()}"
+    for match in status_sites:
+        line_no = api.count("\n", 0, match.start()) + 1
+        line_start = api.rfind("\n", 0, match.start()) + 1
+        line_end = api.find("\n", match.start())
+        if line_end == -1:
+            line_end = len(api)
+        line_text = api[line_start:line_end].strip()
+        # 跳过条件右括号与空白，定位 if 块起始
+        pos = match.end()
+        while pos < len(api) and (api[pos].isspace() or api[pos] == ")"):
+            pos += 1
+        if pos < len(api) and api[pos] == "{":
+            depth = 0
+            end = pos
+            while end < len(api):
+                if api[end] == "{":
+                    depth += 1
+                elif api[end] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end += 1
+                        break
+                end += 1
+            window = api[match.start():end]
+        else:
+            next_line_end = api.find("\n", line_end + 1)
+            if next_line_end == -1:
+                next_line_end = len(api)
+            window = api[match.start():next_line_end]
+        assert "fail(" in window, (
+            f"非 2xx 判定点未走 fail()，第 {line_no} 行: {line_text}"
+        )
 
     throw_sites = re.findall(r"throw HttpStatusException\(", api)
     assert len(throw_sites) == 1, f"HttpStatusException 构造点应仅 fail() 一处，实际 {len(throw_sites)} 处"

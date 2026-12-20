@@ -96,14 +96,7 @@ jobs:
           python3 tests/priority/android_export_test.py --java-home "$JAVA_HOME" --android-jar "$ANDROID_HOME/platforms/android-35/android.jar"
           python3 tests/priority/android_transfer_test.py --java-home "$JAVA_HOME"
 
-      - name: Run Android static checks
-        run: |
-          python3 tests/priority/android_auth_fallback_test.py
-          python3 tests/priority/android_error_image_test.py
-          python3 tests/priority/android_hardening_test.py
-          python3 tests/priority/android_more_page_test.py
-          python3 tests/priority/android_scheduler_toggle_test.py
-          python3 tests/priority/android_http_fail_scan_test.py
+      # Android 静态检查已迁至 android-ci.yml（PR 与发布标签均触发）。
 
   build-windows:
     runs-on: windows-latest
