@@ -13,6 +13,7 @@ object AuthStore {
     private const val ClientIdKey = "auth.client_id"
     private const val TokenPrefix = "auth.token."
     private const val PendingPrefix = "auth.rotation."
+    private const val RepairPrefix = "auth.repair."
     private val lock = Any()
 
     fun clientId(): String = synchronized(lock) {
@@ -47,7 +48,23 @@ object AuthStore {
         require(token.isNotBlank()) { "token must not be blank" }
         val canonical = canonicalBase(baseUrl)
         val encoded = AuthCrypto.encrypt(masterKey(), token, canonical)
-        check(Prefs.get().edit().putString(tokenKey(canonical), encoded).commit()) { "配对凭据保存失败" }
+        // 重新配对成功即解除「需重新配对」终态标志。
+        check(
+            Prefs.get().edit().putString(tokenKey(canonical), encoded)
+                .remove(repairKey(canonical)).commit()
+        ) { "配对凭据保存失败" }
+    }
+
+    /// 轮换身份不一致的终态标志：置位后 UI 按未配对展示并提示重新
+    /// 配对，避免拿着已损坏的身份反复重试轮换。
+    fun needsRepair(baseUrl: String): Boolean = synchronized(lock) {
+        Prefs.get().getBoolean(repairKey(baseUrl), false)
+    }
+
+    fun setNeedsRepair(baseUrl: String, value: Boolean) = synchronized(lock) {
+        check(Prefs.get().edit().putBoolean(repairKey(baseUrl), value).commit()) {
+            "重新配对标志保存失败"
+        }
     }
 
     /// 轮换候选凭据：commit 请求发出前先落盘，响应丢失时重启后可凭它核验转正。
@@ -92,10 +109,15 @@ object AuthStore {
 
     fun clearToken(baseUrl: String) = synchronized(lock) {
         val canonical = canonicalBase(baseUrl)
-        check(Prefs.get().edit().remove(tokenKey(canonical)).remove(pendingKey(canonical)).commit()) {
+        check(
+            Prefs.get().edit().remove(tokenKey(canonical)).remove(pendingKey(canonical))
+                .remove(repairKey(canonical)).commit()
+        ) {
             "配对凭据清除失败"
         }
     }
+
+    private fun repairKey(baseUrl: String): String = RepairPrefix + sha256(canonicalBase(baseUrl))
 
     private fun pendingKey(baseUrl: String): String = PendingPrefix + sha256(canonicalBase(baseUrl))
 

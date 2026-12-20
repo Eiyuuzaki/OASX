@@ -80,6 +80,7 @@ fun SettingsPage(
     var showTransfer by remember { mutableStateOf(false) }
     var pairCode by remember { mutableStateOf("") }
     var paired by remember { mutableStateOf(false) }
+    var needsRepair by remember { mutableStateOf(false) }
     val context = LocalContext.current
 
     // 明文许可按 origin 记录：输入地址的 origin 一变，开关刷新为该
@@ -94,7 +95,12 @@ fun SettingsPage(
 
     LaunchedEffect(currentBackend) {
         pairCode = ""
-        paired = withContext(Dispatchers.IO) { AuthStore.hasToken(currentBackend) }
+        // 轮换身份不一致终态：有 token 也不算已配对，展示重新配对入口。
+        val (hasToken, repair) = withContext(Dispatchers.IO) {
+            AuthStore.hasToken(currentBackend) to AuthStore.needsRepair(currentBackend)
+        }
+        needsRepair = repair
+        paired = hasToken && !repair
     }
 
     if (showNotify) { NotifyPage(onBack = { showNotify = false }); return }
@@ -175,10 +181,7 @@ fun SettingsPage(
                                 Api.testBackend(base, allowInsecure)
                             }
                             Api.updateBackend(base, allowInsecure)
-                            Prefs.get().edit()
-                                .putString("backend", base)
-                                .apply()
-                            Prefs.setAllowInsecureFor(base, allowInsecure)
+                            Prefs.saveBackend(base, allowInsecure)
                             onBackendSaved(base)
                             status = "连接成功：$list"
                         } catch (e: CancellationException) {
@@ -192,6 +195,9 @@ fun SettingsPage(
                 },
             ) { Text("保存并测试", style = MaterialTheme.typography.labelLarge) }
             if (!paired) {
+                if (needsRepair) {
+                    OasCaption("凭据身份不一致：请输入新配对码重新配对。")
+                }
                 OutlinedTextField(
                     value = pairCode,
                     onValueChange = { pairCode = it.filter(Char::isDigit).take(8) },
@@ -220,14 +226,16 @@ fun SettingsPage(
                                     val clientId = AuthStore.clientId()
                                     val issued = Api.pairBackend(base, allowInsecure, code, clientId)
                                     check(issued.clientId == clientId) { "服务端返回的客户端身份不一致" }
-                                    AuthStore.saveToken(base, issued.token)
+                                    // 保存凭据与切换后端在凭据门内完成，
+                                    // 不与在途轮换/撤销交叉。
+                                    Api.withCredentialGate {
+                                        AuthStore.saveToken(base, issued.token)
+                                        Api.updateBackend(base, allowInsecure)
+                                    }
                                 }
-                                Api.updateBackend(base, allowInsecure)
-                                Prefs.get().edit()
-                                    .putString("backend", base)
-                                    .apply()
-                                Prefs.setAllowInsecureFor(base, allowInsecure)
+                                Prefs.saveBackend(base, allowInsecure)
                                 paired = true
+                                needsRepair = false
                                 pairCode = ""
                                 onBackendSaved(base)
                                 status = "配对成功"
@@ -257,9 +265,15 @@ fun SettingsPage(
                                         Api.RotationOutcome.Committed -> "令牌已轮换"
                                         Api.RotationOutcome.Recovered -> "上次轮换已生效，凭据已恢复"
                                         Api.RotationOutcome.Pending -> "轮换结果待核验，请稍后重试；无需重复轮换"
+                                        Api.RotationOutcome.Busy -> "凭据正在更新，请稍候"
                                     }
                                 } catch (e: CancellationException) {
                                     throw e
+                                } catch (e: Api.RotationIdentityMismatchException) {
+                                    // 身份不一致终态：切到重新配对入口，不再重试轮换。
+                                    needsRepair = true
+                                    paired = false
+                                    status = "轮换失败：${e.message?.take(80)}"
                                 } catch (e: Exception) {
                                     status = "轮换失败：${e.message?.take(80)}"
                                 } finally {
@@ -277,10 +291,15 @@ fun SettingsPage(
                             backendTestScope.launch {
                                 try {
                                     withContext(Dispatchers.IO) {
-                                        check(Api.revokeToken()) { "服务端拒绝撤销" }
-                                        AuthStore.clearToken(base)
+                                        // 撤销与清除在同一凭据门内完成，
+                                        // 不与在途轮换交叉覆盖。
+                                        Api.withCredentialGate {
+                                            check(Api.revokeToken()) { "服务端拒绝撤销" }
+                                            AuthStore.clearToken(base)
+                                        }
                                     }
                                     paired = false
+                                    needsRepair = false
                                     pairCode = ""
                                     status = "已撤销配对，请重新配对"
                                 } catch (e: CancellationException) {

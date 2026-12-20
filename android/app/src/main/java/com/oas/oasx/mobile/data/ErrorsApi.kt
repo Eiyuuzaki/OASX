@@ -112,18 +112,18 @@ object ErrorsApi {
     /// 下载单张截图字节（阻塞调用，须在 IO 线程执行）。
     fun imageBytes(id: String, name: String): ByteArray = Api.getBytes(imagePath(id, name))
 
-    private val httpCode = Regex("HTTP (\\d{3})")
-
     /// 把截图下载异常翻译成用户可读的原因（鉴权失败与网络错误分开）。
+    /// HTTP 状态走类型化异常判定，不再从消息串正则解析（消息格式
+    /// 变化时子串判定会静默失效）。
     fun describeImageError(e: Throwable): String {
-        val msg = e.message.orEmpty()
-        val code = httpCode.find(msg)?.groupValues?.get(1)
-        return when {
-            code == "401" -> "需要重新配对（401）"
-            code == "403" -> "无权访问截图（403）"
-            code != null -> "后端返回 HTTP $code"
-            e is java.io.IOException -> "网络错误：$msg"
-            else -> "加载失败：$msg"
+        return when (e) {
+            is Api.HttpStatusException -> when (e.code) {
+                401 -> "需要重新配对（401）"
+                403 -> "无权访问截图（403）"
+                else -> "后端返回 HTTP ${e.code}"
+            }
+            is java.io.IOException -> "网络错误：${e.message.orEmpty()}"
+            else -> "加载失败：${e.message.orEmpty()}"
         }
     }
 }

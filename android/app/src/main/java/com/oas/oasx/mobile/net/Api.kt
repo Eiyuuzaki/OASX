@@ -31,22 +31,30 @@ object Api {
     var baseUrl: String
         get() = backendConfig.baseUrl
         set(value) {
-            synchronized(backendLock) {
-                backendConfig = backendConfig.copy(baseUrl = value)
+            // 配置切换与轮换共用凭据门：轮换进行中切换后端会让候选
+            // 提交到错误后端，门内切换 + 轮换内复查双重拦截。
+            synchronized(rotationLock) {
+                synchronized(backendLock) {
+                    backendConfig = backendConfig.copy(baseUrl = value)
+                }
             }
         }
 
     var allowInsecureBackend: Boolean
         get() = backendConfig.allowInsecureBackend
         set(value) {
-            synchronized(backendLock) {
-                backendConfig = backendConfig.copy(allowInsecureBackend = value)
+            synchronized(rotationLock) {
+                synchronized(backendLock) {
+                    backendConfig = backendConfig.copy(allowInsecureBackend = value)
+                }
             }
         }
 
     fun updateBackend(baseUrl: String, allowInsecureBackend: Boolean) {
-        synchronized(backendLock) {
-            backendConfig = BackendConfig(baseUrl, allowInsecureBackend)
+        synchronized(rotationLock) {
+            synchronized(backendLock) {
+                backendConfig = BackendConfig(baseUrl, allowInsecureBackend)
+            }
         }
     }
 
@@ -69,11 +77,13 @@ object Api {
     private fun isWebSocket(request: Request): Boolean =
         request.header("Upgrade")?.equals("websocket", ignoreCase = true) == true
 
+    private val AllowedSchemes = setOf("http", "https")
+
     private fun backendPolicy(config: () -> BackendConfig) = Interceptor { chain ->
         val backend = config()
         val configured = backend.baseUrl.toHttpUrlOrNull()
             ?: throw java.io.IOException("请先设置有效的 OAS 后端地址")
-        if (configured.scheme !in setOf("http", "https")) {
+        if (configured.scheme !in AllowedSchemes) {
             throw java.io.IOException("后端地址仅支持 HTTP 或 HTTPS")
         }
         val requestUrl = chain.request().url
@@ -82,7 +92,7 @@ object Api {
         if (configured.username.isNotEmpty() || configured.password.isNotEmpty() ||
             configured.host != requestUrl.host || configured.port != requestUrl.port ||
             requestTransportIsSecure != configuredTransportIsSecure ||
-            requestUrl.scheme !in setOf("http", "https")
+            requestUrl.scheme !in AllowedSchemes
         ) {
             throw java.io.IOException("请求地址必须与已配置的 OAS 后端一致")
         }
@@ -94,16 +104,22 @@ object Api {
 
     private fun authInterceptor(config: () -> BackendConfig) = Interceptor { chain ->
         val request = chain.request()
-        val token = tokenProvider(config().baseUrl)?.takeIf { it.isNotBlank() }
-        if (token == null || isWebSocket(request) ||
-            request.url.encodedPath.endsWith("/auth/pair")) {
-            // WS 凭据走 Sec-WebSocket-Protocol（SchedulerSocket 负责），
-            // 不再叠加 Bearer——避免令牌同时出现在两个头里。
+        // 请求已自带 Authorization（如显式凭据核验）时原样放行，
+        // 不用当前凭据覆盖——核验候选时覆盖会把候选核验变成旧凭据核验。
+        if (request.header("Authorization") != null) {
             chain.proceed(request)
         } else {
-            chain.proceed(
-                request.newBuilder().header("Authorization", "Bearer $token").build()
-            )
+            val token = tokenProvider(config().baseUrl)?.takeIf { it.isNotBlank() }
+            if (token == null || isWebSocket(request) ||
+                request.url.encodedPath.endsWith("/auth/pair")) {
+                // WS 凭据走 Sec-WebSocket-Protocol（SchedulerSocket 负责），
+                // 不再叠加 Bearer——避免令牌同时出现在两个头里。
+                chain.proceed(request)
+            } else {
+                chain.proceed(
+                    request.newBuilder().header("Authorization", "Bearer $token").build()
+                )
+            }
         }
     }
 
@@ -132,11 +148,14 @@ object Api {
 
     /// RFC 3986 路径段百分号编码。URLEncoder 是表单编码（空格变 +、
     /// 点段不编码），用在路径段会错路由，故路径段一律走这里：
-    /// 未保留字符原样保留，其余按 UTF-8 字节 %XX；结果恰为 "." 或
-    /// ".." 时把点也编码，防止被 URL 规范化当作点段吞掉。
+    /// 未保留字符原样保留，其余按 UTF-8 字节 %XX。恰为 "." / ".."
+    /// 的段直接拒绝：OkHttp 对 %2e 同样做点段折叠，编码绕不过去，
+    /// 折叠后会静默错路由到父路径，宁可抛错暴露调用方 bug。
     fun pathSegment(segment: String): String {
+        require(segment.isNotEmpty()) { "路径段不能为空" }
+        require(segment != "." && segment != "..") { "路径段不能是 . 或 .." }
         val bytes = segment.toByteArray(Charsets.UTF_8)
-        val encoded = buildString(bytes.size) {
+        return buildString(bytes.size) {
             for (byte in bytes) {
                 val value = byte.toInt() and 0xff
                 if (value in 'A'.code..'Z'.code ||
@@ -152,11 +171,6 @@ object Api {
                     append("0123456789ABCDEF"[value and 0x0f])
                 }
             }
-        }
-        return if (encoded == "." || encoded == "..") {
-            encoded.replace(".", "%2E")
-        } else {
-            encoded
         }
     }
 
@@ -282,9 +296,12 @@ object Api {
     /// 与不确定失败（超时/5xx/响应丢失）区分——后者服务端可能已 commit。
     private class RotationRejectedException(message: String) : IllegalStateException(message)
 
-    /// 用已配置的凭据请求 /auth/status；返回 authenticated 的 client_id，
-    /// 凭据无效时抛出 HTTP 401。用于核验候选凭据是否已在服务端生效。
-    fun verifyToken(): String {
+    /// 用显式凭据请求 /auth/status；返回 authenticated 的 client_id，
+    /// 凭据无效时抛出 HTTP 401。核验候选时显式传候选 token，不再
+    /// 临时把 AuthStore 当前凭据换成候选——换凭据有崩溃窗口（进程
+    /// 被杀后 current=pending、旧 token 丢失）与并发窗口（其他请求
+    /// 读到候选凭据）。
+    fun verifyToken(token: String): String {
         @Serializable
         data class StatusResult(
             @SerialName("auth_required") val authRequired: Boolean = false,
@@ -292,14 +309,49 @@ object Api {
             val authenticated: Boolean = false,
             @SerialName("client_id") val clientId: String? = null,
         )
-        val status = json.decodeFromString<StatusResult>(get("/auth/status"))
+        val req = Request.Builder()
+            .url(url(baseUrl, "/auth/status"))
+            .header("Authorization", "Bearer $token")
+            .build()
+        val body = restClient.newCall(req).execute().use { resp ->
+            val text = readBoundedBody(resp)
+            if (!resp.isSuccessful) fail("GET", "/auth/status", resp.code, text)
+            text
+        }
+        val status = json.decodeFromString<StatusResult>(body)
         if (!status.authenticated) throw IllegalStateException("凭据未被服务端确认")
         return status.clientId.orEmpty()
     }
 
-    /// 凭据操作串行门（对齐 Windows CredentialGate）：轮换与撤销互斥，
-    /// 防止并发调用互相覆盖 pending/当前凭据。
+    /// 凭据操作串行门（对齐 Windows CredentialGate）：轮换、撤销、
+    /// 配对保存与后端切换互斥，防止并发调用互相覆盖 pending/当前凭据。
     private val rotationLock = Any()
+
+    /// 轮换在途标志：连点时第二次调用立即返回 Busy，不排队再轮换一次
+    /// （对齐 Windows CredentialGate.Wait(0) 的立即失败口径）。
+    private val rotationBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /// 轮换 HTTP 接缝：默认走真实 verifyToken/rotateCommit，
+    /// JVM 单元测试注入假实现覆盖各失败分支。
+    interface RotationHttp {
+        fun verify(token: String): String
+        fun commit(candidate: String): String
+    }
+
+    @Volatile
+    var rotationHttp: RotationHttp = object : RotationHttp {
+        override fun verify(token: String) = verifyToken(token)
+        override fun commit(candidate: String) = rotateCommit(candidate)
+    }
+
+    /// 「需重新配对」标志的写入接缝：默认落 AuthStore 持久化，
+    /// JVM 测试注入内存实现（AuthStore 依赖 AndroidKeyStore）。
+    @Volatile
+    var repairFlagStore: (String, Boolean) -> Unit =
+        { base, value -> AuthStore.setNeedsRepair(base, value) }
+
+    /// 在凭据门内执行配对保存/撤销清除等凭据写操作。
+    fun <T> withCredentialGate(block: () -> T): T = synchronized(rotationLock, block)
 
     fun revokeToken(): Boolean = synchronized(rotationLock) {
         json.decodeFromString<RevokeResult>(post("/auth/revoke")).success
@@ -308,11 +360,22 @@ object Api {
     private fun isUnauthorized(e: Exception): Boolean =
         e is HttpStatusException && e.code == 401
 
+    /// commit 的明确拒绝状态码：请求被拒、commit 未生效，可丢弃候选；
+    /// 401/408/409/429/5xx 均属不确定形态（服务端可能已 commit）。
+    private val DefiniteRejectCodes = setOf(400, 403, 404, 405, 410, 422)
+
+    /// 服务端确认的客户端身份与本机不一致：配对身份已损坏，继续保留
+    /// 候选只会每次重试同错。终态处置：清候选 + 置需重新配对标志。
+    class RotationIdentityMismatchException :
+        IllegalStateException("服务端返回的客户端身份不一致，请撤销后重新配对")
+
     /// 轮换编排：恢复未完成的 pending → 否则 stage + commit + 转正。
-    /// 与 Windows RotateAsync 同口径：commit 阶段任何不确定失败
-    /// （超时/响应丢失/5xx/401/client_id 不符）都保留 pending 返回 Pending，
-    /// 仅服务端明确拒绝（success=false 或 400/403/404/405/410/422）才清除候选。
-    enum class RotationOutcome { Committed, Recovered, Pending }
+    /// 与 Windows RotateAsync 同口径：已有 pending 时复用同一候选
+    /// （核验失败且旧凭据仍可用时重提交同一 next_hash），永不生成
+    /// 新候选覆盖——延迟 commit 落地时本地仍持有服务端生效的候选。
+    /// commit 阶段任何不确定失败（超时/响应丢失/5xx/401）都保留
+    /// pending 返回 Pending，仅明确拒绝才清除候选。
+    enum class RotationOutcome { Committed, Recovered, Pending, Busy }
 
     /// 候选凭据存取 abstraction：默认走 AuthStore（KeyStore 加密），
     /// probe/JVM 测试注入内存实现。
@@ -340,79 +403,85 @@ object Api {
     @Volatile
     var rotationStore: RotationStore = defaultRotationStore
 
-    fun performRotation(baseUrl: String): RotationOutcome = synchronized(rotationLock) {
-        // 轮换的 HTTP 调用走当前配置后端，store 键却按 baseUrl 取；
-        // 两者不一致时会把 A 后端的候选提交到 B 后端，必须先拦下。
+    /// 轮换的 HTTP 调用走当前配置后端，store 键却按 baseUrl 取；
+    /// 两者不一致时会把 A 后端的候选提交到 B 后端，必须先拦下。
+    /// 每次 HTTP 前复查：轮换中途后端被切换（门外路径）也拦得住。
+    private fun checkBackendUnchanged(baseUrl: String) {
         if (baseUrl.trim().trimEnd('/') != this.baseUrl.trim().trimEnd('/')) {
-            throw IllegalStateException("轮换只能作用于当前配置后端")
+            throw IllegalStateException("轮换期间后端已变更")
         }
-        val store = rotationStore
-        val pending = store.pendingToken(baseUrl)
-        if (pending != null) {
-            // 上次 commit 的结果未确认：临时改用候选凭据核验，成功即转正。
-            val previous = store.currentToken(baseUrl)
-            if (previous != null) {
-                store.replaceToken(baseUrl, pending)
-                val clientId = try {
-                    verifyToken()
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    store.replaceToken(baseUrl, previous)
-                    throw e
-                } catch (e: Exception) {
-                    store.replaceToken(baseUrl, previous)
-                    if (!isUnauthorized(e)) return RotationOutcome.Pending
-                    // 候选 401 = 未生效。再探旧凭据：旧凭据仍可用说明服务端
-                    // 未 commit 旧候选（commit 成功即作废旧 token），可安全
-                    // stage 新候选重试；旧凭据也失效则保留原候选待核验。
-                    try {
-                        verifyToken()
-                    } catch (probe: kotlinx.coroutines.CancellationException) {
-                        throw probe
-                    } catch (_: Exception) {
-                        return RotationOutcome.Pending
-                    }
-                    return rotateWithNewCandidate(baseUrl, store)
+    }
+
+    fun performRotation(baseUrl: String): RotationOutcome {
+        if (!rotationBusy.compareAndSet(false, true)) return RotationOutcome.Busy
+        try {
+            return synchronized(rotationLock) {
+                checkBackendUnchanged(baseUrl)
+                val store = rotationStore
+                val pending = store.pendingToken(baseUrl)
+                if (pending != null) {
+                    recoverPending(baseUrl, store, pending)
+                } else {
+                    val candidate = generateCandidateToken()
+                    store.stagePending(baseUrl, candidate)
+                    commitCandidate(baseUrl, store, candidate)
                 }
-                if (clientId.isNotEmpty() && clientId != store.clientId()) {
-                    store.replaceToken(baseUrl, previous)
-                    throw IllegalStateException("服务端返回的客户端身份不一致")
-                }
-                store.commitPending(baseUrl, pending)
-                return RotationOutcome.Recovered
             }
-            // 当前凭据已丢失（KeyStore 损坏等）：直接用候选核验。
-            store.replaceToken(baseUrl, pending)
-            val clientId = try {
-                verifyToken()
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
+        } finally {
+            rotationBusy.set(false)
+        }
+    }
+
+    /// 已有 pending：先核验候选本身。候选 401 时探旧凭据——旧凭据
+    /// 仍可用说明服务端未 commit 该候选（commit 成功即作废旧
+    /// token），可重提交同一候选；旧凭据也失效则保留候选待下轮
+    /// 核验（commit 可能刚落地，核验与探活之间存在竞态窗口）。
+    private fun recoverPending(
+        baseUrl: String,
+        store: RotationStore,
+        pending: String,
+    ): RotationOutcome {
+        checkBackendUnchanged(baseUrl)
+        val clientId = try {
+            rotationHttp.verify(pending)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isUnauthorized(e)) return RotationOutcome.Pending
+            val current = store.currentToken(baseUrl) ?: return RotationOutcome.Pending
+            checkBackendUnchanged(baseUrl)
+            try {
+                rotationHttp.verify(current)
+            } catch (probe: kotlinx.coroutines.CancellationException) {
+                throw probe
             } catch (_: Exception) {
                 return RotationOutcome.Pending
             }
-            if (clientId.isNotEmpty() && clientId != store.clientId()) {
-                throw IllegalStateException("服务端返回的客户端身份不一致")
-            }
-            store.commitPending(baseUrl, pending)
-            return RotationOutcome.Recovered
+            return commitCandidate(baseUrl, store, pending)
         }
-        rotateWithNewCandidate(baseUrl, store)
+        if (clientId.isNotEmpty() && clientId != store.clientId()) {
+            identityMismatch(baseUrl, store)
+        }
+        store.commitPending(baseUrl, pending)
+        return RotationOutcome.Recovered
     }
 
-    /// stage 新候选并 commit。调用方须已持有 rotationLock。
-    private fun rotateWithNewCandidate(baseUrl: String, store: RotationStore): RotationOutcome {
-        val candidate = generateCandidateToken()
-        store.stagePending(baseUrl, candidate)
+    /// 提交候选并按结果分类处置。调用方须已持有 rotationLock。
+    private fun commitCandidate(
+        baseUrl: String,
+        store: RotationStore,
+        candidate: String,
+    ): RotationOutcome {
+        checkBackendUnchanged(baseUrl)
         val clientId = try {
-            rotateCommit(candidate)
+            rotationHttp.commit(candidate)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: RotationRejectedException) {
             store.clearPending(baseUrl)
             throw e
         } catch (e: HttpStatusException) {
-            // 明确的客户端错误 = 请求被拒、commit 未生效，可丢弃候选；
-            // 401/408/409/429/5xx 均属不确定形态，保留候选待核验。
-            if (e.code in setOf(400, 403, 404, 405, 410, 422)) {
+            if (e.code in DefiniteRejectCodes) {
                 store.clearPending(baseUrl)
                 throw e
             }
@@ -423,10 +492,17 @@ object Api {
             return RotationOutcome.Pending
         }
         if (clientId.isNotEmpty() && clientId != store.clientId()) {
-            return RotationOutcome.Pending
+            identityMismatch(baseUrl, store)
         }
         store.commitPending(baseUrl, candidate)
         return RotationOutcome.Committed
+    }
+
+    /// 身份不一致终态：清候选、置需重新配对标志并抛出，不再循环重试。
+    private fun identityMismatch(baseUrl: String, store: RotationStore): Nothing {
+        store.clearPending(baseUrl)
+        repairFlagStore(baseUrl, true)
+        throw RotationIdentityMismatchException()
     }
 
     /// 候选凭据：64 位 base64url（无填充），与 Windows 端一致。
