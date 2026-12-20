@@ -160,6 +160,8 @@ public partial class ActivityPage : UserControl
         };
         Unloaded += (_, _) =>
         {
+            _loadGen++;
+            _fosterLoadGen++;
             var ctx = GlobalAccountContext.Instance;
             ctx.CurrentChanged -= OnContextChanged;
             ctx.AccountsLoaded -= OnAccountsLoaded;
@@ -305,9 +307,9 @@ public partial class ActivityPage : UserControl
 
     private void LoadWeekly()
     {
-        _manualIds.Clear();
-
         var week = CurrentWeekKey();
+        if (_weeklyWeek != week)
+            _manualIds.Clear();
         var done = new HashSet<int>();
         try
         {
@@ -375,8 +377,8 @@ public partial class ActivityPage : UserControl
         }
         WeeklyList.ItemsSource = null;
         WeeklyList.ItemsSource = _weekly;
-        UpdateWeeklySummary();
         _weeklyWeek = week;
+        UpdateWeeklySummary();
     }
 
     /// <summary>用户手动勾/取消过的条目（自动判定不再覆盖）。</summary>
@@ -426,7 +428,10 @@ public partial class ActivityPage : UserControl
     private void ApplyWeeklySignals(OasActivityApi.WeeklySignals? sig,
         OasActivityApi.ActivityBoard? board)
     {
-        EnsureWeeklyCurrent();
+        if (!EnsureWeeklyCurrent())
+        {
+            return;
+        }
 
         foreach (var item in _weekly)
         {
@@ -492,8 +497,11 @@ public partial class ActivityPage : UserControl
 
         void AutoSet(int id, bool done)
         {
-            // 信号来自当前 board；若此处跨周，重载后仍将该信号应用到新周清单。
-            EnsureWeeklyCurrent();
+            // 若此处跨周，丢弃该信号。
+            if (!EnsureWeeklyCurrent())
+            {
+                return;
+            }
 
             var item = _weekly.FirstOrDefault(x => x.Id == id);
             if (item is null || !done || _manualIds.Contains(id) || item.Done)
