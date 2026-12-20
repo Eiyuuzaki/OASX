@@ -157,6 +157,12 @@ void main() {
           "import '../ui/common/c.dart' if (dart.library.io) '../ui/skeleton/a.dart';\n",
     );
 
+    write(
+      'state/multiline.dart',
+      "import '../ui/common/c.dart'\n"
+          "    if (dart.library.io) '../ui/skeleton/a.dart';\n",
+    );
+
     final parsed = _parseLib(lib);
     expect(parsed.map((e) => '${e.from} -> ${e.to}').toSet(), {
       'state/s.dart -> ui/settings/b.dart',
@@ -165,6 +171,8 @@ void main() {
       'ui/settings/d.dart -> ui/skeleton/a.dart',
       'ui/settings/d.dart -> ui/common/c.dart',
       'ui/settings/d.dart -> ui/settings/b.dart',
+      'state/multiline.dart -> ui/common/c.dart',
+      'state/multiline.dart -> ui/skeleton/a.dart',
     });
   });
 }
@@ -201,10 +209,10 @@ List<_Edge> _parseLib(Directory lib) {
 
 /// import / export 行里的全部字符串，条件 import 的分支也算。
 Iterable<String> _directives(String source) sync* {
-  final line = RegExp(r'''^\s*(?:import|export)\s+(.+)$''', multiLine: true);
+  final line = RegExp(r'''^\s*(?:import|export)\b[\s\S]*?;''', multiLine: true);
   final quoted = RegExp(r'''['"]([^'"]+)['"]''');
   for (final match in line.allMatches(source)) {
-    for (final spec in quoted.allMatches(match.group(1)!)) {
+    for (final spec in quoted.allMatches(match.group(0)!)) {
       yield spec.group(1)!;
     }
   }
@@ -234,7 +242,7 @@ String? _layer(String path) {
 const _bottom = {'common', 'themes'};
 
 String? _violation(_Edge edge) {
-  if (_generated(edge.to)) return null;
+  if (_generated(edge.from) || _generated(edge.to)) return null;
   final from = _layer(edge.from);
   final to = _layer(edge.to);
   if (from == null || to == null || from == to) return null;
@@ -249,6 +257,7 @@ String? _violation(_Edge edge) {
 String? _stateViolation(_Edge edge) {
   final from = edge.from;
   final to = edge.to;
+  if (_generated(from) || _generated(to)) return null;
   if (!from.startsWith('state/') || !to.startsWith('state/')) return null;
   final fromParts = from.split('/');
   final toParts = to.split('/');
