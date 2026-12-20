@@ -201,6 +201,14 @@ internal static class WeeklyCrossWeekTests
                 "周常存储按账号作用域隔离");
             Check(src.Contains("OasSettings.Set(_weeklyScope", StringComparison.Ordinal),
                 "SaveWeekly 用清单所属作用域键写入");
+            var saveWeekly = SourceFiles.Slice(src, "private void SaveWeekly()",
+                "private void ApplyWeeklySignals");
+            var scopeGuard = saveWeekly.IndexOf("string.IsNullOrEmpty(_weeklyScope)",
+                StringComparison.Ordinal);
+            var scopeWrite = saveWeekly.IndexOf("OasSettings.Set(_weeklyScope",
+                StringComparison.Ordinal);
+            Check(scopeGuard >= 0 && scopeWrite >= 0 && scopeGuard < scopeWrite,
+                "SaveWeekly 空作用域守卫在写入之前");
             Check(src.Contains("_weeklyScope == WeeklyStorageKey()", StringComparison.Ordinal),
                 "EnsureWeeklyCurrent 把 scope 变化视为重载");
             Check(src.Contains("_lastBoardWeek != boardWeek", StringComparison.Ordinal),

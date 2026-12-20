@@ -441,6 +441,13 @@ public partial class ActivityPage : UserControl
             return;
         }
 
+        // 清单未加载时作用域为空，禁止写入空键；EnsureWeeklyCurrent
+        // 正常已保证非空（WeeklyStorageKey 永不为空），此为纵深防御。
+        if (string.IsNullOrEmpty(_weeklyScope))
+        {
+            return;
+        }
+
         try
         {
             // 写入键与周标识都用内存清单所属的 _weeklyScope/_weeklyWeek：
