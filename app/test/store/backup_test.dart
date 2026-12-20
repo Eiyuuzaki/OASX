@@ -5,6 +5,7 @@ import 'package:archive/archive.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oasx/store/backup.dart';
+import 'package:oasx/store/blob_store/blob_store.dart';
 import 'package:oasx/store/blob_store/blob_store_io.dart';
 import 'package:oasx/store/structured_store/database.dart';
 import 'package:oasx/store/structured_store/drift_store.dart';
@@ -65,6 +66,61 @@ void main() {
     expect(await blobs.read('themes/extra.txt'), [3]);
   });
 
+  test('非法 Blob 路径时恢复不改变原状态', () async {
+    await store.write('ui.theme_mode', '"light"', domain: 'ui');
+    await blobs.writeAtomic('themes/a.txt', Uint8List.fromList([9]));
+    final archive = Archive()
+      ..addFile(
+        ArchiveFile.string('manifest.json', '{"format":1,"schemaVersion":1}'),
+      )
+      ..addFile(
+        ArchiveFile.string(
+          'structured.json',
+          '{"version":1,"kv":[{"key":"ui.theme_mode","valueJson":"\\"dark\\"","domain":"ui","destroyKey":null,"expireAt":null,"updatedAt":"2024-01-01T00:00:00.000Z"}]}',
+        ),
+      )
+      ..addFile(ArchiveFile.bytes('blobs/themes/a.txt', [1]))
+      ..addFile(ArchiveFile.bytes('blobs/../../escape', [2]));
+
+    await expectLater(
+      backup.restore(Uint8List.fromList(ZipEncoder().encode(archive))),
+      throwsArgumentError,
+    );
+    expect((await store.read('ui.theme_mode'))!.valueJson, '"light"');
+    expect(await blobs.read('themes/a.txt'), [9]);
+    expect((await blobs.list('')).map((entry) => entry.path), ['themes/a.txt']);
+  });
+
+  test('Blob 中途写失败时回滚已写内容与结构化数据', () async {
+    await store.write('ui.theme_mode', '"light"', domain: 'ui');
+    await blobs.writeAtomic('themes/a.txt', Uint8List.fromList([9]));
+    final archive = Archive()
+      ..addFile(
+        ArchiveFile.string('manifest.json', '{"format":1,"schemaVersion":1}'),
+      )
+      ..addFile(
+        ArchiveFile.string(
+          'structured.json',
+          '{"version":1,"kv":[{"key":"ui.theme_mode","valueJson":"\\"dark\\"","domain":"ui","destroyKey":null,"expireAt":null,"updatedAt":"2024-01-01T00:00:00.000Z"}]}',
+        ),
+      )
+      ..addFile(ArchiveFile.bytes('blobs/themes/a.txt', [1]))
+      ..addFile(ArchiveFile.bytes('blobs/themes/c.txt', [3]))
+      ..addFile(ArchiveFile.bytes('blobs/themes/b.txt', [2]));
+    final failingBackup = BackupService(
+      structured: store,
+      blobs: _FailingBlobStore(blobs),
+    );
+
+    await expectLater(
+      failingBackup.restore(Uint8List.fromList(ZipEncoder().encode(archive))),
+      throwsStateError,
+    );
+    expect((await store.read('ui.theme_mode'))!.valueJson, '"light"');
+    expect(await blobs.read('themes/a.txt'), [9]);
+    expect((await blobs.list('')).map((entry) => entry.path), ['themes/a.txt']);
+  });
+
   test('缺 manifest.json 或格式不认识时明确失败', () async {
     final empty = Archive()
       ..addFile(ArchiveFile.string('structured.json', '{}'));
@@ -95,4 +151,34 @@ void main() {
       throwsFormatException,
     );
   });
+}
+
+final class _FailingBlobStore implements BlobStore {
+  _FailingBlobStore(this.delegate);
+
+  final BlobStore delegate;
+
+  @override
+  Future<List<BlobEntry>> list(String dir) => delegate.list(dir);
+
+  @override
+  Future<Uint8List> read(String path) => delegate.read(path);
+
+  @override
+  Future<void> writeAtomic(String path, Uint8List bytes) async {
+    if (path == 'themes/b.txt') {
+      throw StateError('写入失败');
+    }
+    await delegate.writeAtomic(path, bytes);
+  }
+
+  @override
+  Future<void> writeFolder(String dir, Map<String, Uint8List> files) =>
+      delegate.writeFolder(dir, files);
+
+  @override
+  Future<void> delete(String path) => delegate.delete(path);
+
+  @override
+  Future<({int used, int? quota})> usage() => delegate.usage();
 }

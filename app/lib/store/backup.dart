@@ -82,27 +82,70 @@ final class BackupService {
     }
 
     final snapshot = _jsonEntry(archive, 'structured.json');
-    await structured.restore(snapshot);
     final kvRecords = (snapshot['kv'] as List?)?.length ?? 0;
 
-    var restoredBlobs = 0;
-    final restored = <String>{};
+    final restored = <String, Uint8List>{};
     for (final file in archive.files) {
       if (!file.isFile || !file.name.startsWith('blobs/')) continue;
       final path = file.name.substring('blobs/'.length);
       if (path.isEmpty) continue;
-      if (!restored.add(path)) {
+      if (restored.containsKey(path)) {
         problems.add('备份包里有重复的 Blob：$path');
       }
-      await blobs.writeAtomic(path, file.readBytes() ?? Uint8List(0));
-      restoredBlobs++;
+      restored[path] = file.readBytes() ?? Uint8List(0);
+    }
+    for (final path in restored.keys) {
+      _validateBlobPath(path);
+    }
+
+    final oldSnapshot = await structured.snapshot();
+    final existingPaths = {
+      for (final entry in await blobs.list('')) entry.path,
+    };
+    final oldBlobs = <String, Uint8List>{};
+    for (final path in restored.keys) {
+      if (existingPaths.contains(path)) {
+        oldBlobs[path] = await blobs.read(path);
+      }
+    }
+
+    final written = <String>[];
+    var structuredAttempted = false;
+    try {
+      for (final entry in restored.entries) {
+        await blobs.writeAtomic(entry.key, entry.value);
+        written.add(entry.key);
+      }
+      structuredAttempted = true;
+      await structured.restore(snapshot);
+    } on Object {
+      for (final path in written) {
+        try {
+          final oldBytes = oldBlobs[path];
+          if (oldBytes != null) {
+            await blobs.writeAtomic(path, oldBytes);
+          } else {
+            await blobs.delete(path);
+          }
+        } on Object {
+          // 回滚失败时继续恢复其余内容。
+        }
+      }
+      if (structuredAttempted) {
+        try {
+          await structured.restore(oldSnapshot);
+        } on Object {
+          // 回滚失败时保留原始错误。
+        }
+      }
+      rethrow;
     }
 
     // 写完之后按目录对账：索引里有的必须读得到，大小要和包里一致。
     final onDisk = {
       for (final entry in await blobs.list('')) entry.path: entry.size,
     };
-    for (final path in restored) {
+    for (final path in restored.keys) {
       final size = onDisk[path];
       if (size == null) {
         problems.add('恢复后找不到 Blob：$path');
@@ -114,14 +157,27 @@ final class BackupService {
       }
     }
     for (final path in onDisk.keys) {
-      if (!restored.contains(path)) problems.add('介质里有备份包之外的 Blob：$path');
+      if (!restored.containsKey(path)) problems.add('介质里有备份包之外的 Blob：$path');
     }
 
     return BackupRestoreReport(
       kvRecords: kvRecords,
-      blobs: restoredBlobs,
+      blobs: restored.length,
       problems: problems,
     );
+  }
+
+  void _validateBlobPath(String path) {
+    // 与 BlobStore 分段规则保持一致，见 docs/openspec/changes/storage-architecture/design.md「BlobStore」。
+    for (final segment in path.split('/')) {
+      if (segment.isEmpty ||
+          segment == '.' ||
+          segment == '..' ||
+          segment.contains(r'\') ||
+          RegExp(r'^[A-Za-z]:').hasMatch(segment)) {
+        throw ArgumentError.value(path, 'path', '非法 Blob 路径');
+      }
+    }
   }
 
   Map<String, Object?> _jsonEntry(Archive archive, String name) {
