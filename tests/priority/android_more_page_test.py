@@ -17,11 +17,14 @@ def main():
         'onOpen = { tool = it }',
         'onOpenTools = { showMore = true }',
         'onOpenMore = { showMore = true }',
+        'startupWarning = startupWarning',
+        'startupWarning?.let { snackbar.showSnackbar(it',
+        'startupWarning: String?',
     ]:
         assert token in main_kt, token
     for forbidden in ['onOpenTools = { tool = ToolPage.Huijuan }', 'onOpenMore = { tool = null }']:
         assert forbidden not in main_kt, forbidden
-    print('PASS: MorePage reachable from home, back key unwinds tool -> grid, tabs reset secondary pages')
+    print('PASS: MorePage reachable from home, back key unwinds tool -> grid, tabs reset secondary pages; startupWarning propagation and rendering locked')
 
 
 if __name__ == "__main__":

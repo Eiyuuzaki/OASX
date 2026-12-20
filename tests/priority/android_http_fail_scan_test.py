@@ -7,9 +7,9 @@ HttpStatusException.code；任何绕过 fail() 手写抛 HTTP 状态的路径
 2. HttpStatusException 只在 fail() 内构造（throw HttpStatusException 仅一处）；
 3. 不存在手写 "HTTP 401" 类子串判定（401 判定走 e.code 类型比较）。
 
-判定窗口通过括号配平定位条件结束位置，再配平大括号确定条件块；
-无块时检查条件结束行。窗口内先剥离注释与字符串，再检查 fail( 调用形式，
-避免注释/字符串假通过，并覆盖多行条件。
+判定窗口从判定点开始，依据剥离注释与字符串后的文本定位条件结束位置。
+条件后是块时窗口覆盖配平后的整个块；否则覆盖受辖语句，包括跨行语句
+及 lambda 等括号内换行。窗口内检查 fail( 调用形式，避免注释或字符串假通过。
 """
 import pathlib
 import re
@@ -89,16 +89,176 @@ def _strip_comments_and_strings(text):
     return "".join(result)
 
 
+def _find_condition_close(stripped, match_start):
+    """从判定点向前定位条件左括号，再向后定位配平的右括号。"""
+    depth = 0
+    cond_open = None
+    for pos in range(match_start - 1, -1, -1):
+        if stripped[pos] == ")":
+            depth += 1
+        elif stripped[pos] == "(":
+            if depth == 0:
+                cond_open = pos
+                break
+            depth -= 1
+
+    if cond_open is None:
+        return None
+
+    depth = 0
+    for pos in range(cond_open, len(stripped)):
+        if stripped[pos] == "(":
+            depth += 1
+        elif stripped[pos] == ")":
+            depth -= 1
+            if depth == 0:
+                return pos
+    return None
+
+
+def _find_block_end(stripped, brace_start):
+    """定位块的配平结束位置，返回右花括号之后的位置。"""
+    depth = 0
+    for pos in range(brace_start, len(stripped)):
+        if stripped[pos] == "{":
+            depth += 1
+        elif stripped[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                return pos + 1
+    return len(stripped)
+
+
+def _find_statement_end(stripped, start):
+    """定位无块受辖语句的结束位置。"""
+    pos = start
+    while pos < len(stripped) and stripped[pos].isspace():
+        pos += 1
+
+    paren_depth = 0
+    bracket_depth = 0
+    brace_depth = 0
+    while pos < len(stripped):
+        char = stripped[pos]
+        depth_zero = paren_depth == 0 and bracket_depth == 0 and brace_depth == 0
+
+        if char == "}" and brace_depth == 0:
+            return pos
+
+        if depth_zero:
+            if char == "\n":
+                return pos
+            if char == ";":
+                return pos + 1
+            # else 分支不属于 if 的受辖语句：深度 0 的 else 处截止，
+            # 防 else 内的 fail( 假通过（如 if (...) log() else fail()）。
+            if stripped.startswith("else", pos) and (
+                pos + 4 >= len(stripped)
+                or not (stripped[pos + 4].isalnum() or stripped[pos + 4] == "_")
+            ):
+                return pos
+
+        if char == "(":
+            paren_depth += 1
+        elif char == ")":
+            paren_depth = max(0, paren_depth - 1)
+        elif char == "[":
+            bracket_depth += 1
+        elif char == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+        elif char == "{":
+            brace_depth += 1
+        elif char == "}":
+            brace_depth = max(0, brace_depth - 1)
+        pos += 1
+
+    return len(stripped)
+
+
+def _assert_site_calls_fail(text, match, label):
+    """检查单个判定点的受辖语句窗口是否调用 fail(。"""
+    stripped = _strip_comments_and_strings(text)
+    cond_close = _find_condition_close(stripped, match.start())
+
+    if cond_close is not None:
+        pos = cond_close + 1
+    else:
+        # 条件括号无法定位时，从判定点后采用同一受辖语句抽取逻辑。
+        pos = match.end()
+
+    while pos < len(stripped) and (stripped[pos].isspace() or stripped[pos] == ")"):
+        pos += 1
+
+    if pos < len(stripped) and stripped[pos] == "{":
+        end = _find_block_end(stripped, pos)
+    else:
+        end = _find_statement_end(stripped, pos)
+
+    window = stripped[match.start():end]
+    assert re.search(r"(?<![A-Za-z0-9_.])fail\s*\(", window), (
+        f"{label}: 含无块下一行形态的受辖语句未调用 fail()"
+    )
+
+
+def _run_synthetic_tests():
+    """用合成 Kotlin 片段验证判定窗口抽取。"""
+    pattern = re.compile(r"!\s*resp\.isSuccessful")
+    cases = [
+        ("同行 fail 通过", "if (!resp.isSuccessful) fail(resp)\n", True),
+        ("块形式通过", "if (!resp.isSuccessful) { fail(resp) }\n", True),
+        ("无块下一行 fail 通过", "if (!resp.isSuccessful)\n    fail(resp)\n", True),
+        ("无块下一行 throw 必须失败", "if (!resp.isSuccessful)\n    throw Error()\n", False),
+        (
+            "块内仅注释 fail 必须失败",
+            "if (!resp.isSuccessful) {\n    // fail(resp)\n    throw Error()\n}\n",
+            False,
+        ),
+        (
+            "多行条件与块通过",
+            "if (\n    !resp.isSuccessful\n) {\n    fail(resp)\n}\n",
+            True,
+        ),
+        (
+            "无块多行 fail 调用通过",
+            "if (!resp.isSuccessful)\n    fail(\n        resp\n    )\n",
+            True,
+        ),
+        (
+            "受辖 throw 后续 fail 不得假通过",
+            "if (!resp.isSuccessful)\n    throw Error()\nfail(resp)\n",
+            False,
+        ),
+        (
+            "else 分支 fail 不得假通过",
+            "if (!resp.isSuccessful) log() else fail(resp)\n",
+            False,
+        ),
+    ]
+
+    for name, text, should_pass in cases:
+        matches = list(pattern.finditer(text))
+        try:
+            assert matches, f"{name}: 合成文本未找到判定点"
+            for match in matches:
+                _assert_site_calls_fail(text, match, name)
+        except AssertionError as error:
+            if should_pass:
+                raise AssertionError(f"合成用例「{name}」未通过：{error}") from error
+        else:
+            if not should_pass:
+                raise AssertionError(f"合成用例「{name}」应抛出 AssertionError")
+
+    print(f"合成自测通过：{len(cases)} 个用例")
+
+
 def main():
+    _run_synthetic_tests()
+
     root = pathlib.Path(__file__).resolve().parents[2]
     mobile = root / "android/app/src/main/java/com/oas/oasx/mobile"
     api = (mobile / "net/Api.kt").read_text(encoding="utf-8")
     errors = (mobile / "data/ErrorsApi.kt").read_text(encoding="utf-8")
 
-    # 判定点定位走全文正则。向前配平括号找到 if 条件左括号，
-    # 再向后配平到条件右括号，并跳过空白定位块；无块时检查条件结束行。
-    # 若找不到条件左括号，则回退到旧式从判定点后定位块/行的方式。
-    # 无块且 fail( 位于下一行的写法不在条件结束行内，须改为带块或同行。
     status_sites = list(re.finditer(r"!\s*resp\.isSuccessful", api))
     assert status_sites, "Api.kt 未找到 !resp.isSuccessful 判定点"
     for match in status_sites:
@@ -108,83 +268,7 @@ def main():
         if line_end == -1:
             line_end = len(api)
         line_text = api[line_start:line_end].strip()
-
-        depth = 0
-        cond_open = None
-        for pos in range(match.start() - 1, -1, -1):
-            if api[pos] == ")":
-                depth += 1
-            elif api[pos] == "(":
-                if depth == 0:
-                    cond_open = pos
-                    break
-                depth -= 1
-
-        if cond_open is not None:
-            depth = 0
-            cond_close = None
-            for pos in range(cond_open, len(api)):
-                if api[pos] == "(":
-                    depth += 1
-                elif api[pos] == ")":
-                    depth -= 1
-                    if depth == 0:
-                        cond_close = pos
-                        break
-
-            if cond_close is not None:
-                pos = cond_close + 1
-                while pos < len(api) and api[pos].isspace():
-                    pos += 1
-                if pos < len(api) and api[pos] == "{":
-                    brace_depth = 0
-                    end = pos
-                    while end < len(api):
-                        if api[end] == "{":
-                            brace_depth += 1
-                        elif api[end] == "}":
-                            brace_depth -= 1
-                            if brace_depth == 0:
-                                end += 1
-                                break
-                        end += 1
-                    window = api[match.start():end]
-                else:
-                    end = api.find("\n", cond_close)
-                    if end == -1:
-                        end = len(api)
-                    window = api[match.start():end]
-            else:
-                cond_open = None
-
-        if cond_open is None:
-            # 异常形态兜底：沿用从判定点后跳空白定位块/行的旧行为。
-            pos = match.end()
-            while pos < len(api) and (api[pos].isspace() or api[pos] == ")"):
-                pos += 1
-            if pos < len(api) and api[pos] == "{":
-                depth = 0
-                end = pos
-                while end < len(api):
-                    if api[end] == "{":
-                        depth += 1
-                    elif api[end] == "}":
-                        depth -= 1
-                        if depth == 0:
-                            end += 1
-                            break
-                    end += 1
-                window = api[match.start():end]
-            else:
-                next_line_end = api.find("\n", line_end + 1)
-                if next_line_end == -1:
-                    next_line_end = len(api)
-                window = api[match.start():next_line_end]
-
-        stripped_window = _strip_comments_and_strings(window)
-        assert re.search(r"(?<![A-Za-z0-9_.])fail\s*\(", stripped_window), (
-            f"非 2xx 判定点未走 fail()，第 {line_no} 行: {line_text}"
-        )
+        _assert_site_calls_fail(api, match, f"非 2xx 判定点，第 {line_no} 行: {line_text}")
 
     throw_sites = re.findall(r"throw HttpStatusException\(", api)
     assert len(throw_sites) == 1, f"HttpStatusException 构造点应仅 fail() 一处，实际 {len(throw_sites)} 处"
