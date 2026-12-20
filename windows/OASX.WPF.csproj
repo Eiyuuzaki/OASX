@@ -13,6 +13,8 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <OasxRequireSigning Condition="'$(OasxRequireSigning)' == ''">false</OasxRequireSigning>
     <OasxSigningCertSubject Condition="'$(OasxSigningCertSubject)' == ''">CN=OASX Dev</OasxSigningCertSubject>
+    <!-- CI 导入证书后传 thumbprint 走 /sha1 精确选证（同 subject 多证书时 /n 可能选错）；本地未传时回退 /n 按 subject 选。 -->
+    <OasxSigningThumbprint Condition="'$(OasxSigningThumbprint)' == ''"></OasxSigningThumbprint>
   </PropertyGroup>
 
   <ItemGroup>
@@ -44,10 +46,10 @@
        SignPublish 签发布目录 apphost——publish 复制的是 obj 下 apphost，只签 Build
        产物不能保证发布目录中的 oasx.exe 已签名，故两处都签。 -->
   <Target Name="SignOutput" AfterTargets="Build" Condition="Exists('$(TargetDir)$(AssemblyName).exe')">
-    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\sign-output.ps1&quot; -TargetPath &quot;$(TargetDir)$(AssemblyName).exe&quot; -Required &quot;$(OasxRequireSigning)&quot; -Subject &quot;$(OasxSigningCertSubject)&quot;" />
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\sign-output.ps1&quot; -TargetPath &quot;$(TargetDir)$(AssemblyName).exe&quot; -Required &quot;$(OasxRequireSigning)&quot; -Subject &quot;$(OasxSigningCertSubject)&quot; -Thumbprint &quot;$(OasxSigningThumbprint)&quot;" />
   </Target>
   <Target Name="SignPublish" AfterTargets="Publish" Condition="Exists('$(PublishDir)$(AssemblyName).exe')">
-    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\sign-output.ps1&quot; -TargetPath &quot;$(PublishDir)$(AssemblyName).exe&quot; -Required &quot;$(OasxRequireSigning)&quot; -Subject &quot;$(OasxSigningCertSubject)&quot;" />
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\sign-output.ps1&quot; -TargetPath &quot;$(PublishDir)$(AssemblyName).exe&quot; -Required &quot;$(OasxRequireSigning)&quot; -Subject &quot;$(OasxSigningCertSubject)&quot; -Thumbprint &quot;$(OasxSigningThumbprint)&quot;" />
   </Target>
 
 </Project>

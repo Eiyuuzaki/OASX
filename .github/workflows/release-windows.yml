@@ -154,21 +154,34 @@ jobs:
           if (-not $env:PFX_BASE64) {
             Write-Warning "未配置 OASX_SIGNING_PFX_BASE64 secret，本次构建产物将未签名。"
             "require_signing=false" >> $env:GITHUB_OUTPUT
+            "signing_thumbprint=" >> $env:GITHUB_OUTPUT
             exit 0
           }
           $pfx = Join-Path $env:RUNNER_TEMP "oasx-signing.pfx"
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
-          $secure = ConvertTo-SecureString $env:PFX_PASSWORD -AsPlainText -Force
-          Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $secure | Out-Null
-          Remove-Item $pfx -Force
+          try {
+            # 无密码 PFX：ConvertTo-SecureString "" 绑定失败，改空 SecureString。
+            if ([string]::IsNullOrEmpty($env:PFX_PASSWORD)) {
+              $secure = New-Object System.Security.SecureString
+            } else {
+              $secure = ConvertTo-SecureString $env:PFX_PASSWORD -AsPlainText -Force
+            }
+            $certificates = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $secure)
+            $thumbprint = $certificates | Select-Object -First 1 -ExpandProperty Thumbprint
+          } finally {
+            # 私钥文件无论导入成败都删除，不在 runner 上残留。
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
           "require_signing=true" >> $env:GITHUB_OUTPUT
-          Write-Output "signing certificate imported; signing required"
+          "signing_thumbprint=$thumbprint" >> $env:GITHUB_OUTPUT
+          Write-Output "signing certificate imported; thumbprint=$thumbprint; signing required"
 
       - name: Publish (self-contained win-x64)
         env:
           VERSION: ${{ steps.version.outputs.version }}
           REQUIRE_SIGNING: ${{ steps.cert.outputs.require_signing }}
-        run: dotnet publish windows/OASX.WPF.csproj -c Release -r win-x64 --self-contained -p:Version=$env:VERSION -p:OasxRequireSigning=$env:REQUIRE_SIGNING
+          SIGNING_THUMBPRINT: ${{ steps.cert.outputs.signing_thumbprint }}
+        run: dotnet publish windows/OASX.WPF.csproj -c Release -r win-x64 --self-contained -p:Version=$env:VERSION -p:OasxRequireSigning=$env:REQUIRE_SIGNING -p:OasxSigningThumbprint=$env:SIGNING_THUMBPRINT
 
       - name: Detect Windows signing status
         id: signing
@@ -209,13 +222,19 @@ jobs:
       - name: Package zip
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          SIGNING_STATUS: ${{ steps.signing.outputs.signing_status }}
         shell: pwsh
         run: |
           $dir = "windows/bin/Release/net8.0-windows/win-x64/publish"
           Get-ChildItem $dir -Filter *.log -ErrorAction SilentlyContinue | Remove-Item -Force
-          $signature = Get-AuthenticodeSignature (Join-Path $dir "oasx.exe")
-          # 导出条件与签名状态判定一致：仅 Valid/NotTrusted 才导出证书。
-          if ($signature.SignerCertificate -and $signature.Status -in @("Valid", "NotTrusted")) {
+          # 签名状态只在 Detect 步骤判定（Valid/NotTrusted 均为已签名），
+          # Package 只消费结论，不再重复判定 Status 造成口径漂移。
+          if ($env:SIGNING_STATUS -in @("signed", "signed-untrusted")) {
+            $signature = Get-AuthenticodeSignature (Join-Path $dir "oasx.exe")
+            if (-not $signature.SignerCertificate) {
+              Write-Error "签名状态为 $env:SIGNING_STATUS，但 oasx.exe 无签名证书对象，签名回归。"
+              exit 1
+            }
             Export-Certificate -Cert $signature.SignerCertificate -FilePath (Join-Path $dir "oasx-dev.cer") -Type CERT | Out-Null
           } else {
             Write-Warning "oasx.exe 未签名，跳过证书导出。"
