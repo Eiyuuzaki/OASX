@@ -5,6 +5,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 
@@ -16,8 +17,16 @@ object AuthStore {
     private const val RepairPrefix = "auth.repair."
     private val lock = Any()
 
+    /// 测试注入点：JVM 单元测试无 Android Context，经此注入假
+    /// SharedPreferences；生产路径为 null，走 Prefs（MainActivity
+    /// onCreate 先 Prefs.init，未 init 时 prefs() 大声抛错，
+    /// 不再静默按未置标志处理）。
+    internal var prefsOverride: SharedPreferences? = null
+
+    private fun prefs(): SharedPreferences = prefsOverride ?: Prefs.get()
+
     fun clientId(): String = synchronized(lock) {
-        val prefs = Prefs.get()
+        val prefs = prefs()
         prefs.getString(ClientIdKey, null)?.takeIf { it.isNotBlank() }?.let { return@synchronized it }
         val created = UUID.randomUUID().toString()
         // commit() 同步落盘：client_id 是服务端授权身份，apply() 异步写盘
@@ -32,14 +41,14 @@ object AuthStore {
     /// 解密失败（KeyStore 密钥丢失/失效、密文损坏）时删除坏凭据并返回 null，按未配对处理，不向请求链抛异常。
     fun tokenFor(baseUrl: String): String? = synchronized(lock) {
         val canonical = canonicalBase(baseUrl)
-        val encoded = Prefs.get().getString(tokenKey(canonical), null) ?: return@synchronized null
+        val encoded = prefs().getString(tokenKey(canonical), null) ?: return@synchronized null
         try {
             AuthCrypto.decrypt(masterKey(), encoded, canonical)
         } catch (e: java.security.GeneralSecurityException) {
-            Prefs.get().edit().remove(tokenKey(canonical)).apply()
+            prefs().edit().remove(tokenKey(canonical)).apply()
             null
         } catch (e: java.security.ProviderException) {
-            Prefs.get().edit().remove(tokenKey(canonical)).apply()
+            prefs().edit().remove(tokenKey(canonical)).apply()
             null
         }
     }
@@ -51,7 +60,7 @@ object AuthStore {
         // 重新配对成功即解除「需重新配对」终态标志，并清掉旧候选，
         // 避免孤儿 pending 被后续轮换误恢复。
         check(
-            Prefs.get().edit().putString(tokenKey(canonical), encoded)
+            prefs().edit().putString(tokenKey(canonical), encoded)
                 .remove(repairKey(canonical)).remove(pendingKey(canonical)).commit()
         ) { "配对凭据保存失败" }
     }
@@ -59,13 +68,11 @@ object AuthStore {
     /// 轮换身份不一致的终态标志：置位后 UI 按未配对展示并提示重新
     /// 配对，避免拿着已损坏的身份反复重试轮换。
     fun needsRepair(baseUrl: String): Boolean = synchronized(lock) {
-        // JVM 单元测试无 Android Context、Prefs 未 init 时按未置标志处理。
-        if (!Prefs.isInitialized()) return@synchronized false
-        Prefs.get().getBoolean(repairKey(baseUrl), false)
+        prefs().getBoolean(repairKey(baseUrl), false)
     }
 
     fun setNeedsRepair(baseUrl: String, value: Boolean) = synchronized(lock) {
-        check(Prefs.get().edit().putBoolean(repairKey(baseUrl), value).commit()) {
+        check(prefs().edit().putBoolean(repairKey(baseUrl), value).commit()) {
             "重新配对标志保存失败"
         }
     }
@@ -73,14 +80,14 @@ object AuthStore {
     /// 轮换候选凭据：commit 请求发出前先落盘，响应丢失时重启后可凭它核验转正。
     fun pendingToken(baseUrl: String): String? = synchronized(lock) {
         val canonical = canonicalBase(baseUrl)
-        val encoded = Prefs.get().getString(pendingKey(canonical), null) ?: return@synchronized null
+        val encoded = prefs().getString(pendingKey(canonical), null) ?: return@synchronized null
         try {
             AuthCrypto.decrypt(masterKey(), encoded, canonical)
         } catch (e: java.security.GeneralSecurityException) {
-            Prefs.get().edit().remove(pendingKey(canonical)).apply()
+            prefs().edit().remove(pendingKey(canonical)).apply()
             null
         } catch (e: java.security.ProviderException) {
-            Prefs.get().edit().remove(pendingKey(canonical)).apply()
+            prefs().edit().remove(pendingKey(canonical)).apply()
             null
         }
     }
@@ -89,7 +96,7 @@ object AuthStore {
         require(token.isNotBlank()) { "pending token must not be blank" }
         val canonical = canonicalBase(baseUrl)
         val encoded = AuthCrypto.encrypt(masterKey(), token, canonical)
-        check(Prefs.get().edit().putString(pendingKey(canonical), encoded).commit()) { "候选凭据保存失败" }
+        check(prefs().edit().putString(pendingKey(canonical), encoded).commit()) { "候选凭据保存失败" }
     }
 
     /// 候选转正：pending 与预期一致才覆盖当前凭据并清空 pending，
@@ -98,7 +105,7 @@ object AuthStore {
         val canonical = canonicalBase(baseUrl)
         check(pendingToken(canonical) == expected) { "候选凭据已变更" }
         // 两个槽位使用同一后端地址作关联数据，直接原子移动已核验的密文。
-        val prefs = Prefs.get()
+        val prefs = prefs()
         val pending = pendingKey(canonical)
         val encoded = checkNotNull(prefs.getString(pending, null))
         check(prefs.edit().putString(tokenKey(canonical), encoded).remove(pending).commit()) {
@@ -107,13 +114,13 @@ object AuthStore {
     }
 
     fun clearPending(baseUrl: String) = synchronized(lock) {
-        check(Prefs.get().edit().remove(pendingKey(baseUrl)).commit()) { "候选凭据清除失败" }
+        check(prefs().edit().remove(pendingKey(baseUrl)).commit()) { "候选凭据清除失败" }
     }
 
     fun clearToken(baseUrl: String) = synchronized(lock) {
         val canonical = canonicalBase(baseUrl)
         check(
-            Prefs.get().edit().remove(tokenKey(canonical)).remove(pendingKey(canonical))
+            prefs().edit().remove(tokenKey(canonical)).remove(pendingKey(canonical))
                 .remove(repairKey(canonical)).commit()
         ) {
             "配对凭据清除失败"
@@ -124,7 +131,21 @@ object AuthStore {
 
     private fun pendingKey(baseUrl: String): String = PendingPrefix + sha256(canonicalBase(baseUrl))
 
-    private fun canonicalBase(baseUrl: String): String = baseUrl.trim().trimEnd('/')
+    /// 凭据槽位键由规范化地址哈希派生：scheme/host 大小写与尾斜杠
+    /// 写法不同也命中同一槽位（读写两侧都经 repairKey/pendingKey/
+    /// tokenKey 内部规范化，不依赖调用方先规范化）。路径部分保留
+    /// 大小写；后端地址不含用户信息，authority 整体小写不影响端口。
+    internal fun canonicalBase(baseUrl: String): String {
+        val trimmed = baseUrl.trim().trimEnd('/')
+        val schemeEnd = trimmed.indexOf("://")
+        if (schemeEnd < 0) return trimmed
+        val authorityStart = schemeEnd + 3
+        val authorityEnd = trimmed.indexOf('/', authorityStart)
+            .let { if (it < 0) trimmed.length else it }
+        return trimmed.substring(0, schemeEnd).lowercase() + "://" +
+            trimmed.substring(authorityStart, authorityEnd).lowercase() +
+            trimmed.substring(authorityEnd)
+    }
     private fun tokenKey(baseUrl: String): String = TokenPrefix + sha256(canonicalBase(baseUrl))
 
     private fun sha256(value: String): String = MessageDigest.getInstance("SHA-256")

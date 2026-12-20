@@ -64,11 +64,10 @@ object Prefs {
         editor.apply()
     }
 
-    /// init 之后可随时取用（MainActivity onCreate 先 init）。
+    /// init 之后可随时取用（MainActivity onCreate 先 init）；
+    /// 未 init 时 lateinit 访问直接抛错，不提供「未初始化按默认值」
+    /// 的静默通道（测试注入走 AuthStore.prefsOverride）。
     fun get(): SharedPreferences = prefs
-
-    /// JVM 单元测试未 init 时供守卫判断（无 Android Context 场景）。
-    fun isInitialized(): Boolean = ::prefs.isInitialized
 
     var backend: String
         get() = prefs.getString("backend", "") ?: ""

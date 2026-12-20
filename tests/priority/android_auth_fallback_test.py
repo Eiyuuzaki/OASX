@@ -9,12 +9,12 @@ def main():
     body = store[start:store.index('fun saveToken', start)]
 
     assert 'fun hasToken(baseUrl: String): Boolean = tokenFor(baseUrl) != null' in store
-    assert 'Prefs.get().contains(tokenKey(baseUrl))' not in store
+    assert 'prefs().contains(tokenKey(baseUrl))' not in store
     for token in [
         'AuthCrypto.decrypt(masterKey(), encoded, canonical)',
         'catch (e: java.security.GeneralSecurityException)',
         'catch (e: java.security.ProviderException)',
-        'Prefs.get().edit().remove(tokenKey(canonical)).apply()',
+        'prefs().edit().remove(tokenKey(canonical)).apply()',
     ]:
         assert token in body, token
     assert body.count('remove(tokenKey(canonical))') == 2
