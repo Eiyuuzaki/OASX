@@ -5,7 +5,7 @@
 # 证书选择：传 -Thumbprint 时按 thumbprint 精确匹配并用 /sha1 签名
 # （CI 导入证书后传值，同 subject 多证书时 /n 可能选错）；未传时
 # 回退按 -Subject 用 /n 选证（本地手动签名路径）。
-# 时间戳 /tr 依赖外网：带时间戳失败先重试一次；仍失败时
+# 时间戳 /tr 依赖外网：带时间戳失败先退避 3 秒后重试一次；仍失败时
 # Required=true 直接报错（强制签名不接受无时间戳降级），
 # Required=false 则无时间戳重试并警告。
 
@@ -68,7 +68,9 @@ function Invoke-Sign([bool]$WithTimestamp) {
 
 $exitCode = Invoke-Sign $true
 if ($exitCode -ne 0) {
-    # 时间戳服务瞬时不可达常见：带时间戳再重试一次。
+    # 时间戳服务瞬时不可达常见：DigiCert 短时抖动时立即重试作用
+    # 有限，退避 3 秒后再带时间戳重试一次。
+    Start-Sleep -Seconds 3
     $exitCode = Invoke-Sign $true
 }
 if ($exitCode -ne 0 -and $Required -ieq 'true') {

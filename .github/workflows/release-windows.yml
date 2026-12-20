@@ -151,6 +151,7 @@ jobs:
           PFX_BASE64: ${{ secrets.OASX_SIGNING_PFX_BASE64 }}
           PFX_PASSWORD: ${{ secrets.OASX_SIGNING_PFX_PASSWORD }}
         run: |
+          $ErrorActionPreference = 'Stop'
           if (-not $env:PFX_BASE64) {
             Write-Warning "未配置 OASX_SIGNING_PFX_BASE64 secret，本次构建产物将未签名。"
             "require_signing=false" >> $env:GITHUB_OUTPUT
@@ -158,8 +159,8 @@ jobs:
             exit 0
           }
           $pfx = Join-Path $env:RUNNER_TEMP "oasx-signing.pfx"
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
           try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
             # 无密码 PFX：ConvertTo-SecureString "" 绑定失败，改空 SecureString。
             if ([string]::IsNullOrEmpty($env:PFX_PASSWORD)) {
               $secure = New-Object System.Security.SecureString
@@ -168,8 +169,15 @@ jobs:
             }
             $certificates = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $secure)
             $thumbprint = $certificates | Select-Object -First 1 -ExpandProperty Thumbprint
+            # 导入无证书或取不到 thumbprint 时硬失败：绝不写
+            # require_signing=true 后让 publish 回退 /n 选证。
+            if ($certificates.Count -eq 0 -or [string]::IsNullOrWhiteSpace($thumbprint)) {
+              Write-Error "签名证书导入后未取得 thumbprint，构建失败。" -ErrorAction Continue
+              exit 1
+            }
           } finally {
-            # 私钥文件无论导入成败都删除，不在 runner 上残留。
+            # PFX 文件无论成败都删除；证书与私钥仍在
+            # Cert:\CurrentUser\My，由打包后的清理步骤按 thumbprint 删除。
             Remove-Item $pfx -Force -ErrorAction SilentlyContinue
           }
           "require_signing=true" >> $env:GITHUB_OUTPUT
@@ -228,7 +236,8 @@ jobs:
           $dir = "windows/bin/Release/net8.0-windows/win-x64/publish"
           Get-ChildItem $dir -Filter *.log -ErrorAction SilentlyContinue | Remove-Item -Force
           # 签名状态只在 Detect 步骤判定（Valid/NotTrusted 均为已签名），
-          # Package 只消费结论，不再重复判定 Status 造成口径漂移。
+          # Package 只消费结论；下方 Get-AuthenticodeSignature 只用于
+          # 取证书对象导出，不做状态判定。
           if ($env:SIGNING_STATUS -in @("signed", "signed-untrusted")) {
             $signature = Get-AuthenticodeSignature (Join-Path $dir "oasx.exe")
             if (-not $signature.SignerCertificate) {
@@ -249,6 +258,20 @@ jobs:
           name: OASX-Windows
           path: OASX-Win-${{ steps.version.outputs.version }}.zip
           if-no-files-found: error
+
+      # 证书在 Publish 签名期间必须保留，打包上传后按 thumbprint
+      # 删除（含私钥），不在 runner 上残留。
+      - name: Remove signing certificate
+        if: always() && steps.cert.outputs.signing_thumbprint != ''
+        shell: pwsh
+        env:
+          SIGNING_THUMBPRINT: ${{ steps.cert.outputs.signing_thumbprint }}
+        run: |
+          $certificatePath = "Cert:\CurrentUser\My\$env:SIGNING_THUMBPRINT"
+          if (Test-Path $certificatePath) {
+            Remove-Item $certificatePath -Force
+          }
+          Write-Output "signing certificate cleanup completed; thumbprint=$env:SIGNING_THUMBPRINT"
 
   build-android:
     runs-on: ubuntu-latest
