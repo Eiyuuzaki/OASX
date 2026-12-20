@@ -87,8 +87,10 @@ fun HomePage(
     // 发起启停时的状态；WS 推来不同状态即视为后端已确认。
     var schedBusyFrom by remember(acctKey) { mutableStateOf<String?>(null) }
     val schedScope = androidx.compose.runtime.rememberCoroutineScope()
-    // 状态未知（未连接/连接中/已断开/连接失败）时不允许启停，避免把"未知"当成"已停止"。
-    val schedKnown = wsState.isNotBlank() && wsState != "连接中…" && wsState != "已断开" && !wsState.startsWith("连接失败")
+    // 状态类别用枚举判定（字符串前缀判断脆弱）；wsState 原文仍
+    // 用于展示与 running 比较。状态未知（未连接/连接中/已断开/
+    // 连接失败）时不允许启停，避免把"未知"当成"已停止"。
+    val schedKnown = schedLinkState(wsState) == SchedLinkState.Known
     fun toggleScheduler() {
         val script = account?.config ?: return
         if (schedBusy || !schedKnown) return
@@ -128,9 +130,15 @@ fun HomePage(
         wsState = "连接中…"
         try {
             SchedulerSocket().connect(script, backend).collect { snap ->
-                // 无条件赋值：断开标记 Snapshot(null,null) 须清掉
-                // 过期状态与运行高亮，不能用 ?.let 跳过 null。
-                wsState = snap.state ?: "已断开"
+                // running/queueCount 无条件赋值：断开标记
+                // Snapshot(null,null) 须清掉过期运行高亮。wsState
+                // 只在 state 到达时更新；仅 schedule 到达（部分
+                // 快照）不是断开，保留当前状态文本等待 state。
+                if (snap.state != null) {
+                    wsState = snap.state
+                } else if (snap.schedule == null) {
+                    wsState = "已断开"
+                }
                 running = snap.schedule?.running?.name
                 queueCount = snap.schedule?.let { it.pending.size + it.waiting.size } ?: 0
             }
@@ -626,4 +634,15 @@ fun HomePage(
             onDismiss = { showSwitcher = false },
         )
     }
+}
+/// 调度器 WS 状态类别：只做类别判定（启停可用性），wsState
+/// 原文仍用于展示与 running 比较，不再用字符串前缀散判类别。
+internal enum class SchedLinkState { Unknown, Connecting, Disconnected, Failed, Known }
+
+internal fun schedLinkState(wsState: String): SchedLinkState = when {
+    wsState.isBlank() -> SchedLinkState.Unknown
+    wsState == "连接中…" -> SchedLinkState.Connecting
+    wsState == "已断开" -> SchedLinkState.Disconnected
+    wsState.startsWith("连接失败") -> SchedLinkState.Failed
+    else -> SchedLinkState.Known
 }

@@ -10,7 +10,10 @@ def main():
 
     for token in [
         'val schedScope = androidx.compose.runtime.rememberCoroutineScope()',
-        'val schedKnown = wsState.isNotBlank() && wsState != "连接中…" && wsState != "已断开" && !wsState.startsWith("连接失败")',
+        'val schedKnown = schedLinkState(wsState) == SchedLinkState.Known',
+        'internal enum class SchedLinkState { Unknown, Connecting, Disconnected, Failed, Known }',
+        'wsState.startsWith("连接失败") -> SchedLinkState.Failed',
+        'else if (snap.schedule == null)',
     ]:
         assert token in home, token
     for token in [

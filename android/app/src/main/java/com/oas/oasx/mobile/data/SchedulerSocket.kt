@@ -70,7 +70,8 @@ class SchedulerSocket {
             .replaceFirst("https://", "wss://") + "/ws/" + Api.pathSegment(script)
         var backoff = 500L
         // 连接代次：旧连接迟到消息不得回写新连接的合并快照。
-        var connectionGeneration = 0
+        // 回调线程读、流协程写，用 AtomicInteger 保证可见性。
+        val connectionGeneration = java.util.concurrent.atomic.AtomicInteger(0)
         while (isActive) {
             // 凭据身份不一致终态：不带死凭据拨号，发断开标记后
             // 延时重试，重新配对后下一轮自动恢复。
@@ -79,7 +80,7 @@ class SchedulerSocket {
                 delay(10_000)
                 continue
             }
-            val generation = ++connectionGeneration
+            val generation = connectionGeneration.incrementAndGet()
             val disconnected = CompletableDeferred<Boolean>()
             var expectedProtocol: String? = null
             val request = Request.Builder().url(wsUrl).apply {
@@ -103,7 +104,7 @@ class SchedulerSocket {
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (generation != connectionGeneration) return
+                    if (generation != connectionGeneration.get()) return
                     if (!confirmed) return
                     // OkHttp 回调前已聚合完整消息；这里只限制解析和排队，接收帧内存仍需服务端或传输层限额。
                     if (exceedsMessageLimit(text)) {
@@ -159,8 +160,11 @@ class SchedulerSocket {
             } finally {
                 socket.cancel()
             }
-            // 已断线：清合并状态并发断开标记，UI 立即撤下过期高亮，
-            // 重连后的首条消息从干净状态重新累积。
+            // 已断线：先推进代次使旧连接迟到回调立即失效（否则清
+            // 状态后、下一轮 ++ 前旧回调仍能写回过期快照），再清
+            // 合并状态并发断开标记，UI 立即撤下过期高亮，重连后的
+            // 首条消息从干净状态重新累积。
+            connectionGeneration.incrementAndGet()
             latestState.set(null)
             latestSchedule.set(null)
             trySend(Snapshot(null, null))
