@@ -21,7 +21,7 @@ flutter build web --base-href="/OASX/"
 flutter build apk --release     # Build an Android release APK
 ```
 
-CI 会在 `v*` 标签上构建 Windows、MSIX 和 Android，并从 `master` 构建 Web；发布相关的敏感配置应保存在 GitHub Secrets 中。
+CI 会在 `v*` 标签上构建 Windows、MSIX、Android 和 Web；发布相关的敏感配置应保存在 GitHub Secrets 中。
 
 ## 工作流
 
