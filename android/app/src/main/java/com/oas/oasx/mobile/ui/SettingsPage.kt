@@ -203,6 +203,33 @@ fun SettingsPage(
             if (!paired) {
                 if (needsRepair) {
                     OasCaption("凭据身份不一致：请输入新配对码重新配对。")
+                    OasCaption("服务端不可达时可仅清除本地配对：服务端凭据可能仍有效，恢复连接后请在服务端撤销或重新配对。")
+                    TextButton(
+                        enabled = !backendTestRunning,
+                        onClick = {
+                            if (backendTestRunning) return@TextButton
+                            backendTestRunning = true
+                            backendTestScope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        Api.withCredentialGate {
+                                            AuthStore.clearToken(Api.baseUrl)
+                                        }
+                                    }
+                                    needsRepair = false
+                                    paired = false
+                                    pairCode = ""
+                                    status = "已清除本地配对（服务端凭据可能仍有效），请重新配对"
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    status = "清除本地配对失败：${e.message?.take(80)}"
+                                } finally {
+                                    backendTestRunning = false
+                                }
+                            }
+                        },
+                    ) { Text("仅清除本地配对", style = MaterialTheme.typography.labelLarge) }
                 }
                 OutlinedTextField(
                     value = pairCode,
@@ -315,6 +342,8 @@ fun SettingsPage(
                                                 if (e.code != 401) throw e
                                                 localOnlyClear = true
                                             } catch (e: Api.RepairGuardException) {
+                                                // revoke 路径在 authInterceptor 经 isAuthRecoveryPath 豁免，正常不可达；
+                                                // 保留作路径派生变化时的兜底。
                                                 // 修复态守卫拒绝走类型判定；
                                                 // 本地凭据已死，远程撤销无意义，
                                                 // 直接本地清除。
