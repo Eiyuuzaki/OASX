@@ -107,6 +107,8 @@ fun StatsView(backend: String) {
             }
             dates = resp
             selected = resp.firstOrNull()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = e.message?.take(100)
         }
@@ -132,6 +134,8 @@ fun StatsView(backend: String) {
                 com.oas.oasx.mobile.data.mergeStats(parts)
             }
             error = null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             stats = null
             error = e.message?.take(100)

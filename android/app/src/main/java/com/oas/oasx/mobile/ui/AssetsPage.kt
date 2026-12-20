@@ -41,6 +41,7 @@ import com.oas.oasx.mobile.data.ResourceAggregator
 import com.oas.oasx.mobile.net.Api
 import com.oas.oasx.mobile.net.LedgerResp
 import com.oas.oasx.mobile.net.ResourceDay
+import kotlinx.coroutines.launch
 import com.oas.oasx.mobile.ui.components.OasBody
 import com.oas.oasx.mobile.ui.components.OasCaption
 import com.oas.oasx.mobile.ui.components.OasCard
@@ -81,6 +82,8 @@ fun AssetsPage(backend: String) {
             collecting = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 CollectApi.status(acc.config).running
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             collecting = null
         }
@@ -90,20 +93,20 @@ fun AssetsPage(backend: String) {
         val acc = account ?: return
         collectBusy = true
         collectMsg = "执行中…"
-        Thread {
+        scope.launch {
             try {
-                kotlinx.coroutines.runBlocking { action(acc.config) }
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    collectMsg = okMsg
-                    collectBusy = false
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    action(acc.config)
                 }
+                collectMsg = okMsg
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    collectMsg = "失败：${e.message?.take(80)}"
-                    collectBusy = false
-                }
+                collectMsg = "失败：${e.message?.take(80)}"
+            } finally {
+                collectBusy = false
             }
-        }.start()
+        }
     }
 
     LaunchedEffect(acctKey, mode, backend) {
@@ -126,6 +129,8 @@ fun AssetsPage(backend: String) {
                 rows = result.first
                 header = result.second
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = e.message?.take(120)
         }
@@ -308,6 +313,8 @@ fun AssetsPage(backend: String) {
                                             "&days=30"
                                     )
                                 }
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 histErr = e.message?.take(80)
                             }
@@ -414,6 +421,8 @@ fun CurrencyIcon(base: String?, modifier: Modifier = Modifier) {
                 val bm = android.graphics.BitmapFactory.decodeStream(stream)
                 stream.close()
                 bm
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 null
             }

@@ -146,6 +146,8 @@ fun HomePage(
             board = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 Api.getJsonOrThrow<ActivityBoard>("/activity/${Api.pathSegment(config)}?force=1")
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             // 解析失败时 e.message 只有"响应解析失败：路径"，
             // 带上异常类型方便定位是哪个字段类型对不上
@@ -156,6 +158,8 @@ fun HomePage(
                 Api.postJsonOrThrow<FosterResp>("/notify/foster/refresh")
             }
             fosterError = null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             foster = null
             fosterError = e.message

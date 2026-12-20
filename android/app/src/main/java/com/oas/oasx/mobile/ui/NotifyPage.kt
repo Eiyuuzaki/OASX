@@ -27,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,7 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.oas.oasx.mobile.data.NotifyApi
 import com.oas.oasx.mobile.net.Api
-import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.coroutines.launch
 
 /// 通知推送配置（对齐 WPF 设置页）：provider + 参数 + 启停 + 测试发送。
 /// 后端把 provider/params 组装成 YAML 存进脚本配置，客户端只发结构化 JSON。
@@ -48,6 +49,9 @@ fun NotifyPage(onBack: () -> Unit) {
     var status by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(true) }
     var pickProvider by remember { mutableStateOf(false) }
+    // 保存/测试走页面协程：离页即取消，不再开裸线程回调写状态。
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         loading = true
@@ -65,6 +69,8 @@ fun NotifyPage(onBack: () -> Unit) {
             paramValues.clear()
             params.forEach { (k, v) -> paramValues[k] = v }
             status = ""
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             status = "加载失败：${e.message?.take(100)}"
         }
@@ -173,57 +179,58 @@ fun NotifyPage(onBack: () -> Unit) {
                         status = "缺少必填参数：${missing.joinToString(", ")}"
                         return@Button
                     }
-                    val body = buildString {
-                        append("{\"notify_enable\":").append(enable)
-                        append(",\"provider\":\"").append(provider.replace("\"", "\\\""))
-                        append("\",\"params\":{")
-                        append(
-                            params.entries.joinToString(",") { (k, v) ->
-                                "\"" + k.replace("\"", "\\\"") + "\":\"" +
-                                    v.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
-                            },
-                        )
-                        append("},\"cycle_hours\":")
-                        append(cycleHours.toIntOrNull() ?: 6)
-                        append("}")
-                    }
+                    // 结构化序列化：参数含换行/反斜杠/控制字符也不会拼坏 JSON。
+                    val body = Api.json.encodeToString(
+                        NotifyApi.SaveBody.serializer(),
+                        NotifyApi.SaveBody(
+                            notifyEnable = enable,
+                            provider = provider,
+                            params = params,
+                            cycleHours = cycleHours.toIntOrNull() ?: 6,
+                        ),
+                    )
                     status = "保存中…"
-                    Thread {
+                    scope.launch {
+                        busy = true
                         try {
-                            val resp = Api.putJsonOrThrow<NotifyApi.SimpleResp>(
-                                "/notify/config", body)
-                            val msg = if (resp.success) "已保存" else (resp.error ?: "保存失败")
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                status = msg
+                            val resp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                Api.putJsonOrThrow<NotifyApi.SimpleResp>("/notify/config", body)
                             }
+                            status = if (resp.success) "已保存" else (resp.error ?: "保存失败")
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } catch (e: Exception) {
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                status = "保存失败：${e.message?.take(100)}"
-                            }
+                            status = "保存失败：${e.message?.take(100)}"
+                        } finally {
+                            busy = false
                         }
-                    }.start()
+                    }
                 },
                 modifier = Modifier.weight(1f),
+                enabled = !busy,
             ) { Text("保存") }
 
             OutlinedButton(
                 onClick = {
                     status = "发送中…"
-                    Thread {
+                    scope.launch {
+                        busy = true
                         try {
-                            val resp = Api.postJsonOrThrow<NotifyTestResp>("/notify/test")
-                            val msg = resp.result ?: if (resp.success) "已发送" else "发送失败"
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                status = msg
+                            val resp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                Api.postJsonOrThrow<NotifyTestResp>("/notify/test")
                             }
+                            status = resp.result ?: if (resp.success) "已发送" else "发送失败"
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } catch (e: Exception) {
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                status = "测试失败：${e.message?.take(100)}"
-                            }
+                            status = "测试失败：${e.message?.take(100)}"
+                        } finally {
+                            busy = false
                         }
-                    }.start()
+                    }
                 },
                 modifier = Modifier.weight(1f),
+                enabled = !busy,
             ) { Text("测试发送") }
         }
 

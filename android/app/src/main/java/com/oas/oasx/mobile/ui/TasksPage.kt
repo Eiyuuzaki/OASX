@@ -31,6 +31,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,6 +50,7 @@ import com.oas.oasx.mobile.ui.components.OasSectionTitle
 import com.oas.oasx.mobile.ui.components.OasStateBlock
 import com.oas.oasx.mobile.ui.components.contentColorFor
 import com.oas.oasx.mobile.ui.theme.Spacing
+import kotlinx.coroutines.launch
 
 /// 任务页：分组 + 启停（确认）+ 运行高亮 + 参数编辑入口。
 @Composable
@@ -62,6 +64,8 @@ fun TasksPage(backend: String) {
     var menu by remember(script) { mutableStateOf<Map<String, List<String>>?>(null) }
     var menuLoading by remember(script) { mutableStateOf(false) }
     var status by remember(script) { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    var opBusy by remember(script) { mutableStateOf(false) }
     var confirmStop by remember(script) { mutableStateOf(false) }
     var argsTask by remember(script) { mutableStateOf<String?>(null) }
     var runningTask by remember(script) { mutableStateOf<String?>(null) }
@@ -84,6 +88,8 @@ fun TasksPage(backend: String) {
             menu = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 Api.getJsonOrThrow<Map<String, List<String>>>("/script_menu")
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             status = "任务菜单加载失败：${e.message?.take(60)}"
         }
@@ -142,21 +148,24 @@ fun TasksPage(backend: String) {
                 Button(
                     onClick = {
                         if (script == null) return@Button
-                        Thread {
+                        opBusy = true
+                        scope.launch {
                             try {
-                                Api.post("/${Api.pathSegment(script)}/start")
-                                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                    status = "已发送启动"
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    Api.post("/${Api.pathSegment(script)}/start")
                                 }
+                                status = "已发送启动"
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
                             } catch (e: Exception) {
-                                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                    status = "启动失败：${e.message?.take(60)}"
-                                }
+                                status = "启动失败：${e.message?.take(60)}"
+                            } finally {
+                                opBusy = false
                             }
-                        }.start()
+                        }
                     },
                     modifier = Modifier.weight(1f),
-                    enabled = script != null,
+                    enabled = script != null && !opBusy,
                 ) {
                     Icon(Icons.Filled.PlayArrow, null, Modifier.size(18.dp))
                     Spacer(Modifier.size(Spacing.xs))
@@ -165,7 +174,7 @@ fun TasksPage(backend: String) {
                 OutlinedButton(
                     onClick = { confirmStop = true },
                     modifier = Modifier.weight(1f),
-                    enabled = script != null,
+                    enabled = script != null && !opBusy,
                 ) {
                     Icon(Icons.Filled.Stop, null, Modifier.size(18.dp))
                     Spacer(Modifier.size(Spacing.xs))
@@ -253,18 +262,21 @@ fun TasksPage(backend: String) {
             confirmButton = {
                 TextButton(onClick = {
                     confirmStop = false
-                    Thread {
+                    opBusy = true
+                    scope.launch {
                         try {
-                            Api.post("/${Api.pathSegment(script)}/stop")
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                status = "已发送停止"
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                Api.post("/${Api.pathSegment(script)}/stop")
                             }
+                            status = "已发送停止"
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } catch (e: Exception) {
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                status = "停止失败：${e.message?.take(60)}"
-                            }
+                            status = "停止失败：${e.message?.take(60)}"
+                        } finally {
+                            opBusy = false
                         }
-                    }.start()
+                    }
                 }) { Text("确认停止") }
             },
             dismissButton = {

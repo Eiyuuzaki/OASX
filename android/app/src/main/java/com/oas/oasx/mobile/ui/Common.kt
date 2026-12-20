@@ -32,6 +32,8 @@ fun <T> AsyncView(
         state = withContext(Dispatchers.IO) {
             try {
                 Result.success(fetch())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Result.failure(e)
             }

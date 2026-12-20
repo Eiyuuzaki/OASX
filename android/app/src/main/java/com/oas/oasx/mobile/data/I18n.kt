@@ -27,6 +27,8 @@ object I18n {
                 _map.value = m
                 loaded = true
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             // 静默失败：翻译缺失不应影响功能
         }

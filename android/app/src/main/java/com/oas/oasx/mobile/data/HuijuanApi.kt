@@ -78,7 +78,7 @@ object HuijuanApi {
                 val fmt = java.text.SimpleDateFormat(p, java.util.Locale.US)
                 fmt.isLenient = false
                 return fmt.parse(text.trim())
-            } catch (e: Exception) {
+            } catch (e: java.text.ParseException) {
                 // 换下一个格式
             }
         }

@@ -21,6 +21,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -28,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.oas.oasx.mobile.data.I18n
 import com.oas.oasx.mobile.net.Api
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -43,6 +45,8 @@ fun ArgsEditor(script: String, task: String, onBack: () -> Unit) {
     var status by remember { mutableStateOf("") }
     var reload by remember { mutableStateOf(0) }
     var editing by remember { mutableStateOf<FieldEdit?>(null) }
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
 
     LaunchedEffect(script, task, reload) {
         try {
@@ -50,6 +54,8 @@ fun ArgsEditor(script: String, task: String, onBack: () -> Unit) {
                 Api.get("/${Api.pathSegment(script)}/${Api.pathSegment(task)}/args")
             }
             error = null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = e.message?.take(100)
         }
@@ -144,24 +150,30 @@ fun ArgsEditor(script: String, task: String, onBack: () -> Unit) {
             edit = edit,
             onDismiss = { editing = null },
             onConfirm = { newValue ->
-                editing = null
-                status = "保存中…"
-                Thread {
-                    try {
-                        val path = "/${Api.pathSegment(script)}/${Api.pathSegment(task)}" +
-                            "/${Api.pathSegment(edit.group)}/${Api.pathSegment(edit.name)}/value" +
-                            "?types=${Api.queryValue(edit.type)}&value=${Api.queryValue(newValue)}"
-                        Api.put(path, "")
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                // 保存中忽略重复提交，避免并发 PUT 互相覆盖。
+                if (!saving) {
+                    saving = true
+                    editing = null
+                    status = "保存中…"
+                    scope.launch {
+                        try {
+                            val path = "/${Api.pathSegment(script)}/${Api.pathSegment(task)}" +
+                                "/${Api.pathSegment(edit.group)}/${Api.pathSegment(edit.name)}/value" +
+                                "?types=${Api.queryValue(edit.type)}&value=${Api.queryValue(newValue)}"
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                Api.put(path, "")
+                            }
                             status = "已保存：${I18n.t(edit.title)}"
                             reload++
-                        }
-                    } catch (e: Exception) {
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
                             status = "保存失败：${e.message?.take(100)}"
+                        } finally {
+                            saving = false
                         }
                     }
-                }.start()
+                }
             },
         )
     }
