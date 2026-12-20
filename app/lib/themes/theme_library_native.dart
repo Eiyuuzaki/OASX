@@ -89,7 +89,7 @@ class ThemeFonts {
     }
     final result = <String, String>{};
     for (final fileName in pack.referencedFonts) {
-      final cacheKey = '${pack.id}::$fileName';
+      final cacheKey = '${pack.id}::${pack.assetRevision}::$fileName';
       if (_loaded[cacheKey] case final existing?) {
         result[fileName] = existing;
         continue;
@@ -99,7 +99,7 @@ class ThemeFonts {
         if (!await file.exists()) continue;
         final bytes = await file.readAsBytes();
         if (!isValidThemeFontBytes(bytes)) continue;
-        final family = 'oasx-theme-${pack.id}-$fileName';
+        final family = 'oasx-theme-${pack.id}-${pack.assetRevision}-$fileName';
         final loader = FontLoader(family)
           ..addFont(Future<ByteData>.value(ByteData.sublistView(bytes)));
         await loader.load();
@@ -139,8 +139,12 @@ class ThemeLibrary {
     return run;
   }
 
-  Future<Directory> folder(String id) async =>
-      Directory('${(await _root()).path}/$id');
+  Future<Directory> folder(String id) async {
+    if (!isUserThemeId(id) || !_plainThemeFolderId.hasMatch(id)) {
+      throw const ThemeImportException(ThemeImportProblem.noPack);
+    }
+    return Directory('${(await _root()).path}/$id');
+  }
 
   Future<List<ThemePack>> list() => _exclusive(() async {
     final Directory root;
@@ -347,8 +351,13 @@ class ThemeLibrary {
       } on FileSystemException {
         found[id] = (receipt: null, issue: 'workshop_storage');
         continue;
-      } on WorkshopException {
-        found[id] = (receipt: null, issue: 'workshop_install_record');
+      } on WorkshopException catch (error) {
+        found[id] = (
+          receipt: null,
+          issue: error.code == 'workshop_storage'
+              ? 'workshop_storage'
+              : 'workshop_install_record',
+        );
         continue;
       }
       try {
@@ -469,6 +478,9 @@ class ThemeLibrary {
   }
 
   Future<ThemePack> _load(Directory root, String id) async {
+    if (!isUserThemeId(id) || !_plainThemeFolderId.hasMatch(id)) {
+      throw const ThemeImportException(ThemeImportProblem.noPack);
+    }
     final dir = '${root.path}/$id';
     final jsonFile = File('$dir/theme.json');
     final rawText = await jsonFile.readAsString();

@@ -8,6 +8,9 @@ import 'package:oasx/themes/theme_assets_web.dart';
 import 'package:oasx/themes/theme_pack.dart';
 import 'package:oasx/themes/theme_pack_validator.dart';
 
+bool _isPlainUserThemeId(String id) =>
+    isUserThemeId(id) && isValidThemeId(publicThemeIdFor(id));
+
 final themeLibraryProvider = Provider<ThemeLibrary>(
   (ref) => ThemeLibrary(ref.watch(blobStoreProvider)),
 );
@@ -45,7 +48,7 @@ class ThemeFonts {
     if (pack == null || pack.folderPath == null) return const {};
     final result = <String, String>{};
     for (final name in pack.referencedFonts) {
-      final key = '${pack.id}::$name';
+      final key = '${pack.id}::${pack.assetRevision}::$name';
       final existing = _loaded[key];
       if (existing != null) {
         result[name] = existing;
@@ -89,7 +92,7 @@ class ThemeLibrary {
     final ids = <String>{};
     for (final entry in await _blobs.list('themes')) {
       final parts = entry.path.split('/');
-      if (parts.length > 2 && isUserThemeId(parts[1])) ids.add(parts[1]);
+      if (parts.length > 2 && _isPlainUserThemeId(parts[1])) ids.add(parts[1]);
     }
     final packs = <ThemePack>[];
     for (final id in ids) {
@@ -109,6 +112,7 @@ class ThemeLibrary {
   });
 
   Future<ThemePack> _load(String id) async {
+    if (!_isPlainUserThemeId(id)) throw const FormatException('theme.json');
     final folder = 'themes/$id';
     final bytes = await _blobs.read('$folder/theme.json');
     final json = jsonDecode(utf8.decode(bytes));
@@ -199,11 +203,13 @@ class ThemeLibrary {
   }
 
   Future<void> remove(String id) => _exclusive(() async {
+    if (!_isPlainUserThemeId(id)) return;
     await _blobs.delete('themes/$id');
     ThemeFonts.instance.forget(id);
   });
 
   Future<bool> _exists(String id) async {
+    if (!_isPlainUserThemeId(id)) return false;
     try {
       await _blobs.read('themes/$id/theme.json');
       return true;
@@ -213,6 +219,7 @@ class ThemeLibrary {
   }
 
   Future<void> _write(String id, ValidatedThemePack checked) async {
+    if (!_isPlainUserThemeId(id)) throw const FormatException('theme.json');
     final files = <String, Uint8List>{
       ...checked.assets,
       'theme.json': Uint8List.fromList(utf8.encode(jsonEncode(checked.json))),
