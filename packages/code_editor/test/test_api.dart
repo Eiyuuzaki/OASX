@@ -9,6 +9,6 @@ void test(String name, String result, String expected) {
     print(result);
     print("But were expecting to get : ");
     print(expected);
-    exit(0);
+    exit(1);
   }
 }
