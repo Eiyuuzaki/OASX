@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:oasx/workshop/workshop_models.dart';
 
@@ -62,14 +63,33 @@ class WorkshopReceipt {
 
   static Future<WorkshopReceipt?> read(Directory directory) async {
     final file = File('${directory.path}/$workshopReceiptName');
-    if (!await file.exists()) return null;
+    final RandomAccessFile input;
     try {
-      if (await file.length() > 4096) {
-        workshopInvalid('workshop_install_record');
+      input = await file.open();
+    } on FileSystemException {
+      if (!await file.exists()) return null;
+      throw const WorkshopException('workshop_storage');
+    }
+    try {
+      final output = BytesBuilder(copy: false);
+      var total = 0;
+      while (total <= 4096) {
+        final remaining = 4097 - total;
+        final chunk = await input.read(remaining < 1024 ? remaining : 1024);
+        if (chunk.isEmpty) break;
+        output.add(chunk);
+        total += chunk.length;
       }
-      return WorkshopReceipt.fromJson(jsonDecode(await file.readAsString()));
+      if (total > 4096) workshopInvalid('workshop_install_record');
+      return WorkshopReceipt.fromJson(
+        jsonDecode(utf8.decode(output.takeBytes())),
+      );
     } on FormatException {
       throw const WorkshopException('workshop_install_record');
+    } on FileSystemException {
+      throw const WorkshopException('workshop_storage');
+    } finally {
+      await input.close();
     }
   }
 }
