@@ -73,12 +73,24 @@ class _ThemeRevealHostState extends State<ThemeRevealHost>
     super.dispose();
   }
 
+  void _clearOverlay() {
+    _active = false;
+    if (!mounted) return;
+    final image = _image;
+    if (image == null) return;
+    setState(() => _image = null);
+    WidgetsBinding.instance.addPostFrameCallback((_) => image.dispose());
+  }
+
   Future<void> _reveal(Future<void> Function() change) async {
     final run = ++_run;
     final before = Theme.of(context).brightness;
     // 等当前这帧画完:截图要拿到按下之后的画面,而且渲染对象不能还脏着。
     await WidgetsBinding.instance.endOfFrame;
-    if (!mounted) return;
+    if (!mounted) {
+      await change();
+      return;
+    }
     final ratio = MediaQuery.devicePixelRatioOf(context);
     final ui.Image image;
     try {
@@ -89,7 +101,11 @@ class _ThemeRevealHostState extends State<ThemeRevealHost>
               .toImageSync(pixelRatio: ratio);
     } on Object catch (_) {
       // 截不到图只是没有动画。
-      await change();
+      try {
+        await change();
+      } finally {
+        if (run == _run && mounted) _clearOverlay();
+      }
       return;
     }
     final replaced = _image;
@@ -102,12 +118,8 @@ class _ThemeRevealHostState extends State<ThemeRevealHost>
     try {
       await change();
     } catch (_) {
-      // Nothing to reveal, and the screenshot must not stay over the app.
-      if (mounted && run == _run) {
-        _active = false;
-        setState(() => _image = null);
-        WidgetsBinding.instance.addPostFrameCallback((_) => image.dispose());
-      }
+      // 没有可揭开的画面，不能让截图继续盖住应用。
+      if (mounted && run == _run) _clearOverlay();
       rethrow;
     }
     // 新配色画出来之前,盖着的旧画面和屏幕上的一模一样。
@@ -131,9 +143,7 @@ class _ThemeRevealHostState extends State<ThemeRevealHost>
       }
     }
     if (!mounted || run != _run) return;
-    _active = false;
-    setState(() => _image = null);
-    WidgetsBinding.instance.addPostFrameCallback((_) => image.dispose());
+    _clearOverlay();
   }
 
   @override
