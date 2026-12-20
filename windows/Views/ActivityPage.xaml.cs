@@ -104,10 +104,26 @@ public partial class ActivityPage : UserControl
     };
 
     private bool _lastHasTasks;
+
+    /// <summary>活动板加载代次：账号切换/连刷时使旧响应失效。</summary>
+    private int _loadGen;
+
+    /// <summary>寄养加载代次（与活动板独立，避免同轮自动刷新互相作废）。</summary>
+    private int _fosterLoadGen;
+
     /// <summary>最近一次成功加载的数据（分享图用，避免再次请求）。</summary>
     private OasActivityApi.ActivityBoard? _lastBoard;
+
+    /// <summary>_lastBoard 的来源调度器（board 按 Config 请求，分享时须与当前账号一致）。</summary>
+    private string? _lastBoardConfig;
     private OasNotifyApi.FosterState? _lastFoster;
+
+    /// <summary>_lastFoster 取数时的账号标识（Config+RoleKey；寄养数据属于游戏内角色）。</summary>
+    private string? _lastFosterIdentity;
     private readonly List<WeeklyItemVm> _weekly = [];
+
+    /// <summary>_weekly 清单所属周（CurrentWeekKey 口径）；换周后先重载再保存/判定。</summary>
+    private string _weeklyWeek = "";
 
     /// <summary>周常清单（按用户意见精简）。
     /// 可自动判定的三项（寮三十/狩猎战/逢魔）由每日任务与活动时段反推；
@@ -152,7 +168,20 @@ public partial class ActivityPage : UserControl
         };
     }
 
-    private void OnContextChanged(AccountEntry? entry) => _ = LoadAsync();
+    private void OnContextChanged(AccountEntry? entry)
+    {
+        // 账号切换：旧响应失效、旧账号缓存清空，再按新账号重载。
+        _loadGen++;
+        _fosterLoadGen++;
+
+        _lastBoard = null;
+        _lastBoardConfig = null;
+        _lastFoster = null;
+        _lastFosterIdentity = null;
+
+        _ = LoadAsync();
+        _ = LoadFosterAsync();
+    }
 
     private void OnAccountsLoaded() => _ = LoadAsync();
 
@@ -172,8 +201,19 @@ public partial class ActivityPage : UserControl
         try
         {
             var entry = GlobalAccountContext.Instance.Current;
-            var board = _lastBoard;
-            var foster = _lastFoster;
+            // 缓存须与当前账号同源才可拼图：board 按 Config 绑定（请求口径），
+            // foster 按账号标识绑定（取数无账号参数，数据属于游戏内角色）。
+            var board = entry is not null
+                && string.Equals(_lastBoardConfig, entry.Config, StringComparison.Ordinal)
+                    ? _lastBoard
+                    : null;
+            var fosterIdentity = entry is null
+                ? null
+                : $"{entry.Config}\0{entry.RoleKey}";
+            var foster = entry is not null
+                && string.Equals(_lastFosterIdentity, fosterIdentity, StringComparison.Ordinal)
+                    ? _lastFoster
+                    : null;
             if (board is null && foster is null)
             {
                 StatusText.Text = "还没有可分享的数据，先刷新一次";
@@ -265,6 +305,8 @@ public partial class ActivityPage : UserControl
 
     private void LoadWeekly()
     {
+        _manualIds.Clear();
+
         var week = CurrentWeekKey();
         var done = new HashSet<int>();
         try
@@ -317,6 +359,12 @@ public partial class ActivityPage : UserControl
             var id2 = id;
             vm.DoneChanged += () =>
             {
+                // 换周重载会替换当前清单；丢弃触发回调的旧周 vm 修改。
+                if (!EnsureWeeklyCurrent())
+                {
+                    return;
+                }
+
                 if (!_applyingSignals)
                 {
                     _manualIds.Add(id2);
@@ -328,6 +376,7 @@ public partial class ActivityPage : UserControl
         WeeklyList.ItemsSource = null;
         WeeklyList.ItemsSource = _weekly;
         UpdateWeeklySummary();
+        _weeklyWeek = week;
     }
 
     /// <summary>用户手动勾/取消过的条目（自动判定不再覆盖）。</summary>
@@ -336,8 +385,26 @@ public partial class ActivityPage : UserControl
     /// <summary>正在应用自动判定（此时不算用户手动操作）。</summary>
     private bool _applyingSignals;
 
+    /// <summary>清单所属周与当前周不一致时先重载本周清单。
+    /// 返回 false 表示刚发生换周重载——调用方应丢弃基于旧周清单的本次修改。</summary>
+    private bool EnsureWeeklyCurrent()
+    {
+        if (_weeklyWeek == CurrentWeekKey())
+        {
+            return true;
+        }
+
+        LoadWeekly();
+        return false;
+    }
+
     private void SaveWeekly()
     {
+        if (!EnsureWeeklyCurrent())
+        {
+            return;
+        }
+
         try
         {
             OasSettings.Set(WeeklyKey, JsonSerializer.Serialize(new
@@ -359,6 +426,8 @@ public partial class ActivityPage : UserControl
     private void ApplyWeeklySignals(OasActivityApi.WeeklySignals? sig,
         OasActivityApi.ActivityBoard? board)
     {
+        EnsureWeeklyCurrent();
+
         foreach (var item in _weekly)
         {
             item.SignalText = "";
@@ -423,6 +492,9 @@ public partial class ActivityPage : UserControl
 
         void AutoSet(int id, bool done)
         {
+            // 信号来自当前 board；若此处跨周，重载后仍将该信号应用到新周清单。
+            EnsureWeeklyCurrent();
+
             var item = _weekly.FirstOrDefault(x => x.Id == id);
             if (item is null || !done || _manualIds.Contains(id) || item.Done)
             {
@@ -452,9 +524,17 @@ public partial class ActivityPage : UserControl
     /// <summary>读寄养/自结界卡双槽位（游戏内嵌解释器），填充两张圆环卡。</summary>
     private async Task LoadFosterAsync()
     {
+        var generation = ++_fosterLoadGen;
+        var ctx = GlobalAccountContext.Instance;
+        var entry = ctx.Current;
         try
         {
             var state = await OasNotifyApi.GetFosterAsync();
+            if (generation != _fosterLoadGen || !ReferenceEquals(ctx.Current, entry))
+            {
+                return;
+            }
+
             if (state is null || !state.Success)
             {
                 FillFosterCard("需要游戏运行", "", "", "", 0, null, false);
@@ -464,6 +544,9 @@ public partial class ActivityPage : UserControl
             }
 
             _lastFoster = state;
+            _lastFosterIdentity = entry is null
+                ? null
+                : $"{entry.Config}\0{entry.RoleKey}";
             var liveDesc = DescribeLiveRole(state.LiveRole);
             FosterNotifyText.Text = state.NotifyEnabled ? "通知已启用" : "通知未启用";
 
@@ -520,6 +603,11 @@ public partial class ActivityPage : UserControl
         }
         catch (Exception ex)
         {
+            if (generation != _fosterLoadGen || !ReferenceEquals(ctx.Current, entry))
+            {
+                return;
+            }
+
             FosterNotifyText.Text = $"读取失败：{ex.Message}";
             FillFosterCard("需要游戏运行", "", "", "", 0, null, false);
             FillOwnCard("需要游戏运行", "", "", 0, null, false);
@@ -657,12 +745,21 @@ public partial class ActivityPage : UserControl
 
     private async Task LoadAsync(bool force = false)
     {
+        var generation = ++_loadGen;
         var ctx = GlobalAccountContext.Instance;
         if (ctx.Accounts.Count == 0 && !ctx.IsLoading)
         {
             await ctx.LoadAccountsAsync();
+            if (generation != _loadGen)
+            {
+                return;
+            }
         }
         var entry = ctx.Current;
+        if (generation != _loadGen || !ReferenceEquals(ctx.Current, entry))
+        {
+            return;
+        }
         if (entry is null)
         {
             AccountText.Text = "未选择账号";
@@ -681,6 +778,11 @@ public partial class ActivityPage : UserControl
         try
         {
             var board = await OasActivityApi.GetBoardAsync(entry.Config, force);
+            if (generation != _loadGen || !ReferenceEquals(ctx.Current, entry))
+            {
+                return;
+            }
+
             if (board is null || !board.Success)
             {
                 StatusText.Text = board?.Error ?? "读取失败";
@@ -694,6 +796,7 @@ public partial class ActivityPage : UserControl
             }
 
             _lastBoard = board;
+            _lastBoardConfig = entry.Config;
             _lastHasTasks = (board.Daily?.Count ?? 0) > 0;
             UpdateLiveRoleBanner(board.LiveRole);
             SubtitleText.Text = board.ServerWeekDay > 0
@@ -775,6 +878,11 @@ public partial class ActivityPage : UserControl
         }
         catch (Exception ex)
         {
+            if (generation != _loadGen || !ReferenceEquals(ctx.Current, entry))
+            {
+                return;
+            }
+
             StatusText.Text = $"读取失败：{ex.Message}";
             _lastHasTasks = false;
         }
@@ -784,29 +892,46 @@ public partial class ActivityPage : UserControl
     /// <summary>本地时段别名（游戏内部 key → 中文名），存设置键 liveWindowNames。</summary>
     private static Dictionary<string, string> LoadLiveNames()
     {
+        static Dictionary<string, string> DefaultNames() =>
+            new(StringComparer.Ordinal)
+            {
+                ["evening_event"] = "逢魔之时",
+            };
+
         var raw = OasSettings.Get("liveWindowNames", "");
         if (string.IsNullOrWhiteSpace(raw))
         {
             // 内置：已确认的映射（其余留空由用户自己起名）
-            return new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["evening_event"] = "逢魔之时",
-            };
+            return DefaultNames();
         }
+
         try
         {
-            var map = System.Text.Json.JsonSerializer
-                .Deserialize<Dictionary<string, string>>(raw);
-            if (map is null)
+            var parsed = System.Text.Json.JsonSerializer
+                .Deserialize<Dictionary<string, string?>>(raw);
+            if (parsed is null)
             {
-                return [];
+                return DefaultNames();
             }
-            map["evening_event"] ??= "逢魔之时";
+
+            var map = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var pair in parsed)
+            {
+                map[pair.Key] = pair.Value ?? "";
+            }
+
+            // 缺失键补默认名；用户已改名则保留（索引器 ??= 对缺失键会抛错丢全部别名）。
+            if (!map.TryGetValue("evening_event", out var eveningName)
+                || string.IsNullOrWhiteSpace(eveningName))
+            {
+                map["evening_event"] = "逢魔之时";
+            }
+
             return map;
         }
         catch
         {
-            return [];
+            return DefaultNames();
         }
     }
 

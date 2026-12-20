@@ -22,6 +22,7 @@ public sealed class SchedulerFollower : IDisposable
 {
     private readonly object _gate = new();
     private Dictionary<string, OasScriptSocket> _sockets = [];
+    private List<string> _bindOrder = [];
     private readonly HashSet<string> _running = [];
     private readonly Dictionary<string, string?> _serials = [];
     private IReadOnlyList<string> _conflicts = [];
@@ -57,8 +58,9 @@ public sealed class SchedulerFollower : IDisposable
     /// <summary>绑定列表或 canonical 变化时通知（页面重取 Schedulers 比对）。</summary>
     public event Action? EffectiveConfigChanged;
 
-    /// <summary>active 调度器的 {"state":…} 消息。</summary>
-    public event Action<string>? StateReceived;
+    /// <summary>active 调度器的 {"state":…} 消息，附带来源 config——
+    /// 状态归属在锁内判定并随事件传出，订阅方不得事后用 ActiveSocket 猜来源。</summary>
+    public event Action<string, string>? StateReceived;
     public event Action<IReadOnlyList<string>>? ConflictChanged;
 
     /// <summary>当前同设备冲突的调度器。</summary>
@@ -67,11 +69,11 @@ public sealed class SchedulerFollower : IDisposable
         get { lock (_gate) return _conflicts; }
     }
 
-    /// <summary>active 调度器的 {"schedule":…} 消息。</summary>
-    public event Action<ScheduleData>? ScheduleReceived;
+    /// <summary>active 调度器的 {"schedule":…} 消息，附带来源 config。</summary>
+    public event Action<string, ScheduleData>? ScheduleReceived;
 
-    /// <summary>active 调度器的连接状态文案（诊断用）。</summary>
-    public event Action<string>? StatusChanged;
+    /// <summary>active 调度器的连接状态文案（诊断用），附带来源 config。</summary>
+    public event Action<string, string>? StatusChanged;
 
     /// <summary>绑定该角色的全部调度器。列表内容与已绑定一致时为幂等。
     /// 变化时整组重建（旧 socket 全部 Stop），运行态清零；粘性仅在
@@ -80,17 +82,17 @@ public sealed class SchedulerFollower : IDisposable
     public void Rebind(IReadOnlyList<string> schedulers, string canonical)
     {
         List<OasScriptSocket> retire = [];
+        List<string> ordered;
         lock (_gate)
         {
             if (_disposed) return;
-            var ordered = schedulers.Distinct().ToList();
-            var same = _canonical == canonical &&
-                _sockets.Keys.OrderBy(k => k, StringComparer.Ordinal)
-                    .SequenceEqual(ordered.OrderBy(k => k, StringComparer.Ordinal));
+            ordered = schedulers.Distinct().ToList();
+            var same = _canonical == canonical && _bindOrder.SequenceEqual(ordered);
             if (same) return;
             Log($"Rebind: {string.Join(",", ordered)} canonical={canonical} (旧 sticky={_sticky})");
             retire = _sockets.Values.ToList();
             _sockets = [];
+            _bindOrder = ordered;
             _running.Clear();
             _serials.Clear();
             _conflicts = [];
@@ -108,7 +110,7 @@ public sealed class SchedulerFollower : IDisposable
             }
         }
         foreach (var socket in retire) socket.Stop();
-        foreach (var config in schedulers)
+        foreach (var config in ordered)
         {
             lock (_gate)
             {
@@ -127,6 +129,7 @@ public sealed class SchedulerFollower : IDisposable
             if (_sockets.Count == 0 && _active.Length == 0) return;
             retire = _sockets.Values.ToList();
             _sockets = [];
+            _bindOrder = [];
             _running.Clear();
             _serials.Clear();
             _conflicts = [];
@@ -172,7 +175,7 @@ public sealed class SchedulerFollower : IDisposable
             _conflicts = conflicts;
             forward = _active == config;
         }
-        if (forward) StateReceived?.Invoke(state.State);
+        if (forward) StateReceived?.Invoke(config, state.State);
         if (changed) ConflictChanged?.Invoke(conflicts);
     }
 
@@ -208,7 +211,7 @@ public sealed class SchedulerFollower : IDisposable
         {
             forward = _active == config;
         }
-        if (forward) ScheduleReceived?.Invoke(sched);
+        if (forward) ScheduleReceived?.Invoke(config, sched);
     }
 
     private void OnStatus(string config, string status)
@@ -218,7 +221,7 @@ public sealed class SchedulerFollower : IDisposable
         {
             forward = _active == config;
         }
-        if (forward) StatusChanged?.Invoke(status);
+        if (forward) StatusChanged?.Invoke(config, status);
     }
 
     /// <summary>选择状态机：任一 RUNNING → 按绑定顺序第一个（记粘性）；
@@ -232,9 +235,8 @@ public sealed class SchedulerFollower : IDisposable
         lock (_gate)
         {
             next = _running.Count > 0
-                ? _sockets.Keys.Where(_running.Contains)
-                    .OrderBy(k => k, StringComparer.Ordinal).First()
-                : _sticky ?? _canonical;
+            ? _bindOrder.FirstOrDefault(_running.Contains) ?? _sticky ?? _canonical
+            : _sticky ?? _canonical;
             if (next == _active) return;
             _active = next;
             if (_running.Count > 0) _sticky = next;
