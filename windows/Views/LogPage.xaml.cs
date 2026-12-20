@@ -71,6 +71,7 @@ public partial class LogPage : UserControl
     private readonly List<LogRow> _allRows = [];
     private int _historyGen;
     private Action<string[]>? _linesHandler;
+    private Action<string>? _statusHandler;
 
     /// <summary>用户手动向上滚动时暂停自动跟随（滚回底部自动恢复）。</summary>
     private bool _followTail = true;
@@ -80,7 +81,16 @@ public partial class LogPage : UserControl
         InitializeComponent();
         LogList.ItemsSource = _lines;
         _lines.CollectionChanged += (_, _) => UpdateLogMeta();
-        _stream.StatusChanged += s => Dispatcher.BeginInvoke(() => SetStatus(s));
+        _statusHandler = s =>
+        {
+            // 代次门：切脚本/卸载后迟到的状态回调不回写新列表的状态文本。
+            var gen = _historyGen;
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (gen == _historyGen) SetStatus(s);
+            });
+        };
+        _stream.StatusChanged += _statusHandler;
         _ = LoadAsync();
 
         // 账号切换 → 日志页跟着换脚本
@@ -96,6 +106,11 @@ public partial class LogPage : UserControl
         {
             _stream.LinesReceived -= _linesHandler;
             _linesHandler = null;
+        }
+        if (_statusHandler is not null)
+        {
+            _stream.StatusChanged -= _statusHandler;
+            _statusHandler = null;
         }
         _historyGen++;
         _stream.Stop();

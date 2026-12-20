@@ -280,12 +280,23 @@ public sealed class GlobalAccountContext
             // 跳过后端异常数据，避免生成幽灵账号。
             var aggregatedAccounts = aggregated
                 .Where(a => a is not null && a.Role is not null &&
-                    !string.IsNullOrEmpty(a.RoleKey) && a.ConfigName is not null)
+                    !string.IsNullOrWhiteSpace(a.RoleKey) &&
+                    !string.IsNullOrWhiteSpace(a.ConfigName))
                 .Select(a => new AccountEntry(
                     a.ConfigName, a.RoleKey, a.Role?.Name ?? "", a.Role?.Level ?? 0,
                     a.Role?.ServerName ?? "", a.Role?.ShortId ?? "", a.Dates ?? [],
                     (a.Dates ?? []).FirstOrDefault() ?? "", a.Configs ?? [])).ToList();
-            return (aggregatedAccounts, null);
+            var aggregatedFiltered = aggregated.Count - aggregatedAccounts.Count;
+            if (aggregatedFiltered > 0)
+            {
+                Diag($"聚合账号数据过滤 {aggregatedFiltered} 条异常条目");
+            }
+            if (aggregatedAccounts.Count > 0 || aggregated.Count == 0)
+            {
+                return (aggregatedAccounts, null);
+            }
+            // 聚合端点返回了数据却全被过滤：视为端点异常，落到逐调度器回退。
+            Diag("聚合账号数据全部被过滤，回退逐调度器枚举");
         }
 
         // 回退：逐调度器枚举 + 按身份合并 Dates
@@ -309,12 +320,20 @@ public sealed class GlobalAccountContext
         if (results.Length > 0 && results.All(r => r.Error is not null)) return (null, error);
 
         // 跳过后端异常数据，避免生成幽灵账号。
-        var accounts = results.SelectMany(r => (r.Roles ?? [])
-            .Where(x => x is not null && !string.IsNullOrEmpty(x.RoleKey))
-            .Select(x => new AccountEntry(
-                r.Config, x.RoleKey, x.Name ?? "", x.Level,
-                x.ServerName ?? "", x.ShortId ?? "", x.Dates ?? [],
-                (x.Dates ?? []).FirstOrDefault() ?? ""))).ToList();
+        var rawRoleCount = results.Sum(r => r.Roles?.Count ?? 0);
+        var accounts = results
+            .Where(r => !string.IsNullOrWhiteSpace(r.Config))
+            .SelectMany(r => (r.Roles ?? [])
+                .Where(x => x is not null && !string.IsNullOrWhiteSpace(x.RoleKey))
+                .Select(x => new AccountEntry(
+                    r.Config, x.RoleKey, x.Name ?? "", x.Level,
+                    x.ServerName ?? "", x.ShortId ?? "", x.Dates ?? [],
+                    (x.Dates ?? []).FirstOrDefault() ?? ""))).ToList();
+        var filteredRoles = rawRoleCount - accounts.Count;
+        if (filteredRoles > 0)
+        {
+            Diag($"逐调度器账号数据过滤 {filteredRoles} 条异常条目");
+        }
 
         // Dates 合并为跨 config 并集（资产属于角色而非调度器）：游戏跑御灵时
         // 今天的采样在御灵下，只看 canonical 的 Dates 会误判"今天没采样"

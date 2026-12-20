@@ -179,22 +179,24 @@ public sealed class SchedulerFollower : IDisposable
     {
         var isRunning = state.State.Contains("RUNNING", StringComparison.OrdinalIgnoreCase);
         IReadOnlyList<string> conflicts;
+        bool changed;
         lock (_gate)
         {
             if (!_sockets.TryGetValue(config, out var current) || !ReferenceEquals(current, sender)) return;
             _serials[config] = state.Serial;
             if (isRunning) _running.Add(config); else _running.Remove(config);
             conflicts = ComputeConflictsLocked();
+            // 复验、计算与赋值同一把锁内完成：Rebind 落在锁外间隙时旧冲突不会写回。
+            changed = !_conflicts.SequenceEqual(conflicts);
+            _conflicts = conflicts;
         }
         Log($"OnState {config} state={state.State} serial={state.Serial ?? "?"} isRunning={isRunning}");
         ComputeActive();
-        bool changed;
         bool forward;
         lock (_gate)
         {
-            changed = !_conflicts.SequenceEqual(conflicts);
-            _conflicts = conflicts;
-            forward = _active == config;
+            forward = _sockets.TryGetValue(config, out var current)
+                && ReferenceEquals(current, sender) && _active == config;
         }
         if (forward) StateReceived?.Invoke(config, state.State);
         if (changed) ConflictChanged?.Invoke(conflicts);
