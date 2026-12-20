@@ -6,7 +6,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -61,7 +61,8 @@ class LogStream {
         }
     }
 
-    fun connect(script: String, baseUrl: String): Flow<Event> = callbackFlow(capacity = 1024) {
+    // channelFlow 带容量参数（callbackFlow 没有）：1024 批缓冲 + overflow 积压。
+    fun connect(script: String, baseUrl: String): Flow<Event> = channelFlow(capacity = 1024) {
         val url = buildStreamUrl(baseUrl, script)
         val lock = Any()
         // trySend 失败（消费方跟不上）时积压到 overflow，下个事件先冲刷，
