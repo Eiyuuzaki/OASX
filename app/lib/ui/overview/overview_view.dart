@@ -116,6 +116,21 @@ class _PanelPagerState extends State<_PanelPager> {
   );
 
   @override
+  void didUpdateWidget(_PanelPager oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.initialPanel == oldWidget.initialPanel ||
+        !_controller.hasClients) {
+      return;
+    }
+    final page = _controller.page?.round();
+    if (page != null && page != widget.initialPanel) {
+      _controller.jumpToPage(
+        widget.initialPanel.clamp(0, widget.panels.length - 1).toInt(),
+      );
+    }
+  }
+
+  @override
   void dispose() {
     _controller.dispose();
     super.dispose();

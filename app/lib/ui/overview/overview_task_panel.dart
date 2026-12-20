@@ -35,6 +35,8 @@ class OverviewTaskPanel extends StatelessWidget {
 
   Widget _task(BuildContext context, String id, String time) {
     final text = Theme.of(context).textTheme;
+    final label = tasks[id];
+    if (label == null) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Row(
@@ -43,7 +45,7 @@ class OverviewTaskPanel extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(tasks[id]!, style: text.labelLarge),
+                Text(label, style: text.labelLarge),
                 Text('2026-12-06 $time', style: text.labelMedium),
               ],
             ),
@@ -74,7 +76,11 @@ class OverviewTaskPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final running = overview.running;
-    final current = tasks.containsKey('restart') ? 'restart' : 'daily';
+    final String? current = tasks.containsKey('restart')
+        ? 'restart'
+        : tasks.containsKey('daily')
+        ? 'daily'
+        : null;
     return ListView(
       key: const ValueKey('overview-tasks'),
       padding: EdgeInsets.zero,
@@ -119,8 +125,13 @@ class OverviewTaskPanel extends StatelessWidget {
           _TaskGroup(
             title: '运行中',
             children: [
-              if (running)
+              if (running && current != null)
                 _task(context, current, '10:46:31')
+              else if (running)
+                const Padding(
+                  padding: EdgeInsets.only(bottom: 10),
+                  child: Text('暂无任务'),
+                )
               else
                 Padding(
                   padding: const EdgeInsets.only(bottom: 10),
@@ -150,7 +161,13 @@ class OverviewTaskPanel extends StatelessWidget {
               if (tasks.containsKey(entry.key))
                 _task(context, entry.key, entry.value),
             if (!tasks.keys.any(_waiting.containsKey))
-              _task(context, 'daily', '11:25:22'),
+              if (tasks.containsKey('daily'))
+                _task(context, 'daily', '11:25:22')
+              else
+                const Padding(
+                  padding: EdgeInsets.only(bottom: 10),
+                  child: Text('暂无等待中的任务'),
+                ),
           ],
         ),
       ],

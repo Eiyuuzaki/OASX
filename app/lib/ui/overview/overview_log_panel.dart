@@ -24,13 +24,27 @@ class OverviewLogPanel extends StatefulWidget {
 
 class _OverviewLogPanelState extends State<OverviewLogPanel> {
   final _scrollController = ScrollController();
+  int _entryCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _entryCount = _entries.length;
+  }
 
   @override
   void didUpdateWidget(OverviewLogPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final count = _entries.length;
+    final changed = count != _entryCount;
+    _entryCount = count;
     if (widget.overview.followLogs &&
-        oldWidget.overview.running != widget.overview.running) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToEnd());
+        (changed ||
+            oldWidget.overview.running != widget.overview.running ||
+            oldWidget.instanceId != widget.instanceId)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _scrollToEnd();
+      });
     }
   }
 
@@ -61,7 +75,8 @@ class _OverviewLogPanelState extends State<OverviewLogPanel> {
       (level: 'INFO', time: '10:47:58.432', message: '正在重新检测设备'),
       (level: 'INFO', time: '10:47:59.041', message: '已找到 emulator-5554'),
       for (final (index, task)
-          in instanceTasks[widget.instanceId]!.values.indexed)
+          in (instanceTasks[widget.instanceId]?.values ?? const <String>[])
+              .indexed)
         (
           level: 'INFO',
           time: '10:48:${(index + 1).toString().padLeft(2, '0')}.120',
@@ -92,6 +107,7 @@ class _OverviewLogPanelState extends State<OverviewLogPanel> {
   }
 
   void _scrollToEnd() {
+    if (!mounted) return;
     if (_scrollController.hasClients) {
       _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
     }
