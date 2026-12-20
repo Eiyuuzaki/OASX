@@ -49,13 +49,19 @@ internal static class FollowerTests
         Check(follower.ActiveConfig == "oas1", "另一调度器启动则跟随它");
         Check(follower.StickyConfig == "oas1", "粘性随之更新");
 
-        // 状态转发只来自 active
+        // 状态转发只来自 active，且携带来源 config
+        string? forwardedConfig = null;
         string? forwarded = null;
-        follower.StateReceived += s => forwarded = s;
+        follower.StateReceived += (config, s) =>
+        {
+            forwardedConfig = config;
+            forwarded = s;
+        };
         FeedState(follower, "御灵", "RUNNING");
-        Check(forwarded is null, "非 active 调度器的状态不转发");
+        Check(forwarded is null && forwardedConfig is null, "非 active 调度器的状态不转发");
         FeedState(follower, "oas1", "RUNNING");
         Check(forwarded == "RUNNING", "active 调度器的状态转发");
+        Check(forwardedConfig == "oas1", "转发状态携带来源 config");
     }
 
     /// <summary>Rebind（账号变化）清运行态与粘性；不同列表会真重建。</summary>
@@ -119,7 +125,7 @@ internal static class FollowerTests
         follower.Rebind(["oas1", "御灵"], canonical: "oas1");
         var stateEvents = 0;
         var conflictHistory = new List<string>();
-        follower.StateReceived += _ => stateEvents++;
+        follower.StateReceived += (_, _) => stateEvents++;
         follower.ConflictChanged += c => conflictHistory.Add(string.Join(",", c));
 
         FeedState(follower, "oas1", "running", "127.0.0.1:16384");

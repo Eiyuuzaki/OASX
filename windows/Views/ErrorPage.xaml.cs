@@ -495,6 +495,7 @@ public partial class ErrorPage : UserControl
         var ok = 0;
         var fail = 0;
         string? firstError = null;
+        var usedPaths = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var img in detail.Images)
         {
             try
@@ -505,7 +506,16 @@ public partial class ErrorPage : UserControl
                     safe = safe.Replace(ch, '_');
                 safe = safe.Replace("..", "_").Trim(' ', '.');
                 if (string.IsNullOrEmpty(safe)) safe = $"image_{ok}.png";
+                // 重名不覆盖：与目标目录已有文件及本批已分配名冲突时加序号后缀
+                var extension = System.IO.Path.GetExtension(safe);
+                var nameWithoutExtension = System.IO.Path.GetFileNameWithoutExtension(safe);
                 var path = System.IO.Path.Combine(dlg.FolderName, safe);
+                var suffix = 1;
+                while (System.IO.File.Exists(path) || !usedPaths.Add(path))
+                {
+                    path = System.IO.Path.Combine(dlg.FolderName, $"{nameWithoutExtension} ({suffix}){extension}");
+                    suffix++;
+                }
                 await System.IO.File.WriteAllBytesAsync(path, bytes);
                 ok++;
             }
