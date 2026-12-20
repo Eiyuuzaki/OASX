@@ -67,6 +67,9 @@ object Prefs {
     /// init 之后可随时取用（MainActivity onCreate 先 init）。
     fun get(): SharedPreferences = prefs
 
+    /// JVM 单元测试未 init 时供守卫判断（无 Android Context 场景）。
+    fun isInitialized(): Boolean = ::prefs.isInitialized
+
     var backend: String
         get() = prefs.getString("backend", "") ?: ""
         set(value) = prefs.edit().putString("backend", value).apply()

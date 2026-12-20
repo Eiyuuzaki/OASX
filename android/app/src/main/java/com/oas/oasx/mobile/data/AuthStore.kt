@@ -48,16 +48,19 @@ object AuthStore {
         require(token.isNotBlank()) { "token must not be blank" }
         val canonical = canonicalBase(baseUrl)
         val encoded = AuthCrypto.encrypt(masterKey(), token, canonical)
-        // 重新配对成功即解除「需重新配对」终态标志。
+        // 重新配对成功即解除「需重新配对」终态标志，并清掉旧候选，
+        // 避免孤儿 pending 被后续轮换误恢复。
         check(
             Prefs.get().edit().putString(tokenKey(canonical), encoded)
-                .remove(repairKey(canonical)).commit()
+                .remove(repairKey(canonical)).remove(pendingKey(canonical)).commit()
         ) { "配对凭据保存失败" }
     }
 
     /// 轮换身份不一致的终态标志：置位后 UI 按未配对展示并提示重新
     /// 配对，避免拿着已损坏的身份反复重试轮换。
     fun needsRepair(baseUrl: String): Boolean = synchronized(lock) {
+        // JVM 单元测试无 Android Context、Prefs 未 init 时按未置标志处理。
+        if (!Prefs.isInitialized()) return@synchronized false
         Prefs.get().getBoolean(repairKey(baseUrl), false)
     }
 

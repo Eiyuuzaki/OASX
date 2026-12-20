@@ -31,30 +31,42 @@ object Api {
     var baseUrl: String
         get() = backendConfig.baseUrl
         set(value) {
-            // 配置切换与轮换共用凭据门：轮换进行中切换后端会让候选
-            // 提交到错误后端，门内切换 + 轮换内复查双重拦截。
-            synchronized(rotationLock) {
+            // 配置切换使用 tryLock：轮换在途时不阻塞主线程，拒绝切换，
+            // 避免轮换的候选提交到错误后端。
+            check(rotationLock.tryLock()) { "凭据操作进行中，请稍后重试" }
+            try {
                 synchronized(backendLock) {
                     backendConfig = backendConfig.copy(baseUrl = value)
                 }
+            } finally {
+                rotationLock.unlock()
             }
         }
 
     var allowInsecureBackend: Boolean
         get() = backendConfig.allowInsecureBackend
         set(value) {
-            synchronized(rotationLock) {
+            check(rotationLock.tryLock()) { "凭据操作进行中，请稍后重试" }
+            try {
                 synchronized(backendLock) {
                     backendConfig = backendConfig.copy(allowInsecureBackend = value)
                 }
+            } finally {
+                rotationLock.unlock()
             }
         }
 
-    fun updateBackend(baseUrl: String, allowInsecureBackend: Boolean) {
-        synchronized(rotationLock) {
+    /// 设置页保存使用 tryLock：主线程不得等待轮换 HTTP，失败即报「凭据操作进行中」；
+    /// 轮换在途时拒绝切换，避免轮换的候选提交到错误后端。
+    fun updateBackend(baseUrl: String, allowInsecureBackend: Boolean): Boolean {
+        if (!rotationLock.tryLock()) return false
+        try {
             synchronized(backendLock) {
                 backendConfig = BackendConfig(baseUrl, allowInsecureBackend)
             }
+            return true
+        } finally {
+            rotationLock.unlock()
         }
     }
 
@@ -294,7 +306,7 @@ object Api {
 
     /// 服务端明确拒绝轮换提交（success=false）：commit 未生效，候选可安全丢弃。
     /// 与不确定失败（超时/5xx/响应丢失）区分——后者服务端可能已 commit。
-    private class RotationRejectedException(message: String) : IllegalStateException(message)
+    internal class RotationRejectedException(message: String) : IllegalStateException(message)
 
     /// 用显式凭据请求 /auth/status；返回 authenticated 的 client_id，
     /// 凭据无效时抛出 HTTP 401。核验候选时显式传候选 token，不再
@@ -325,7 +337,7 @@ object Api {
 
     /// 凭据操作串行门（对齐 Windows CredentialGate）：轮换、撤销、
     /// 配对保存与后端切换互斥，防止并发调用互相覆盖 pending/当前凭据。
-    private val rotationLock = Any()
+    private val rotationLock = java.util.concurrent.locks.ReentrantLock()
 
     /// 轮换在途标志：连点时第二次调用立即返回 Busy，不排队再轮换一次
     /// （对齐 Windows CredentialGate.Wait(0) 的立即失败口径）。
@@ -350,11 +362,30 @@ object Api {
     var repairFlagStore: (String, Boolean) -> Unit =
         { base, value -> AuthStore.setNeedsRepair(base, value) }
 
-    /// 在凭据门内执行配对保存/撤销清除等凭据写操作。
-    fun <T> withCredentialGate(block: () -> T): T = synchronized(rotationLock, block)
+    /// 「需重新配对」标志的读取接缝：默认读取 AuthStore 持久化标志，
+    /// JVM 测试注入内存实现。
+    @Volatile
+    var repairFlagReader: (String) -> Boolean = { base -> AuthStore.needsRepair(base) }
 
-    fun revokeToken(): Boolean = synchronized(rotationLock) {
-        json.decodeFromString<RevokeResult>(post("/auth/revoke")).success
+    /// 在凭据门内执行配对保存/撤销清除等凭据写操作（阻塞式，
+    /// 调用方须在 IO 线程；ReentrantLock 可重入，门内 updateBackend
+    /// 的 tryLock 由持锁线程调用必然成功）。
+    fun <T> withCredentialGate(block: () -> T): T {
+        rotationLock.lock()
+        try {
+            return block()
+        } finally {
+            rotationLock.unlock()
+        }
+    }
+
+    fun revokeToken(): Boolean {
+        rotationLock.lock()
+        try {
+            return json.decodeFromString<RevokeResult>(post("/auth/revoke")).success
+        } finally {
+            rotationLock.unlock()
+        }
     }
 
     private fun isUnauthorized(e: Exception): Boolean =
@@ -385,7 +416,6 @@ object Api {
         fun commitPending(baseUrl: String, expected: String)
         fun clearPending(baseUrl: String)
         fun currentToken(baseUrl: String): String?
-        fun replaceToken(baseUrl: String, token: String)
         fun clientId(): String
     }
 
@@ -396,7 +426,6 @@ object Api {
         override fun commitPending(baseUrl: String, expected: String) = store.commitPending(baseUrl, expected)
         override fun clearPending(baseUrl: String) = store.clearPending(baseUrl)
         override fun currentToken(baseUrl: String) = store.tokenFor(baseUrl)
-        override fun replaceToken(baseUrl: String, token: String) = store.saveToken(baseUrl, token)
         override fun clientId() = store.clientId()
     }
 
@@ -405,7 +434,10 @@ object Api {
 
     /// 轮换的 HTTP 调用走当前配置后端，store 键却按 baseUrl 取；
     /// 两者不一致时会把 A 后端的候选提交到 B 后端，必须先拦下。
-    /// 每次 HTTP 前复查：轮换中途后端被切换（门外路径）也拦得住。
+    /// 当前全部后端写入路径（updateBackend/setter 经 tryLock、
+    /// withCredentialGate 经 lock()）在轮换持锁期间都无法改动后端，
+    /// 复查为纵深防御（防未来新增门外写入路径）；入口复查另防
+    /// 「点击时捕获的 baseUrl 与执行时配置不一致」。
     private fun checkBackendUnchanged(baseUrl: String) {
         if (baseUrl.trim().trimEnd('/') != this.baseUrl.trim().trimEnd('/')) {
             throw IllegalStateException("轮换期间后端已变更")
@@ -415,17 +447,30 @@ object Api {
     fun performRotation(baseUrl: String): RotationOutcome {
         if (!rotationBusy.compareAndSet(false, true)) return RotationOutcome.Busy
         try {
-            return synchronized(rotationLock) {
+            rotationLock.lock()
+            try {
                 checkBackendUnchanged(baseUrl)
+                // 身份不一致终态在编排层拦截：标志置位后拒绝轮换，
+                // 不能只靠 UI 隐藏按钮（其他入口仍会带死凭据重试）。
+                if (repairFlagReader(baseUrl)) {
+                    throw RotationIdentityMismatchException()
+                }
                 val store = rotationStore
                 val pending = store.pendingToken(baseUrl)
                 if (pending != null) {
                     recoverPending(baseUrl, store, pending)
                 } else {
+                    // 无当前凭据时 commit 无鉴权凭据可用，stage 只会
+                    // 留下孤儿 pending，直接报未配对。
+                    if (store.currentToken(baseUrl) == null) {
+                        throw IllegalStateException("尚未配对，请先配对后再轮换")
+                    }
                     val candidate = generateCandidateToken()
                     store.stagePending(baseUrl, candidate)
                     commitCandidate(baseUrl, store, candidate)
                 }
+            } finally {
+                rotationLock.unlock()
             }
         } finally {
             rotationBusy.set(false)
@@ -498,10 +543,12 @@ object Api {
         return RotationOutcome.Committed
     }
 
-    /// 身份不一致终态：清候选、置需重新配对标志并抛出，不再循环重试。
+    /// 身份不一致终态：置需重新配对标志、清候选并抛出，不再循环重试。
+    /// 顺序不可换：先置标志再清候选，进程被杀也不会出现
+    /// 「pending 已清而标志未置」的无出口状态。
     private fun identityMismatch(baseUrl: String, store: RotationStore): Nothing {
-        store.clearPending(baseUrl)
         repairFlagStore(baseUrl, true)
+        store.clearPending(baseUrl)
         throw RotationIdentityMismatchException()
     }
 
