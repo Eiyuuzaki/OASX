@@ -1,3 +1,4 @@
+using System.Net.Http;
 using System.Text.Json;
 using OASX.Services;
 using OASX.Views;
@@ -14,9 +15,13 @@ internal static class WeeklyCrossWeekTests
     internal static Task Run()
     {
         var originalSettings = OasSettings.Get(WeeklyKey, "");
+        var originalCurrent = GlobalAccountContext.Instance.Current;
+        var originalCurrentAccount = OasSettings.Get("currentAccount", "");
         var pages = new List<ActivityPage>();
         try
         {
+            // 信号丢弃会触发后台刷新：注入错误后端，避免打到真实网络。
+            Inject(new FakeBackend((_, _) => Task.FromResult(FakeBackend.Error())));
             const string oldJson = "{\"week\":\"2000-W01\",\"done\":[],\"manual\":[]}";
             var currentWeek = (string)typeof(ActivityPage)
                 .GetMethod("CurrentWeekKey", StaticPrivate)!.Invoke(null, null)!;
@@ -29,7 +34,8 @@ internal static class WeeklyCrossWeekTests
             Call(crossWeek, "LoadWeekly");
             Field(typeof(ActivityPage), "_weeklyWeek").SetValue(crossWeek, "2000-W01");
             Call(crossWeek, "ApplyWeeklySignals", null, BoardWith(
-                new OasActivityApi.DailyTask(1, "集体任务", "", 1, 1, 0, true, "1/1")));
+                new OasActivityApi.DailyTask(1, "集体任务", "", 1, 1, 0, true, "1/1")),
+                currentWeek);
             var crossItems = (List<WeeklyItemVm>)Field(typeof(ActivityPage), "_weekly")
                 .GetValue(crossWeek)!;
             Check(!crossItems.Single(x => x.Id == 5).Done, "跨周信号不勾选新周寮三十");
@@ -46,7 +52,8 @@ internal static class WeeklyCrossWeekTests
             Call(repeated, "LoadWeekly");
             Check(manualIds.Contains(7), "同周重复 LoadWeekly 保留手动标记");
             Call(repeated, "ApplyWeeklySignals", null, BoardWith(
-                new OasActivityApi.DailyTask(2, "狩猎战", "", 1, 1, 0, true, "1/1")));
+                new OasActivityApi.DailyTask(2, "狩猎战", "", 1, 1, 0, true, "1/1")),
+                currentWeek);
             var repeatedItems = (List<WeeklyItemVm>)Field(typeof(ActivityPage), "_weekly")
                 .GetValue(repeated)!;
             Check(!repeatedItems.Single(x => x.Id == 7).Done,
@@ -74,6 +81,78 @@ internal static class WeeklyCrossWeekTests
                 .GetValue(savePage)!;
             Check(!reloaded.Single(x => x.Id == 5).Done, "跨周后清单按新周重载未勾选");
 
+            // AutoSet 中途跨周：寮三十保存瞬间跨过周界，狩猎战信号不得再应用。
+            OasSettings.Set(WeeklyKey, currentJson);
+            var midWeek = new ActivityPage();
+            pages.Add(midWeek);
+            Call(midWeek, "LoadWeekly");
+            var midItems = (List<WeeklyItemVm>)Field(typeof(ActivityPage), "_weekly")
+                .GetValue(midWeek)!;
+            // 内置 DoneChanged 先注册先执行（保存完成），本处理器随后翻周模拟边界。
+            midItems.Single(x => x.Id == 5).DoneChanged += () =>
+                Field(typeof(ActivityPage), "_weeklyWeek").SetValue(midWeek, "2000-W01");
+            Call(midWeek, "ApplyWeeklySignals", null, BoardWith(
+                new OasActivityApi.DailyTask(1, "集体任务", "", 1, 1, 0, true, "1/1"),
+                new OasActivityApi.DailyTask(2, "狩猎战", "", 1, 1, 0, true, "1/1")),
+                currentWeek);
+            var midReloaded = (List<WeeklyItemVm>)Field(typeof(ActivityPage), "_weekly")
+                .GetValue(midWeek)!;
+            Check(midReloaded.Single(x => x.Id == 5).Done, "跨周前寮三十已应用并保存");
+            Check(!midReloaded.Single(x => x.Id == 7).Done, "中途跨周后狩猎战信号被丢弃");
+
+            // board 旧周标识：请求在旧周发出、响应在新周到达，信号整批丢弃。
+            OasSettings.Set(WeeklyKey, currentJson);
+            var staleBoard = new ActivityPage();
+            pages.Add(staleBoard);
+            Call(staleBoard, "LoadWeekly");
+            Call(staleBoard, "ApplyWeeklySignals", null, BoardWith(
+                new OasActivityApi.DailyTask(1, "集体任务", "", 1, 1, 0, true, "1/1")),
+                "2000-W01");
+            var staleItems = (List<WeeklyItemVm>)Field(typeof(ActivityPage), "_weekly")
+                .GetValue(staleBoard)!;
+            Check(!staleItems.Single(x => x.Id == 5).Done, "旧周 board 信号不勾选新周寮三十");
+            Check(OasSettings.Get(WeeklyKey, "") == currentJson, "旧周 board 不改写设置");
+
+            // _manualIds 跨周清：换周重载后旧周手动标记不残留。
+            OasSettings.Set(WeeklyKey, currentJson);
+            var manualClear = new ActivityPage();
+            pages.Add(manualClear);
+            Call(manualClear, "LoadWeekly");
+            var clearIds = (HashSet<int>)Field(typeof(ActivityPage), "_manualIds")
+                .GetValue(manualClear)!;
+            clearIds.Add(7);
+            Field(typeof(ActivityPage), "_weeklyWeek").SetValue(manualClear, "2000-W01");
+            Call(manualClear, "LoadWeekly");
+            Check(!clearIds.Contains(7), "跨周 LoadWeekly 清除手动标记");
+
+            // 账号作用域：旧全局键迁移到首个账号，标记与完成状态不跨账号串扰。
+            var accountA = new AccountEntry("cfg-a", "rk-a", "甲", 60, "测试服", "1001", []);
+            var accountB = new AccountEntry("cfg-b", "rk-b", "乙", 60, "测试服", "1002", []);
+            OasSettings.Set(WeeklyKey,
+                $"{{\"week\":\"{currentWeek}\",\"done\":[5],\"manual\":[7]}}");
+            GlobalAccountContext.Instance.SetCurrent(accountA);
+            var scoped = new ActivityPage();
+            pages.Add(scoped);
+            Call(scoped, "LoadWeekly");
+            var scopedIds = (HashSet<int>)Field(typeof(ActivityPage), "_manualIds")
+                .GetValue(scoped)!;
+            var scopedItems = (List<WeeklyItemVm>)Field(typeof(ActivityPage), "_weekly")
+                .GetValue(scoped)!;
+            Check(scopedIds.Contains(7) && scopedItems.Single(x => x.Id == 5).Done,
+                "旧全局键迁移到账号 A 作用域");
+            Check(OasSettings.Get(WeeklyKey, "") == "", "旧全局键迁移后被消费");
+            GlobalAccountContext.Instance.SetCurrent(accountB);
+            Call(scoped, "LoadWeekly");
+            var scopedItemsB = (List<WeeklyItemVm>)Field(typeof(ActivityPage), "_weekly")
+                .GetValue(scoped)!;
+            Check(!scopedIds.Contains(7) && !scopedItemsB.Single(x => x.Id == 5).Done,
+                "账号 B 不继承账号 A 的标记与完成状态");
+            GlobalAccountContext.Instance.SetCurrent(accountA);
+            Call(scoped, "LoadWeekly");
+            Check(scopedIds.Contains(7), "切回账号 A 后手动标记仍在");
+            OasSettings.Set("weeklyChecklist:cfg-a|rk-a", "");
+            OasSettings.Set("weeklyChecklist:cfg-b|rk-b", "");
+
             // 源级断言：_weeklyWeek 先于 UpdateWeeklySummary 赋值（无递归重载），
             // ApplyWeeklySignals 与 AutoSet 均以 EnsureWeeklyCurrent 返回值作丢弃守卫。
             var src = SourceFiles.Read("windows/Views/ActivityPage.xaml.cs");
@@ -87,14 +166,26 @@ internal static class WeeklyCrossWeekTests
                 "private void UpdateWeeklySummary()");
             Check(apply.Contains("if (!EnsureWeeklyCurrent())", StringComparison.Ordinal),
                 "ApplyWeeklySignals 换周时丢弃信号");
-            var autoSet = apply.IndexOf("void AutoSet", StringComparison.Ordinal);
+            var autoSet = apply.IndexOf("bool AutoSet", StringComparison.Ordinal);
             Check(autoSet >= 0 && apply[autoSet..]
                     .Contains("if (!EnsureWeeklyCurrent())", StringComparison.Ordinal),
                 "AutoSet 内部同样以换周守卫丢弃信号");
+            Check(apply.Contains("boardWeek != CurrentWeekKey()", StringComparison.Ordinal),
+                "旧周抓取的 board 信号被丢弃");
+            Check(apply.Contains("if (AutoSet(5, guild.Done))", StringComparison.Ordinal),
+                "AutoSet 跨周丢弃后外层停止应用剩余信号");
+            Check(src.Contains("WeeklyStorageKey()", StringComparison.Ordinal),
+                "周常存储按账号作用域隔离");
+            var contextChanged = SourceFiles.Slice(src, "private void OnContextChanged",
+                "private void OnAccountsLoaded");
+            Check(contextChanged.Contains("LoadWeekly();", StringComparison.Ordinal),
+                "账号切换时按新账号作用域重载周常");
         }
         finally
         {
             foreach (var page in pages) UnloadPage(page);
+            GlobalAccountContext.Instance.SetCurrent(originalCurrent);
+            OasSettings.Set("currentAccount", originalCurrentAccount);
             OasSettings.Set(WeeklyKey, originalSettings);
             OasApi.Reset();
         }

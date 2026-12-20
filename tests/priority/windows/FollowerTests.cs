@@ -15,6 +15,7 @@ internal static class FollowerTests
             ConflictDoesNotOscillateOnDispatch();
             await RebindResetsRunningKeepsSticky(follower);
             UnbindClearsAll(follower);
+            OnStateSingleLockSourceGuard();
         }
         finally
         {
@@ -141,5 +142,24 @@ internal static class FollowerTests
         FeedState(follower, "oas1", "running", "127.0.0.1:16384");
         Check(follower.Conflicts.SequenceEqual(["oas1", "御灵"]) && conflictHistory.Count == 1,
             "重复状态推送不引起冲突抖动");
+    }
+
+    /// <summary>OnState 竞态守卫：sender 复验、冲突计算与赋值必须同一把锁内完成，
+    /// 否则 Rebind 落在两段锁之间会把旧冲突写回（源级断言锁顺序）。</summary>
+    private static void OnStateSingleLockSourceGuard()
+    {
+        var src = SourceFiles.Read("windows/Services/SchedulerFollower.cs");
+        var onState = SourceFiles.Slice(src, "private void OnState(",
+            "private IReadOnlyList<string> ComputeConflictsLocked");
+        var senderGuard = onState.IndexOf("ReferenceEquals(current, sender)",
+            StringComparison.Ordinal);
+        var assignment = onState.IndexOf("_conflicts = conflicts;", StringComparison.Ordinal);
+        var computeActive = onState.IndexOf("ComputeActive();", StringComparison.Ordinal);
+        Check(senderGuard >= 0 && assignment > senderGuard,
+            "OnState 先复验 sender 再写冲突状态");
+        Check(assignment >= 0 && computeActive > assignment,
+            "OnState 冲突赋值在 ComputeActive 之前（同一把锁内完成）");
+        Check(onState.Split("lock (_gate)", StringSplitOptions.None).Length - 1 >= 2,
+            "OnState 含主锁与 forward 复验锁");
     }
 }

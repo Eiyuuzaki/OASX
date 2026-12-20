@@ -68,6 +68,42 @@ internal static class AccountNullSafetyTests
             Check(ctx.Accounts[0].Name == "测试乙" && ctx.Accounts[0].Dates.Count == 0
                 && ctx.Accounts[0].LatestDate == "",
                 "回退路径 null dates 落为空集合与空 LatestDate");
+
+            // 聚合路径：config_name 为纯空白的条目被过滤（不生成幽灵账号）。
+            var blankBackend = new FakeBackend((_, _) => Task.FromResult(FakeBackend.Error()));
+            blankBackend.AggregatedOverride = _ => Task.FromResult(RawJson(
+                "[{\"config_name\":\"  \",\"role_key\":\"rk-blank\","
+                + "\"role\":{\"role_key\":\"rk-blank\",\"name\":\"空白\",\"level\":60,"
+                + "\"server_id\":\"s1\",\"server_name\":\"测试服\",\"short_id\":\"1003\","
+                + "\"avatar_id\":\"0\",\"last_updated\":\"2026-12-11\",\"dates\":null},"
+                + "\"dates\":null,\"configs\":null,\"last_updated\":\"2026-12-11\"},"
+                + "{\"config_name\":\"cfg-a\",\"role_key\":\"rk-ok\","
+                + "\"role\":{\"role_key\":\"rk-ok\",\"name\":\"测试甲\",\"level\":60,"
+                + "\"server_id\":\"s1\",\"server_name\":\"测试服\",\"short_id\":\"1001\","
+                + "\"avatar_id\":\"0\",\"last_updated\":\"2026-12-11\",\"dates\":null},"
+                + "\"dates\":null,\"configs\":null,\"last_updated\":\"2026-12-11\"}]"));
+            Inject(blankBackend);
+            ctx = new GlobalAccountContext();
+            await ctx.LoadAccountsAsync();
+            Check(ctx.Accounts.Count == 1 && ctx.Accounts[0].RoleKey == "rk-ok",
+                "空白 config_name 条目被过滤，正常账号保留");
+
+            // 聚合全过滤：聚合端点只返回幽灵条目时落到逐调度器回退，而非空账号。
+            var ghostBackend = new FakeBackend((request, _) => Task.FromResult(
+                request.RequestUri!.AbsolutePath == "/config_list"
+                    ? FakeBackend.Json(new[] { "cfg-a" })
+                    : RawJson("{\"config_name\":\"cfg-a\",\"roles\":[{"
+                        + "\"role_key\":\"rk-fb\",\"name\":\"回退甲\",\"level\":60,"
+                        + "\"server_id\":\"s1\",\"server_name\":\"测试服\",\"short_id\":\"1004\","
+                        + "\"avatar_id\":\"0\",\"last_updated\":\"2026-12-11\",\"dates\":null}]}")));
+            ghostBackend.AggregatedOverride = _ => Task.FromResult(RawJson(
+                "[{\"config_name\":\"cfg-a\",\"role_key\":\"rk-ghost\",\"role\":null,"
+                + "\"dates\":null,\"configs\":null,\"last_updated\":\"2026-12-11\"}]"));
+            Inject(ghostBackend);
+            ctx = new GlobalAccountContext();
+            await ctx.LoadAccountsAsync();
+            Check(ctx.Accounts.Count == 1 && ctx.Accounts[0].RoleKey == "rk-fb",
+                "聚合数据全被过滤时回退逐调度器枚举");
         }
         finally
         {
