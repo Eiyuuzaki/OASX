@@ -126,12 +126,18 @@ fun HomePage(
             return@LaunchedEffect
         }
         wsState = "连接中…"
-        SchedulerSocket().connect(script, backend).collect { snap ->
-            snap.state?.let { wsState = it }
-            snap.schedule?.let {
-                running = it.running?.name
-                queueCount = it.pending.size + it.waiting.size
+        try {
+            SchedulerSocket().connect(script, backend).collect { snap ->
+                // 无条件赋值：断开标记 Snapshot(null,null) 须清掉
+                // 过期状态与运行高亮，不能用 ?.let 跳过 null。
+                wsState = snap.state ?: "已断开"
+                running = snap.schedule?.running?.name
+                queueCount = snap.schedule?.let { it.pending.size + it.waiting.size } ?: 0
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            wsState = "连接失败：${e.message?.take(60)}"
         }
     }
 

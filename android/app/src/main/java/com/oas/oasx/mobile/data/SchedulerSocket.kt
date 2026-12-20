@@ -7,7 +7,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
-import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -58,17 +57,28 @@ class SchedulerSocket {
 
     /// 连接并持续吐状态快照；收集方取消（页面离开）即断开。
     /// state 与 schedule 分开到达，生产者内合并为累计快照再发送：
-    /// 下游 conflate 丢弃中间快照时字段不丢（慢消费不会错过状态变化），
-    /// CONFLATED 缓冲保证 trySend 不因缓冲满失败。断线即清合并状态
-    /// 并发断开标记（全 null 快照），UI 不显示过期状态。
-    fun connect(script: String, baseUrl: String): Flow<Snapshot> = channelFlow {
-        var latestState: String? = null
-        var latestSchedule: ScheduleData? = null
+    /// CONFLATED 缓冲丢弃中间快照时字段不丢（慢消费不会错过状态
+    /// 变化），trySend 不因缓冲满失败。断线即清合并状态并发断开
+    /// 标记（全 null 快照），UI 不显示过期状态。
+    fun connect(script: String, baseUrl: String): Flow<Snapshot> = channelFlow<Snapshot> {
+        // 合并状态由 OkHttp 回调线程写、流协程在断线时清，须 @Volatile。
+        @Volatile var latestState: String? = null
+        @Volatile var latestSchedule: ScheduleData? = null
         val wsUrl = baseUrl.trimEnd('/')
             .replaceFirst("http://", "ws://")
             .replaceFirst("https://", "wss://") + "/ws/" + Api.pathSegment(script)
         var backoff = 500L
+        // 连接代次：旧连接迟到消息不得回写新连接的合并快照。
+        var connectionGeneration = 0
         while (isActive) {
+            // 凭据身份不一致终态：不带死凭据拨号，发断开标记后
+            // 延时重试，重新配对后下一轮自动恢复。
+            if (Api.repairFlagReader(baseUrl)) {
+                trySend(Snapshot(null, null))
+                delay(10_000)
+                continue
+            }
+            val generation = ++connectionGeneration
             val disconnected = CompletableDeferred<Boolean>()
             var expectedProtocol: String? = null
             val request = Request.Builder().url(wsUrl).apply {
@@ -92,6 +102,7 @@ class SchedulerSocket {
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (generation != connectionGeneration) return
                     if (!confirmed) return
                     // OkHttp 回调前已聚合完整消息；这里只限制解析和排队，接收帧内存仍需服务端或传输层限额。
                     if (exceedsMessageLimit(text)) {
@@ -155,5 +166,5 @@ class SchedulerSocket {
             delay(backoff)
             backoff = (backoff * 2).coerceAtMost(10_000L)
         }
-    }.buffer(Channel.CONFLATED).conflate()
+    }.buffer(Channel.CONFLATED)
 }

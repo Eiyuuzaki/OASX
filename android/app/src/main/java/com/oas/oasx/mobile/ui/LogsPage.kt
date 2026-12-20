@@ -49,17 +49,24 @@ fun LogsPage(backend: String, onBack: () -> Unit = {}) {
             return@LaunchedEffect
         }
         lines.clear()
-        LogStream().connect(script, backend).collect { event ->
-            when (event) {
-                is LogStream.Event.Ready -> status = "已连接"
-                is LogStream.Event.Lines -> {
-                    lines.addAll(event.lines)
-                    if (lines.size > 400) {
-                        lines.subList(0, lines.size - 400).clear()
+        try {
+            LogStream().connect(script, backend).collect { event ->
+                when (event) {
+                    is LogStream.Event.Ready -> status = "已连接"
+                    is LogStream.Event.Lines -> {
+                        lines.addAll(event.lines)
+                        if (lines.size > 400) {
+                            lines.subList(0, lines.size - 400).clear()
+                        }
                     }
+                    is LogStream.Event.Closed -> status = "脚本已停止"
                 }
-                is LogStream.Event.Closed -> status = "脚本已停止"
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // buildStreamUrl 对非法脚本名抛 IAE，捕获为状态提示。
+            status = "日志连接失败：${e.message?.take(60)}"
         }
     }
 

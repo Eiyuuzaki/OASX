@@ -76,8 +76,16 @@ fun TasksPage(backend: String) {
 
     LaunchedEffect(script, backend) {
         if (script == null) return@LaunchedEffect
-        SchedulerSocket().connect(script, backend).collect { snap ->
-            runningTask = snap.schedule?.running?.name
+        try {
+            SchedulerSocket().connect(script, backend).collect { snap ->
+                runningTask = snap.schedule?.running?.name
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // connect 内 pathSegment 对非法脚本名抛 IAE，捕获为
+            // 状态提示而非崩溃。
+            status = "状态连接失败：${e.message?.take(60)}"
         }
     }
 

@@ -69,7 +69,7 @@ class LogStream {
     // channelFlow 本身无容量参数，缓冲由 .buffer(1024) 提供；事件
     // 用 trySendBlocking 发送：OkHttp SSE 读线程被反压时暂停读 socket，
     // 日志行不丢、不积压无上限列表，控制事件与行事件同序到达。
-    fun connect(script: String, baseUrl: String): Flow<Event> = channelFlow {
+    fun connect(script: String, baseUrl: String): Flow<Event> = channelFlow<Event> {
         val url = buildStreamUrl(baseUrl, script)
         val lock = Any()
         val closed = AtomicBoolean(false)
@@ -80,6 +80,12 @@ class LogStream {
 
         fun dial() {
             if (closed.get()) return
+            // 凭据身份不一致终态：不带死凭据拨号，延时重试，
+            // 重新配对后自动续连。
+            if (Api.repairFlagReader(baseUrl)) {
+                reconnect()
+                return
+            }
             val req = Request.Builder().url(url).build()
             val created = EventSources.createFactory(Api.client).newEventSource(
                 req,
@@ -104,6 +110,11 @@ class LogStream {
                                     }
                                 }
                             }
+                        } catch (e: InterruptedException) {
+                            // trySendBlocking 阻塞中被中断：恢复中断
+                            // 标志并退出本次回调，不得吞掉中断信号。
+                            Thread.currentThread().interrupt()
+                            return
                         } catch (e: Exception) {
                             // 单条解析失败不中断流
                         }
