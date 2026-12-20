@@ -90,6 +90,7 @@ fun AssetsPage(backend: String) {
     }
 
     fun runCollect(action: suspend (String) -> Unit, okMsg: String) {
+        if (collectBusy) return
         val acc = account ?: return
         collectBusy = true
         collectMsg = "执行中…"

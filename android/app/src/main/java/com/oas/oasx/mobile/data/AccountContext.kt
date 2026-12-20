@@ -76,6 +76,15 @@ object AccountContext {
     }
 
     private suspend fun refresh() {
+        // 身份不一致终态：不带死凭据请求后端，直接给出重新配对提示
+        // （各页面账号来源统一走这里，守卫一处即覆盖全部页面）。
+        if (Api.repairFlagReader(Api.baseUrl)) {
+            _state.value = _state.value.copy(
+                loading = false,
+                error = "凭据身份不一致，请在设置中重新配对",
+            )
+            return
+        }
         _state.value = _state.value.copy(loading = true, error = null)
         try {
             // ★ 必须切到 IO：Api 的 OkHttp 调用是同步阻塞的，

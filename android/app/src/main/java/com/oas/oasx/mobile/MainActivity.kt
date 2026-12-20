@@ -60,8 +60,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         Prefs.init(this)
-        Api.baseUrl = Prefs.backend
-        Api.allowInsecureBackend = Prefs.allowInsecureFor(Prefs.backend)
+        // 启动时无轮换在途，tryLock 必然成功，返回值可忽略。
+        Api.updateBackend(Prefs.backend, Prefs.allowInsecureFor(Prefs.backend))
 
         setContent {
             var themeMode by remember { mutableStateOf(Prefs.themeMode) }
@@ -92,7 +92,10 @@ class MainActivity : ComponentActivity() {
                         onDynamicColorChanged = { dynamicColor = it },
                     ) { newBackend ->
                         backend = newBackend
-                        Api.baseUrl = newBackend
+                        // 设置页已先行应用同一后端，此处为状态同步；
+                        // 凭据操作在途时返回 false 可安全忽略
+                        // （Api 配置已是目标值）。
+                        Api.updateBackend(newBackend, Prefs.allowInsecureFor(newBackend))
                         lifecycleScope.launch { AccountContext.ensureLoaded(force = true) }
                     }
                     androidx.compose.runtime.LaunchedEffect(Unit) {

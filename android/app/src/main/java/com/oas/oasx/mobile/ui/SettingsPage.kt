@@ -180,7 +180,13 @@ fun SettingsPage(
                             val list = withContext(Dispatchers.IO) {
                                 Api.testBackend(base, allowInsecure)
                             }
-                            Api.updateBackend(base, allowInsecure)
+                            // 轮换在途时 updateBackend 的 tryLock 失败：
+                            // 不落盘、不回流，提示稍后重试（主线程不等 HTTP）。
+                            val applied = Api.updateBackend(base, allowInsecure)
+                            if (!applied) {
+                                status = "凭据操作进行中，请稍后重试"
+                                return@launch
+                            }
                             Prefs.saveBackend(base, allowInsecure)
                             onBackendSaved(base)
                             status = "连接成功：$list"
@@ -230,7 +236,10 @@ fun SettingsPage(
                                     // 不与在途轮换/撤销交叉。
                                     Api.withCredentialGate {
                                         AuthStore.saveToken(base, issued.token)
-                                        Api.updateBackend(base, allowInsecure)
+                                        // 门内 tryLock 由持锁线程调用必然成功，
+                                        // 仍检查返回值防锁语义日后变化。
+                                        val applied = Api.updateBackend(base, allowInsecure)
+                                        check(applied) { "凭据操作进行中" }
                                     }
                                 }
                                 Prefs.saveBackend(base, allowInsecure)
@@ -264,7 +273,7 @@ fun SettingsPage(
                                     status = when (done) {
                                         Api.RotationOutcome.Committed -> "令牌已轮换"
                                         Api.RotationOutcome.Recovered -> "上次轮换已生效，凭据已恢复"
-                                        Api.RotationOutcome.Pending -> "轮换结果待核验，请稍后重试；无需重复轮换"
+                                        Api.RotationOutcome.Pending -> "轮换结果待核验：可稍后重试轮换核验，或撤销配对后重新配对"
                                         Api.RotationOutcome.Busy -> "凭据正在更新，请稍候"
                                     }
                                 } catch (e: CancellationException) {
@@ -288,20 +297,31 @@ fun SettingsPage(
                             val base = Api.baseUrl
                             backendTestRunning = true
                             status = "撤销中…"
+                            var revokedBy401 = false
                             backendTestScope.launch {
                                 try {
                                     withContext(Dispatchers.IO) {
                                         // 撤销与清除在同一凭据门内完成，
-                                        // 不与在途轮换交叉覆盖。
+                                        // 不与在途轮换交叉覆盖。服务端凭据
+                                        // 已失效（401）时允许仅本地清除，
+                                        // 否则双 401 死局下本地 token 永不清、
+                                        // 无重新配对逃生舱。
                                         Api.withCredentialGate {
-                                            check(Api.revokeToken()) { "服务端拒绝撤销" }
+                                            try {
+                                                check(Api.revokeToken()) { "服务端拒绝撤销" }
+                                            } catch (e: Api.HttpStatusException) {
+                                                if (e.code != 401) throw e
+                                                revokedBy401 = true
+                                            }
                                             AuthStore.clearToken(base)
                                         }
                                     }
                                     paired = false
                                     needsRepair = false
                                     pairCode = ""
-                                    status = "已撤销配对，请重新配对"
+                                    status = if (revokedBy401) {
+                                        "服务端凭据已失效，已清除本地配对，请重新配对"
+                                    } else "已撤销配对，请重新配对"
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: Exception) {
