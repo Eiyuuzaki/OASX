@@ -1871,7 +1871,12 @@ class ThemePack {
     final merged = <Object?, Object?>{...base};
     for (final entry in over.entries) {
       if (entry.value == null) {
-        merged.remove(entry.key);
+        if (merged.containsKey(entry.key)) {
+          merged.remove(entry.key);
+        } else {
+          // Keep unknown null keys so section validation can reject them.
+          merged[entry.key] = null;
+        }
       } else {
         merged[entry.key] = _mergeJson(merged[entry.key], entry.value);
       }
