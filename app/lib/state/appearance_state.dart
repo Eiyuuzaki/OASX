@@ -132,12 +132,24 @@ class AppearanceController extends Notifier<AppearanceSettings> {
     // 没有可恢复的记录时 decode 不会执行，`loaded` 靠这里放行。
     if (restored.future case final future?) {
       unawaited(
-        future.whenComplete(() {
-          if (ref.mounted) {
-            if (!state.loaded) log.record(AppEvent.appearanceLoaded);
-            state = state.copyWith(loaded: true);
-          }
-        }),
+        future.then<void>(
+          (_) {
+            if (ref.mounted) {
+              if (!state.loaded) log.record(AppEvent.appearanceLoaded);
+              state = state.copyWith(loaded: true);
+            }
+          },
+          onError: (Object error, StackTrace stack) {
+            log.record(
+              AppEvent.appearanceReadFailed,
+              error: error,
+              stack: stack,
+            );
+            if (ref.mounted) {
+              state = state.copyWith(loaded: true);
+            }
+          },
+        ),
       );
     }
     return const AppearanceSettings();
@@ -273,12 +285,12 @@ int? _published;
 Future<void> _publishNotifyColor(AppAccent accent) async {
   final argb = accent.seed.toARGB32();
   if (_published == argb) return;
-  _published = argb;
   try {
-    await (await SharedPreferences.getInstance()).setInt(
+    final saved = await (await SharedPreferences.getInstance()).setInt(
       AppearanceController.notifyColorKey,
       argb,
     );
+    if (saved) _published = argb;
   } on Object catch (_) {
     // Tests: no backend.
   }
