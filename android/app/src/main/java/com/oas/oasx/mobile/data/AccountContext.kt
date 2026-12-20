@@ -126,9 +126,8 @@ object AccountContext {
                 configs.map { config ->
                     async(Dispatchers.IO) {
                         try {
-                            val enc = java.net.URLEncoder.encode(config, "UTF-8")
                             val resp = Api.getJsonOrThrow<RolesResponse>(
-                                "/resource/$enc/roles",
+                                "/resource/${Api.pathSegment(config)}/roles",
                             )
                             Result.success(resp.roles.map { r ->
                                 Account(

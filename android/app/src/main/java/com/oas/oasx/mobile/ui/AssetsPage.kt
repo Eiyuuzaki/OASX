@@ -303,8 +303,8 @@ fun AssetsPage(backend: String) {
                             try {
                                 hist = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                                     Api.getJsonOrThrow<com.oas.oasx.mobile.net.HistoryResp>(
-                                        "/resource/role/" + java.net.URLEncoder.encode(acc.roleKey, "UTF-8") +
-                                            "/history?item_name=" + java.net.URLEncoder.encode(row.name, "UTF-8") +
+                                        "/resource/role/" + Api.pathSegment(acc.roleKey) +
+                                            "/history?item_name=" + Api.queryValue(row.name) +
                                             "&days=30"
                                     )
                                 }
@@ -362,8 +362,6 @@ data class RowModel(
     val icon: String?,
 )
 
-private fun enc(s: String): String = java.net.URLEncoder.encode(s, "UTF-8")
-
 /// 资产属于角色而非调度器：按 roleKey 走 /resource/role/* 聚合端点，
 /// 游戏跑哪个调度器都能读到该角色完整的日期与历史。
 private fun loadDay(
@@ -372,7 +370,7 @@ private fun loadDay(
     date: String,
 ): Pair<List<RowModel>, String> {
     val day = Api.getJsonOrThrow<ResourceDay>(
-        "/resource/role/" + enc(roleKey) + "?date=$date")
+        "/resource/role/" + Api.pathSegment(roleKey) + "?date=" + Api.queryValue(date))
     val cards = ResourceAggregator.aggregate(
         context = context,
         raw = day.items.map { Triple(it.id, it.name, it.count) },
@@ -389,7 +387,7 @@ private fun loadLedger(
     days: Int,
 ): Pair<List<RowModel>, String> {
     val ledger = Api.getJsonOrThrow<LedgerResp>(
-        "/resource/role/" + enc(roleKey) + "/ledger?days=$days")
+        "/resource/role/" + Api.pathSegment(roleKey) + "/ledger?days=$days")
     val cards = ResourceAggregator.aggregate(
         context = context,
         raw = ledger.items.map { Triple(it.id, it.name, it.count) },

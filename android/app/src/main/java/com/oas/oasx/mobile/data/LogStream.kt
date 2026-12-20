@@ -44,7 +44,7 @@ class LogStream {
                     .build()
                     .toString()
             }
-            val encoded = java.net.URLEncoder.encode(script, "UTF-8").replace("+", "%20")
+            val encoded = Api.pathSegment(script)
             return "${baseUrl.trimEnd('/')}/logs/$encoded/stream"
         }
 
@@ -61,14 +61,25 @@ class LogStream {
         }
     }
 
-    fun connect(script: String, baseUrl: String): Flow<Event> = callbackFlow {
+    fun connect(script: String, baseUrl: String): Flow<Event> = callbackFlow(capacity = 1024) {
         val url = buildStreamUrl(baseUrl, script)
         val lock = Any()
+        // trySend 失败（消费方跟不上）时积压到 overflow，下个事件先冲刷，
+        // 日志行不静默丢失；容量 1024 让积压只发生在极端慢消费时。
+        val overflow = mutableListOf<String>()
         val closed = AtomicBoolean(false)
         var backoff = 500L
         var es: EventSource? = null
         var reconnectJob: Job? = null
         var reconnect: () -> Unit = {}
+
+        fun flushOverflow() {
+            synchronized(lock) {
+                if (overflow.isNotEmpty() && trySend(Event.Lines(overflow.toList())).isSuccess) {
+                    overflow.clear()
+                }
+            }
+        }
 
         fun dial() {
             if (closed.get()) return
@@ -78,6 +89,7 @@ class LogStream {
                 object : EventSourceListener() {
                     override fun onOpen(eventSource: EventSource, response: Response) {
                         synchronized(lock) { backoff = 500L }
+                        flushOverflow()
                         trySend(Event.Ready)
                     }
 
@@ -87,11 +99,25 @@ class LogStream {
                     ) {
                         try {
                             when (type) {
-                                "ready", "rotate" -> trySend(Event.Ready)
-                                "closed" -> trySend(Event.Closed)
+                                "ready", "rotate" -> {
+                                    flushOverflow()
+                                    trySend(Event.Ready)
+                                }
+                                "closed" -> {
+                                    flushOverflow()
+                                    trySend(Event.Closed)
+                                }
                                 "append", "lines" -> {
                                     val lines = parseLinesPayload(data)
-                                    if (lines.isNotEmpty()) trySend(Event.Lines(lines))
+                                    if (lines.isNotEmpty()) synchronized(lock) {
+                                        val merged = overflow.toList() + lines
+                                        if (trySend(Event.Lines(merged)).isSuccess) {
+                                            overflow.clear()
+                                        } else {
+                                            overflow.clear()
+                                            overflow.addAll(merged)
+                                        }
+                                    }
                                 }
                             }
                         } catch (e: Exception) {

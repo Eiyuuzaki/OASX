@@ -69,8 +69,8 @@ def main():
     assert 'subprotocol not confirmed' in socket
     assert 'Api.postJsonOrThrow<NotifyTestResp>("/notify/test")' in (mobile / 'ui/NotifyPage.kt').read_text(encoding='utf-8')
     assert "Api.post(path)" in home and "Api.get(path)" not in home
-    assert 'Api.post("/$script/start")' in tasks and 'Api.post("/$script/stop")' in tasks
-    assert 'Api.get("/$script/start")' not in tasks and 'Api.get("/$script/stop")' not in tasks
+    assert 'Api.post("/${Api.pathSegment(script)}/start")' in tasks and 'Api.post("/${Api.pathSegment(script)}/stop")' in tasks
+    assert 'Api.get("/${Api.pathSegment(script)}/start")' not in tasks and 'Api.get("/${Api.pathSegment(script)}/stop")' not in tasks
     print("PASS: Keystore storage boundary, auth UI, WS subprotocol, and explicit POST call sites")
 
 

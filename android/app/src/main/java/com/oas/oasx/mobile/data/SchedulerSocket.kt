@@ -4,11 +4,14 @@ import com.oas.oasx.mobile.net.Api
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import okhttp3.Request
 import okhttp3.Response
@@ -53,10 +56,15 @@ class SchedulerSocket {
     private val json = Json { ignoreUnknownKeys = true }
 
     /// 连接并持续吐状态快照；收集方取消（页面离开）即断开。
-    fun connect(script: String, baseUrl: String): Flow<Snapshot> = channelFlow {
+    /// state 与 schedule 分开到达，生产者内合并为累计快照再发送：
+    /// 下游 conflate 丢弃中间快照时字段不丢（慢消费不会错过状态变化），
+    /// CONFLATED 容量保证 trySend 不因缓冲满失败。合并状态跨重连保留。
+    fun connect(script: String, baseUrl: String): Flow<Snapshot> = channelFlow(capacity = Channel.CONFLATED) {
+        var latestState: String? = null
+        var latestSchedule: ScheduleData? = null
         val wsUrl = baseUrl.trimEnd('/')
             .replaceFirst("http://", "ws://")
-            .replaceFirst("https://", "wss://") + "/ws/" + java.net.URLEncoder.encode(script, "UTF-8")
+            .replaceFirst("https://", "wss://") + "/ws/" + Api.pathSegment(script)
         var backoff = 500L
         while (isActive) {
             val disconnected = CompletableDeferred<Boolean>()
@@ -89,14 +97,19 @@ class SchedulerSocket {
                         return
                     }
                     try {
-                        var state: String? = null
-                        var schedule: ScheduleData? = null
                         val obj: JsonObject = json.parseToJsonElement(text).jsonObject
-                        obj["state"]?.let { state = it.toString().trim('"') }
-                        obj["schedule"]?.let {
-                            schedule = json.decodeFromJsonElement(ScheduleData.serializer(), it)
+                        var recognized = false
+                        // JsonPrimitive.content 对 JsonNull 返回 "null" 字面量，
+                        // 必须以 isString 区分真字符串与 null/数字。
+                        (obj["state"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let {
+                            latestState = it
+                            recognized = true
                         }
-                        trySend(Snapshot(state, schedule))
+                        obj["schedule"]?.takeIf { it !is JsonNull }?.let {
+                            latestSchedule = json.decodeFromJsonElement(ScheduleData.serializer(), it)
+                            recognized = true
+                        }
+                        if (recognized) trySend(Snapshot(latestState, latestSchedule))
                     } catch (e: Exception) {
                         // 单条消息解析失败不中断连接
                     }

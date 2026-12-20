@@ -97,7 +97,8 @@ fun HomePage(
         schedBusyFrom = wsState
         schedScope.launch {
             try {
-                val path = if (stopping) "/$script/stop" else "/$script/start"
+                val path = if (stopping) "/${Api.pathSegment(script)}/stop"
+                    else "/${Api.pathSegment(script)}/start"
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     Api.post(path)
                 }
@@ -143,7 +144,7 @@ fun HomePage(
         foster = null
         try {
             board = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                Api.getJsonOrThrow<ActivityBoard>("/activity/$config?force=1")
+                Api.getJsonOrThrow<ActivityBoard>("/activity/${Api.pathSegment(config)}?force=1")
             }
         } catch (e: Exception) {
             // 解析失败时 e.message 只有"响应解析失败：路径"，

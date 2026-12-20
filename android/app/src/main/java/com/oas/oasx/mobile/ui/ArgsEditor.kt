@@ -47,7 +47,7 @@ fun ArgsEditor(script: String, task: String, onBack: () -> Unit) {
     LaunchedEffect(script, task, reload) {
         try {
             argsJson = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                Api.get("/$script/$task/args")
+                Api.get("/${Api.pathSegment(script)}/${Api.pathSegment(task)}/args")
             }
             error = null
         } catch (e: Exception) {
@@ -148,8 +148,9 @@ fun ArgsEditor(script: String, task: String, onBack: () -> Unit) {
                 status = "保存中…"
                 Thread {
                     try {
-                        val path = "/$script/$task/${enc(edit.group)}/${enc(edit.name)}/value" +
-                            "?types=${enc(edit.type)}&value=${enc(newValue)}"
+                        val path = "/${Api.pathSegment(script)}/${Api.pathSegment(task)}" +
+                            "/${Api.pathSegment(edit.group)}/${Api.pathSegment(edit.name)}/value" +
+                            "?types=${Api.queryValue(edit.type)}&value=${Api.queryValue(newValue)}"
                         Api.put(path, "")
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
                             status = "已保存：${I18n.t(edit.title)}"
@@ -178,8 +179,6 @@ private fun jStr(o: JsonObject, key: String): String {
     val el = o[key] ?: return ""
     return if (el is JsonPrimitive) el.content else el.toString().trim('"')
 }
-
-private fun enc(s: String): String = java.net.URLEncoder.encode(s, "UTF-8")
 
 /// 布尔显示为 开/关，其余直出。
 private fun displayValue(type: String, value: String): String = when {

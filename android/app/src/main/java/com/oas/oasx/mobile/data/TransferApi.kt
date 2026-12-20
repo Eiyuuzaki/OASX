@@ -36,13 +36,13 @@ object TransferApi {
 
     /// 导出整份配置 → 原始 JSON 文本（可直接写文件）。
     suspend fun exportConfig(name: String, mode: String = "backup"): String =
-        Api.get("/config/export?name=" + enc(name) + "&mode=" + enc(mode))
+        Api.get("/config/export?name=" + Api.queryValue(name) + "&mode=" + Api.queryValue(mode))
 
     /// 导出单任务参数。
     suspend fun exportTask(config: String, task: String, mode: String = "backup"): String =
         Api.get(
-            "/config/task/export?config_name=" + enc(config) +
-                "&task_name=" + enc(task) + "&mode=" + enc(mode),
+            "/config/task/export?config_name=" + Api.queryValue(config) +
+                "&task_name=" + Api.queryValue(task) + "&mode=" + Api.queryValue(mode),
         )
 
     /// 导入整份配置（payload 为原始 JSON 文本；只新建不覆盖）。
@@ -113,6 +113,4 @@ object TransferApi {
         }
         throw IllegalArgumentException("JSON 字符串未结束")
     }
-
-    private fun enc(s: String): String = java.net.URLEncoder.encode(s, "UTF-8")
 }

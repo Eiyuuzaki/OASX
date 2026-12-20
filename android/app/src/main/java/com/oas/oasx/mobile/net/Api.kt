@@ -130,6 +130,40 @@ object Api {
     private fun url(baseUrl: String, path: String): String = baseUrl.trimEnd('/') + path
     private fun url(path: String): String = url(baseUrl, path)
 
+    /// RFC 3986 路径段百分号编码。URLEncoder 是表单编码（空格变 +、
+    /// 点段不编码），用在路径段会错路由，故路径段一律走这里：
+    /// 未保留字符原样保留，其余按 UTF-8 字节 %XX；结果恰为 "." 或
+    /// ".." 时把点也编码，防止被 URL 规范化当作点段吞掉。
+    fun pathSegment(segment: String): String {
+        val bytes = segment.toByteArray(Charsets.UTF_8)
+        val encoded = buildString(bytes.size) {
+            for (byte in bytes) {
+                val value = byte.toInt() and 0xff
+                if (value in 'A'.code..'Z'.code ||
+                    value in 'a'.code..'z'.code ||
+                    value in '0'.code..'9'.code ||
+                    value == '-'.code || value == '.'.code ||
+                    value == '_'.code || value == '~'.code
+                ) {
+                    append(value.toChar())
+                } else {
+                    append('%')
+                    append("0123456789ABCDEF"[value ushr 4])
+                    append("0123456789ABCDEF"[value and 0x0f])
+                }
+            }
+        }
+        return if (encoded == "." || encoded == "..") {
+            encoded.replace(".", "%2E")
+        } else {
+            encoded
+        }
+    }
+
+    /// 查询串值编码：表单编码（URLEncoder）对查询串是正确的，保留。
+    fun queryValue(value: String): String =
+        java.net.URLEncoder.encode(value, "UTF-8")
+
     private fun readBoundedBody(response: Response): String {
         val body = response.body ?: return ""
         if (body.contentLength() > MaxResponseBytes) {

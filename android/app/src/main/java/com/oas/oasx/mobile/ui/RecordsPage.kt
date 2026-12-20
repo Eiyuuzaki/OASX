@@ -101,7 +101,7 @@ fun StatsView(backend: String) {
                 val scripts: List<String> = acc.realSchedulers.distinctBy { s: String -> s.substringBefore('_') }
                 val responses: List<com.oas.oasx.mobile.data.StatsDatesResponse> = scripts.map { script ->
                     Api.getJsonOrThrow<com.oas.oasx.mobile.data.StatsDatesResponse>(
-                        "/stats/$script/dates")
+                        "/stats/${Api.pathSegment(script)}/dates")
                 }
                 responses.flatMap { it.dates }.distinct().sortedDescending()
             }
@@ -127,7 +127,7 @@ fun StatsView(backend: String) {
                 // （跑御灵 8 次 + oas1 38 次 = 今日 46，单查 canonical 得子集）
                 val scripts = acc.realSchedulers.distinctBy { s: String -> s.substringBefore('_') }
                 val parts = scripts.map { script ->
-                    Api.getJsonOrThrow<StatsResponse>("/stats/$script?date=$date")
+                    Api.getJsonOrThrow<StatsResponse>("/stats/${Api.pathSegment(script)}?date=${Api.queryValue(date)}")
                 }
                 com.oas.oasx.mobile.data.mergeStats(parts)
             }

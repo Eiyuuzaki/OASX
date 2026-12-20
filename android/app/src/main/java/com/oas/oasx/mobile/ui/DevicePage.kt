@@ -80,7 +80,7 @@ fun DevicePage(onBack: () -> Unit) {
         status = ""
         try {
             current = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                Api.getJsonOrThrow<DeviceCurrent>("/device/current?config_name=$cfg")
+                Api.getJsonOrThrow<DeviceCurrent>("/device/current?config_name=${Api.queryValue(cfg)}")
             }
         } catch (e: Exception) {
             status = "读取当前设备失败：${e.message?.take(80)}"

@@ -66,16 +66,16 @@ object ErrorsApi {
     ): ListResp {
         val q = buildString {
             append("?limit=").append(limit)
-            date?.takeIf { it.isNotBlank() }?.let { append("&date=").append(enc(it)) }
+            date?.takeIf { it.isNotBlank() }?.let { append("&date=").append(Api.queryValue(it)) }
             scriptName?.takeIf { it.isNotBlank() }?.let {
-                append("&script_name=").append(enc(it))
+                append("&script_name=").append(Api.queryValue(it))
             }
         }
         return Api.getJsonOrThrow("/logs/errors$q")
     }
 
     suspend fun detail(id: String): Detail =
-        Api.getJsonOrThrow("/logs/errors/" + enc(id))
+        Api.getJsonOrThrow("/logs/errors/" + Api.pathSegment(id))
 
     @Serializable
     data class DeleteResult(
@@ -86,7 +86,7 @@ object ErrorsApi {
 
     /// 删除单条错误记录。
     suspend fun delete(id: String): DeleteResult =
-        Api.deleteJsonOrThrow("/logs/errors/" + enc(id))
+        Api.deleteJsonOrThrow("/logs/errors/" + Api.pathSegment(id))
 
     /// 按条件批量删除；无过滤条件时须 confirmAll=true（后端强制）。
     suspend fun deleteMany(
@@ -96,8 +96,8 @@ object ErrorsApi {
         confirmAll: Boolean = false,
     ): DeleteResult {
         val parts = buildList {
-            date?.takeIf { it.isNotBlank() }?.let { add("date=" + enc(it)) }
-            scriptName?.takeIf { it.isNotBlank() }?.let { add("script_name=" + enc(it)) }
+            date?.takeIf { it.isNotBlank() }?.let { add("date=" + Api.queryValue(it)) }
+            scriptName?.takeIf { it.isNotBlank() }?.let { add("script_name=" + Api.queryValue(it)) }
             olderThanDays?.let { add("older_than_days=$it") }
             if (confirmAll) add("confirm_all=true")
         }
@@ -107,7 +107,7 @@ object ErrorsApi {
 
     /// 截图相对路径（必须经 Api 请求，才能带上凭据并受大小上限约束）。
     fun imagePath(id: String, name: String): String =
-        "/logs/errors/" + enc(id) + "/images/" + enc(name)
+        "/logs/errors/" + Api.pathSegment(id) + "/images/" + Api.pathSegment(name)
 
     /// 下载单张截图字节（阻塞调用，须在 IO 线程执行）。
     fun imageBytes(id: String, name: String): ByteArray = Api.getBytes(imagePath(id, name))
@@ -126,8 +126,6 @@ object ErrorsApi {
             else -> "加载失败：$msg"
         }
     }
-
-    private fun enc(s: String): String = java.net.URLEncoder.encode(s, "UTF-8")
 }
 
 /// 资源采集控制（后端 ResourceCollector 的启停与状态）。
@@ -153,16 +151,14 @@ object CollectApi {
     )
 
     suspend fun status(config: String): Status =
-        Api.getJsonOrThrow("/resource/" + enc(config) + "/status")
+        Api.getJsonOrThrow("/resource/" + Api.pathSegment(config) + "/status")
 
     suspend fun collectNow(config: String): Simple =
-        Api.postJsonOrThrow("/resource/" + enc(config) + "/collect")
+        Api.postJsonOrThrow("/resource/" + Api.pathSegment(config) + "/collect")
 
     suspend fun start(config: String): Status =
-        Api.postJsonOrThrow("/resource/" + enc(config) + "/start")
+        Api.postJsonOrThrow("/resource/" + Api.pathSegment(config) + "/start")
 
     suspend fun stop(config: String): Status =
-        Api.postJsonOrThrow("/resource/" + enc(config) + "/stop")
-
-    private fun enc(s: String): String = java.net.URLEncoder.encode(s, "UTF-8")
+        Api.postJsonOrThrow("/resource/" + Api.pathSegment(config) + "/stop")
 }
