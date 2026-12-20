@@ -1,0 +1,222 @@
+package com.oas.oasx.mobile.data
+
+import android.content.SharedPreferences
+import java.security.MessageDigest
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/// 旧键迁移（SF-4 规范化小写化后）：旧版本以 trim+trimEnd 派生
+/// 槽位键并以该串作密文 AAD；含大写 scheme/host 的地址升级后
+/// 必须能回退旧键读出并迁移，清除/重写不得让旧键复活。
+/// 经 prefsOverride + masterKeyOverride 注入假存储与软件密钥。
+class AuthStoreMigrationTest {
+    private lateinit var fake: FakeSharedPreferences
+    private lateinit var key: SecretKey
+
+    @Before
+    fun setUp() {
+        fake = FakeSharedPreferences()
+        key = KeyGenerator.getInstance("AES").generateKey()
+        AuthStore.prefsOverride = fake
+        AuthStore.masterKeyOverride = { key }
+    }
+
+    @After
+    fun tearDown() {
+        AuthStore.prefsOverride = null
+        AuthStore.masterKeyOverride = null
+    }
+
+    @Test
+    fun oldTokenMigratesAndCanBeReadUsingCanonicalAddress() {
+        val baseUrl = "http://MyHost:1"
+        val oldKey = legacyKey("auth.token.", baseUrl)
+        fake.edit().putString(oldKey, AuthCrypto.encrypt(key, "tok-1", legacyCanonical(baseUrl))).commit()
+
+        assertEquals("tok-1", AuthStore.tokenFor(baseUrl))
+        assertFalse(fake.contains(oldKey))
+        assertTrue(fake.contains(newKey("auth.token.", baseUrl)))
+        assertEquals("tok-1", AuthStore.tokenFor("HTTP://MYHOST:1/"))
+    }
+
+    @Test
+    fun lowercaseAddressDoesNotCreateSeparateLegacySlot() {
+        val baseUrl = "http://h:1"
+        AuthStore.saveToken(baseUrl, "t")
+
+        assertEquals("t", AuthStore.tokenFor(baseUrl))
+        assertEquals(1, fake.all.keys.count { it.startsWith("auth.token.") })
+    }
+
+    @Test
+    fun damagedOldTokenIsRemoved() {
+        val oldKey = legacyKey("auth.token.", "http://MyHost:1")
+        fake.edit().putString(oldKey, "not-valid-base64%%%").commit()
+
+        assertNull(AuthStore.tokenFor("http://MyHost:1"))
+        assertFalse(fake.contains(oldKey))
+    }
+
+    @Test
+    fun oldPendingTokenMigrates() {
+        val baseUrl = "http://MyHost:1"
+        val oldKey = legacyKey("auth.rotation.", baseUrl)
+        fake.edit().putString(oldKey, AuthCrypto.encrypt(key, "cand", legacyCanonical(baseUrl))).commit()
+
+        assertEquals("cand", AuthStore.pendingToken(baseUrl))
+        assertFalse(fake.contains(oldKey))
+    }
+
+    @Test
+    fun oldRepairFlagMigratesAndDoesNotResurrect() {
+        val baseUrl = "http://MyHost:1"
+        val oldKey = legacyKey("auth.repair.", baseUrl)
+        val migratedKey = newKey("auth.repair.", baseUrl)
+        fake.edit().putBoolean(oldKey, true).commit()
+
+        assertTrue(AuthStore.needsRepair(baseUrl))
+        assertTrue(fake.getBoolean(migratedKey, false))
+        assertFalse(fake.contains(oldKey))
+
+        AuthStore.setNeedsRepair(baseUrl, false)
+        assertFalse(AuthStore.needsRepair(baseUrl))
+    }
+
+    @Test
+    fun clearTokenRemovesAllOldAndNewKeys() {
+        val baseUrl = "http://MyHost:1"
+        val prefixes = listOf("auth.token.", "auth.rotation.", "auth.repair.")
+        prefixes.forEach { prefix ->
+            fake.edit().putString(legacyKey(prefix, baseUrl), "legacy").commit()
+            fake.edit().putString(newKey(prefix, baseUrl), "current").commit()
+        }
+
+        AuthStore.clearToken(baseUrl)
+
+        prefixes.forEach { prefix ->
+            assertFalse(fake.contains(legacyKey(prefix, baseUrl)))
+            assertFalse(fake.contains(newKey(prefix, baseUrl)))
+        }
+        assertNull(AuthStore.tokenFor(baseUrl))
+    }
+
+    @Test
+    fun saveTokenRemovesOldToken() {
+        val baseUrl = "http://MyHost:1"
+        val oldKey = legacyKey("auth.token.", baseUrl)
+        fake.edit()
+            .putString(oldKey, AuthCrypto.encrypt(key, "old", legacyCanonical(baseUrl)))
+            .commit()
+
+        AuthStore.saveToken(baseUrl, "new")
+        assertEquals("new", AuthStore.tokenFor(baseUrl))
+        assertFalse(fake.contains(oldKey))
+    }
+
+    private fun legacyCanonical(baseUrl: String): String =
+        baseUrl.trim().trimEnd('/')
+
+    private fun legacyKey(prefix: String, baseUrl: String): String =
+        prefix + sha256(legacyCanonical(baseUrl))
+
+    private fun newKey(prefix: String, baseUrl: String): String =
+        prefix + sha256(AuthStore.canonicalBase(baseUrl))
+
+    private fun sha256(value: String): String = MessageDigest.getInstance("SHA-256")
+        .digest(value.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+
+    private class FakeSharedPreferences : SharedPreferences {
+        private val values = mutableMapOf<String, Any?>()
+
+        override fun getAll(): Map<String, *> = values.toMap()
+
+        override fun getString(key: String, defValue: String?): String? =
+            values[key] as? String ?: defValue
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String, defValues: MutableSet<String>?): MutableSet<String>? =
+            (values[key] as? Set<String>)?.toMutableSet() ?: defValues
+
+        override fun getInt(key: String, defValue: Int): Int = values[key] as? Int ?: defValue
+        override fun getLong(key: String, defValue: Long): Long = values[key] as? Long ?: defValue
+        override fun getFloat(key: String, defValue: Float): Float = values[key] as? Float ?: defValue
+        override fun getBoolean(key: String, defValue: Boolean): Boolean =
+            values[key] as? Boolean ?: defValue
+
+        override fun contains(key: String): Boolean = values.containsKey(key)
+
+        override fun edit(): SharedPreferences.Editor = FakeEditor()
+
+        override fun registerOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?
+        ) = Unit
+
+        override fun unregisterOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?
+        ) = Unit
+
+        private inner class FakeEditor : SharedPreferences.Editor {
+            private val updates = mutableMapOf<String, Any?>()
+            private val removals = mutableSetOf<String>()
+            private var clearAll = false
+
+            override fun putString(key: String, value: String?): SharedPreferences.Editor =
+                applyUpdate(key, value)
+
+            override fun putStringSet(
+                key: String,
+                value: MutableSet<String>?
+            ): SharedPreferences.Editor = applyUpdate(key, value?.toSet())
+
+            override fun putInt(key: String, value: Int): SharedPreferences.Editor =
+                applyUpdate(key, value)
+
+            override fun putLong(key: String, value: Long): SharedPreferences.Editor =
+                applyUpdate(key, value)
+
+            override fun putFloat(key: String, value: Float): SharedPreferences.Editor =
+                applyUpdate(key, value)
+
+            override fun putBoolean(key: String, value: Boolean): SharedPreferences.Editor =
+                applyUpdate(key, value)
+
+            override fun remove(key: String): SharedPreferences.Editor {
+                updates.remove(key)
+                removals.add(key)
+                return this
+            }
+
+            override fun clear(): SharedPreferences.Editor {
+                clearAll = true
+                return this
+            }
+
+            override fun commit(): Boolean {
+                if (clearAll) values.clear()
+                removals.forEach(values::remove)
+                updates.forEach { (k, v) ->
+                    if (v == null) values.remove(k) else values[k] = v
+                }
+                return true
+            }
+
+            override fun apply() {
+                commit()
+            }
+
+            private fun applyUpdate(key: String, value: Any?): SharedPreferences.Editor {
+                removals.remove(key)
+                updates[key] = value
+                return this
+            }
+        }
+    }
+}

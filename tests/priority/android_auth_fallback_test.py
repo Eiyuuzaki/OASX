@@ -1,25 +1,59 @@
-"""源级核验：Android 凭据解密失败时删除坏凭据并降级为未配对，不向请求链抛异常。"""
+"""源级核验：Android 凭据解密失败时删除坏凭据并降级为未配对，不向请求链抛异常；
+SF-4 规范化小写化后的旧键迁移：新键未命中回退旧键、迁移删旧键、清除不复活；
+修复态守卫豁免 pair/revoke 恢复路径。"""
 import pathlib
 
 
 def main():
     root = pathlib.Path(__file__).resolve().parents[2]
     store = (root / "android/app/src/main/java/com/oas/oasx/mobile/data/AuthStore.kt").read_text(encoding="utf-8")
+    api = (root / "android/app/src/main/java/com/oas/oasx/mobile/net/Api.kt").read_text(encoding="utf-8")
+
     start = store.index('fun tokenFor(baseUrl: String)')
     body = store[start:store.index('fun saveToken', start)]
 
     assert 'fun hasToken(baseUrl: String): Boolean = tokenFor(baseUrl) != null' in store
     assert 'prefs().contains(tokenKey(baseUrl))' not in store
+    # tokenFor/pendingToken 共用 readEncrypted：解密失败删坏槽位降级未配对。
+    assert 'readEncrypted(baseUrl, TokenPrefix)' in body
+    assert 'readEncrypted(baseUrl, PendingPrefix)' in store
     for token in [
         'AuthCrypto.decrypt(masterKey(), encoded, canonical)',
         'catch (e: java.security.GeneralSecurityException)',
         'catch (e: java.security.ProviderException)',
-        'prefs().edit().remove(tokenKey(canonical)).apply()',
+        'prefs.edit().remove(newKey).apply()',
     ]:
         assert token in body, token
-    assert body.count('remove(tokenKey(canonical))') == 2
+    assert body.count('remove(newKey)') == 2
     assert body.index('try {') < body.index('AuthCrypto.decrypt(')
-    print('PASS: undecryptable token is removed and treated as unpaired; hasToken reflects decryptability')
+
+    # 旧键迁移：旧 AAD 解密、新 AAD 重加密、删旧键；迁移写失败不抛错。
+    for token in [
+        'AuthCrypto.decrypt(masterKey(), oldEncoded, legacyCanonical)',
+        'AuthCrypto.encrypt(masterKey(), plaintext, canonical)',
+        'putString(newKey, reEncrypted).remove(oldKey).commit()',
+        'prefs.edit().remove(oldKey).apply()',
+    ]:
+        assert token in body, token
+    # 清除/重写路径新旧键全删，旧键不得复活已撤销凭据。
+    clear_start = store.index('fun clearToken(baseUrl: String)')
+    clear_body = store[clear_start:store.index('private fun repairKey', clear_start)]
+    for token in [
+        'remove(legacyTokenKey(baseUrl))',
+        'remove(legacyPendingKey(baseUrl))',
+        'remove(legacyRepairKey(baseUrl))',
+    ]:
+        assert token in clear_body, token
+    save_start = store.index('fun saveToken(baseUrl: String')
+    save_body = store[save_start:store.index('fun needsRepair', save_start)]
+    assert 'remove(legacyTokenKey(baseUrl))' in save_body
+
+    # 修复态守卫豁免恢复路径：pair 与 revoke 均放行。
+    assert 'fun isAuthRecoveryPath(encodedPath: String): Boolean' in api
+    assert 'endsWith("/auth/pair") || encodedPath.endsWith("/auth/revoke")' in api
+    assert '!isAuthRecoveryPath(request.url.encodedPath)' in api
+
+    print('PASS: undecryptable token removed/unpaired; legacy-key migration with old-key deletion; repair guard exempts pair/revoke')
 
 
 if __name__ == "__main__":

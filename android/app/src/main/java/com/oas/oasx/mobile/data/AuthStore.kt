@@ -23,6 +23,10 @@ object AuthStore {
     /// 不再静默按未置标志处理）。
     internal var prefsOverride: SharedPreferences? = null
 
+    /// 测试注入点：JVM 无 AndroidKeyStore，迁移测试经此注入软件
+    /// AES 密钥；生产路径为 null，走 KeyStore 主密钥。
+    internal var masterKeyOverride: (() -> SecretKey)? = null
+
     private fun prefs(): SharedPreferences = prefsOverride ?: Prefs.get()
 
     fun clientId(): String = synchronized(lock) {
@@ -40,17 +44,51 @@ object AuthStore {
 
     /// 解密失败（KeyStore 密钥丢失/失效、密文损坏）时删除坏凭据并返回 null，按未配对处理，不向请求链抛异常。
     fun tokenFor(baseUrl: String): String? = synchronized(lock) {
+        readEncrypted(baseUrl, TokenPrefix)
+    }
+
+    /// 加密槽位读取（含旧键迁移）：先读新键；新键未命中且旧键
+    /// 不同时回退旧键——旧密文以旧规范化串为 AAD 解密，成功后以
+    /// 新 AAD 重加密写入新键并删除旧键（删除而非保留：留着旧键
+    /// 会在新键被清除后复活已撤销的凭据）。迁移写失败不抛错、
+    /// 旧键保留，下次读取重试；旧密文解密失败按坏凭据删除。
+    private fun readEncrypted(baseUrl: String, prefix: String): String? {
         val canonical = canonicalBase(baseUrl)
-        val encoded = prefs().getString(tokenKey(canonical), null) ?: return@synchronized null
-        try {
-            AuthCrypto.decrypt(masterKey(), encoded, canonical)
-        } catch (e: java.security.GeneralSecurityException) {
-            prefs().edit().remove(tokenKey(canonical)).apply()
-            null
-        } catch (e: java.security.ProviderException) {
-            prefs().edit().remove(tokenKey(canonical)).apply()
-            null
+        val prefs = prefs()
+        val newKey = prefix + sha256(canonical)
+        prefs.getString(newKey, null)?.let { encoded ->
+            return try {
+                AuthCrypto.decrypt(masterKey(), encoded, canonical)
+            } catch (e: java.security.GeneralSecurityException) {
+                prefs.edit().remove(newKey).apply()
+                null
+            } catch (e: java.security.ProviderException) {
+                prefs.edit().remove(newKey).apply()
+                null
+            }
         }
+        val legacyCanonical = legacyCanonicalBase(baseUrl)
+        val oldKey = prefix + sha256(legacyCanonical)
+        if (oldKey == newKey) return null
+        val oldEncoded = prefs.getString(oldKey, null) ?: return null
+        val plaintext = try {
+            AuthCrypto.decrypt(masterKey(), oldEncoded, legacyCanonical)
+        } catch (e: java.security.GeneralSecurityException) {
+            prefs.edit().remove(oldKey).apply()
+            return null
+        } catch (e: java.security.ProviderException) {
+            prefs.edit().remove(oldKey).apply()
+            return null
+        }
+        try {
+            val reEncrypted = AuthCrypto.encrypt(masterKey(), plaintext, canonical)
+            prefs.edit().putString(newKey, reEncrypted).remove(oldKey).commit()
+        } catch (e: java.security.GeneralSecurityException) {
+            // 重加密失败保留旧键与明文返回，下次读取再试迁移。
+        } catch (e: java.security.ProviderException) {
+            // 同上。
+        }
+        return plaintext
     }
 
     fun saveToken(baseUrl: String, token: String) = synchronized(lock) {
@@ -58,70 +96,89 @@ object AuthStore {
         val canonical = canonicalBase(baseUrl)
         val encoded = AuthCrypto.encrypt(masterKey(), token, canonical)
         // 重新配对成功即解除「需重新配对」终态标志，并清掉旧候选，
-        // 避免孤儿 pending 被后续轮换误恢复。
+        // 避免孤儿 pending 被后续轮换误恢复；旧键一并删除防复活。
         check(
             prefs().edit().putString(tokenKey(canonical), encoded)
-                .remove(repairKey(canonical)).remove(pendingKey(canonical)).commit()
+                .remove(repairKey(canonical)).remove(pendingKey(canonical))
+                .remove(legacyTokenKey(baseUrl)).remove(legacyPendingKey(baseUrl))
+                .remove(legacyRepairKey(baseUrl)).commit()
         ) { "配对凭据保存失败" }
     }
 
     /// 轮换身份不一致的终态标志：置位后 UI 按未配对展示并提示重新
     /// 配对，避免拿着已损坏的身份反复重试轮换。
     fun needsRepair(baseUrl: String): Boolean = synchronized(lock) {
-        prefs().getBoolean(repairKey(baseUrl), false)
+        val prefs = prefs()
+        val newKey = repairKey(baseUrl)
+        if (prefs.contains(newKey)) return@synchronized prefs.getBoolean(newKey, false)
+        // 旧键迁移：新键不存在而旧键存在时搬运并删旧键（防旧值
+        // 在后续写入/清除后重新生效）；迁移写失败仍返回旧值。
+        val oldKey = legacyRepairKey(baseUrl)
+        if (oldKey == newKey || !prefs.contains(oldKey)) return@synchronized false
+        val value = prefs.getBoolean(oldKey, false)
+        prefs.edit().putBoolean(newKey, value).remove(oldKey).commit()
+        value
     }
 
     fun setNeedsRepair(baseUrl: String, value: Boolean) = synchronized(lock) {
-        check(prefs().edit().putBoolean(repairKey(baseUrl), value).commit()) {
+        check(
+            prefs().edit().putBoolean(repairKey(baseUrl), value)
+                .remove(legacyRepairKey(baseUrl)).commit()
+        ) {
             "重新配对标志保存失败"
         }
     }
 
     /// 轮换候选凭据：commit 请求发出前先落盘，响应丢失时重启后可凭它核验转正。
     fun pendingToken(baseUrl: String): String? = synchronized(lock) {
-        val canonical = canonicalBase(baseUrl)
-        val encoded = prefs().getString(pendingKey(canonical), null) ?: return@synchronized null
-        try {
-            AuthCrypto.decrypt(masterKey(), encoded, canonical)
-        } catch (e: java.security.GeneralSecurityException) {
-            prefs().edit().remove(pendingKey(canonical)).apply()
-            null
-        } catch (e: java.security.ProviderException) {
-            prefs().edit().remove(pendingKey(canonical)).apply()
-            null
-        }
+        readEncrypted(baseUrl, PendingPrefix)
     }
 
     fun stagePending(baseUrl: String, token: String) = synchronized(lock) {
         require(token.isNotBlank()) { "pending token must not be blank" }
         val canonical = canonicalBase(baseUrl)
         val encoded = AuthCrypto.encrypt(masterKey(), token, canonical)
-        check(prefs().edit().putString(pendingKey(canonical), encoded).commit()) { "候选凭据保存失败" }
+        check(
+            prefs().edit().putString(pendingKey(canonical), encoded)
+                .remove(legacyPendingKey(baseUrl)).commit()
+        ) { "候选凭据保存失败" }
     }
 
     /// 候选转正：pending 与预期一致才覆盖当前凭据并清空 pending，
     /// 防止并发轮换时旧候选覆盖新凭据。
     fun commitPending(baseUrl: String, expected: String) = synchronized(lock) {
         val canonical = canonicalBase(baseUrl)
-        check(pendingToken(canonical) == expected) { "候选凭据已变更" }
+        // 传原始 baseUrl 而非 canonical：pendingToken 内部规范化，
+        // 且旧键迁移只对原始地址触发（对 canonical 调用时新旧键
+        // 恒等、迁移分支永不执行，入口顺序变化会漏迁）。
+        check(pendingToken(baseUrl) == expected) { "候选凭据已变更" }
         // 两个槽位使用同一后端地址作关联数据，直接原子移动已核验的密文。
         val prefs = prefs()
         val pending = pendingKey(canonical)
         val encoded = checkNotNull(prefs.getString(pending, null))
-        check(prefs.edit().putString(tokenKey(canonical), encoded).remove(pending).commit()) {
+        check(
+            prefs.edit().putString(tokenKey(canonical), encoded).remove(pending)
+                .remove(legacyTokenKey(baseUrl)).remove(legacyPendingKey(baseUrl)).commit()
+        ) {
             "轮换凭据保存失败"
         }
     }
 
     fun clearPending(baseUrl: String) = synchronized(lock) {
-        check(prefs().edit().remove(pendingKey(baseUrl)).commit()) { "候选凭据清除失败" }
+        check(
+            prefs().edit().remove(pendingKey(baseUrl))
+                .remove(legacyPendingKey(baseUrl)).commit()
+        ) { "候选凭据清除失败" }
     }
 
     fun clearToken(baseUrl: String) = synchronized(lock) {
         val canonical = canonicalBase(baseUrl)
+        // 新旧键全删：只删新键时旧键回退读取会复活已撤销凭据。
         check(
             prefs().edit().remove(tokenKey(canonical)).remove(pendingKey(canonical))
-                .remove(repairKey(canonical)).commit()
+                .remove(repairKey(canonical))
+                .remove(legacyTokenKey(baseUrl)).remove(legacyPendingKey(baseUrl))
+                .remove(legacyRepairKey(baseUrl)).commit()
         ) {
             "配对凭据清除失败"
         }
@@ -148,11 +205,26 @@ object AuthStore {
     }
     private fun tokenKey(baseUrl: String): String = TokenPrefix + sha256(canonicalBase(baseUrl))
 
+    /// 旧版规范化（scheme/host 小写化之前）：旧槽位键与旧密文 AAD
+    /// 都以此串派生，迁移读取时回退使用；新写入一律走 canonicalBase。
+    private fun legacyCanonicalBase(baseUrl: String): String =
+        baseUrl.trim().trimEnd('/')
+
+    private fun legacyTokenKey(baseUrl: String): String =
+        TokenPrefix + sha256(legacyCanonicalBase(baseUrl))
+
+    private fun legacyPendingKey(baseUrl: String): String =
+        PendingPrefix + sha256(legacyCanonicalBase(baseUrl))
+
+    private fun legacyRepairKey(baseUrl: String): String =
+        RepairPrefix + sha256(legacyCanonicalBase(baseUrl))
+
     private fun sha256(value: String): String = MessageDigest.getInstance("SHA-256")
         .digest(value.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
 
     private fun masterKey(): SecretKey {
+        masterKeyOverride?.let { return it() }
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (store.getKey(KeyAlias, null) as? SecretKey)?.let { return it }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
