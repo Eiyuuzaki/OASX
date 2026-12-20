@@ -144,8 +144,12 @@ object Api {
         }
     }
 
+    /// HTTP 非 2xx 的类型化异常：调用方按 code 判定语义（如 401），
+    /// 不再依赖消息子串（消息格式变化时子串判定会静默失效）。
+    class HttpStatusException(val code: Int, message: String) : RuntimeException(message)
+
     private fun fail(method: String, path: String, code: Int, body: String): Nothing =
-        throw RuntimeException("$method $path -> HTTP $code: ${body.take(160)}")
+        throw HttpStatusException(code, "$method $path -> HTTP $code: ${body.take(160)}")
 
     /// GET 二进制内容（走带凭据的客户端，16 MiB 上限）。非 2xx 抛异常，消息里带状态码。
     fun getBytes(path: String): ByteArray {
@@ -236,9 +240,13 @@ object Api {
         @Serializable
         data class CommitResult(val success: Boolean, @SerialName("client_id") val clientId: String? = null)
         val result = json.decodeFromString<CommitResult>(postWithBody("/auth/rotate/commit", body))
-        if (!result.success) throw IllegalStateException("服务端未确认轮换提交")
+        if (!result.success) throw RotationRejectedException("服务端未确认轮换提交")
         return result.clientId.orEmpty()
     }
+
+    /// 服务端明确拒绝轮换提交（success=false）：commit 未生效，候选可安全丢弃。
+    /// 与不确定失败（超时/5xx/响应丢失）区分——后者服务端可能已 commit。
+    private class RotationRejectedException(message: String) : IllegalStateException(message)
 
     /// 用已配置的凭据请求 /auth/status；返回 authenticated 的 client_id，
     /// 凭据无效时抛出 HTTP 401。用于核验候选凭据是否已在服务端生效。
@@ -255,14 +263,21 @@ object Api {
         return status.clientId.orEmpty()
     }
 
-    fun revokeToken(): Boolean = json.decodeFromString<RevokeResult>(post("/auth/revoke")).success
+    /// 凭据操作串行门（对齐 Windows CredentialGate）：轮换与撤销互斥，
+    /// 防止并发调用互相覆盖 pending/当前凭据。
+    private val rotationLock = Any()
 
-    /// fail() 抛 RuntimeException（消息含 "HTTP 401"），按消息判断而非异常类型。
-    private fun isUnauthorized(e: Exception): Boolean = "HTTP 401" in (e.message ?: "")
+    fun revokeToken(): Boolean = synchronized(rotationLock) {
+        json.decodeFromString<RevokeResult>(post("/auth/revoke")).success
+    }
+
+    private fun isUnauthorized(e: Exception): Boolean =
+        e is HttpStatusException && e.code == 401
 
     /// 轮换编排：恢复未完成的 pending → 否则 stage + commit + 转正。
-    /// 401（commit 已生效但旧 token 已失效，或核验失败）保留 pending，
-    /// 不丢弃候选——服务端可能仍在处理。
+    /// 与 Windows RotateAsync 同口径：commit 阶段任何不确定失败
+    /// （超时/响应丢失/5xx/401/client_id 不符）都保留 pending 返回 Pending，
+    /// 仅服务端明确拒绝（success=false 或 400/403/404/405/410/422）才清除候选。
     enum class RotationOutcome { Committed, Recovered, Pending }
 
     /// 候选凭据存取 abstraction：默认走 AuthStore（KeyStore 加密），
@@ -291,7 +306,12 @@ object Api {
     @Volatile
     var rotationStore: RotationStore = defaultRotationStore
 
-    fun performRotation(baseUrl: String): RotationOutcome {
+    fun performRotation(baseUrl: String): RotationOutcome = synchronized(rotationLock) {
+        // 轮换的 HTTP 调用走当前配置后端，store 键却按 baseUrl 取；
+        // 两者不一致时会把 A 后端的候选提交到 B 后端，必须先拦下。
+        if (baseUrl.trim().trimEnd('/') != this.baseUrl.trim().trimEnd('/')) {
+            throw IllegalStateException("轮换只能作用于当前配置后端")
+        }
         val store = rotationStore
         val pending = store.pendingToken(baseUrl)
         if (pending != null) {
@@ -299,40 +319,77 @@ object Api {
             val previous = store.currentToken(baseUrl)
             if (previous != null) {
                 store.replaceToken(baseUrl, pending)
-                try {
+                val clientId = try {
                     verifyToken()
-                    store.commitPending(baseUrl, pending)
-                    return RotationOutcome.Recovered
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    store.replaceToken(baseUrl, previous)
+                    throw e
                 } catch (e: Exception) {
                     store.replaceToken(baseUrl, previous)
-                    if (isUnauthorized(e)) {
+                    if (!isUnauthorized(e)) return RotationOutcome.Pending
+                    // 候选 401 = 未生效。再探旧凭据：旧凭据仍可用说明服务端
+                    // 未 commit 旧候选（commit 成功即作废旧 token），可安全
+                    // stage 新候选重试；旧凭据也失效则保留原候选待核验。
+                    try {
+                        verifyToken()
+                    } catch (probe: kotlinx.coroutines.CancellationException) {
+                        throw probe
+                    } catch (_: Exception) {
                         return RotationOutcome.Pending
                     }
-                    throw e
+                    return rotateWithNewCandidate(baseUrl, store)
                 }
+                if (clientId.isNotEmpty() && clientId != store.clientId()) {
+                    store.replaceToken(baseUrl, previous)
+                    throw IllegalStateException("服务端返回的客户端身份不一致")
+                }
+                store.commitPending(baseUrl, pending)
+                return RotationOutcome.Recovered
             }
             // 当前凭据已丢失（KeyStore 损坏等）：直接用候选核验。
             store.replaceToken(baseUrl, pending)
-            verifyToken()
+            val clientId = try {
+                verifyToken()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return RotationOutcome.Pending
+            }
+            if (clientId.isNotEmpty() && clientId != store.clientId()) {
+                throw IllegalStateException("服务端返回的客户端身份不一致")
+            }
             store.commitPending(baseUrl, pending)
             return RotationOutcome.Recovered
         }
+        rotateWithNewCandidate(baseUrl, store)
+    }
+
+    /// stage 新候选并 commit。调用方须已持有 rotationLock。
+    private fun rotateWithNewCandidate(baseUrl: String, store: RotationStore): RotationOutcome {
         val candidate = generateCandidateToken()
         store.stagePending(baseUrl, candidate)
-        try {
-            val clientId = rotateCommit(candidate)
-            val expected = store.clientId()
-            if (clientId.isNotEmpty() && clientId != expected) {
-                store.clearPending(baseUrl)
-                throw IllegalStateException("服务端返回的客户端身份不一致")
-            }
-        } catch (e: Exception) {
-            // 401 = commit 可能已生效（旧 token 已作废）而响应丢失：保留 pending 待核验。
-            if (isUnauthorized(e)) {
-                return RotationOutcome.Pending
-            }
+        val clientId = try {
+            rotateCommit(candidate)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: RotationRejectedException) {
             store.clearPending(baseUrl)
             throw e
+        } catch (e: HttpStatusException) {
+            // 明确的客户端错误 = 请求被拒、commit 未生效，可丢弃候选；
+            // 401/408/409/429/5xx 均属不确定形态，保留候选待核验。
+            if (e.code in setOf(400, 403, 404, 405, 410, 422)) {
+                store.clearPending(baseUrl)
+                throw e
+            }
+            return RotationOutcome.Pending
+        } catch (_: Exception) {
+            // 超时/响应丢失（IOException）、解析异常等：服务端可能已
+            // commit 并作废旧 token，丢弃候选即锁死，只能保留待核验。
+            return RotationOutcome.Pending
+        }
+        if (clientId.isNotEmpty() && clientId != store.clientId()) {
+            return RotationOutcome.Pending
         }
         store.commitPending(baseUrl, candidate)
         return RotationOutcome.Committed
