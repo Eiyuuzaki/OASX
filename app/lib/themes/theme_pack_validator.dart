@@ -17,6 +17,9 @@ const themeTotalAssetByteCap = 32 * 1024 * 1024;
 const themeImageSideCap = 4096;
 const themeImageDecodedCap = 16 * 1024 * 1024;
 
+/// Compressed archive cap for theme imports; mirrors the archive layer's [petArchiveByteCap] so the UI rejects oversized picks before reading them.
+const themeArchiveByteCap = petArchiveByteCap;
+
 class ThemeValidationException implements Exception {
   const ThemeValidationException(this.code, [this.detail]);
 

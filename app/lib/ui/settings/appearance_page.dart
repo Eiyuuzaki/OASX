@@ -11,6 +11,7 @@ import 'package:oasx/state/settings_state.dart';
 import 'package:oasx/themes/accent.dart';
 import 'package:oasx/themes/theme_library.dart';
 import 'package:oasx/themes/theme_pack.dart';
+import 'package:oasx/themes/theme_pack_validator.dart';
 import 'package:oasx/ui/common/app_overlay.dart';
 import 'package:oasx/ui/common/navigator/menu_destination.dart';
 import 'package:oasx/ui/themes/theme_reveal.dart';
@@ -61,6 +62,7 @@ class AppearancePage extends ConsumerWidget {
       () => ThemeRevealHost.run(context, () => actions.selectThemePack(id)),
     );
     Future<void> refreshLibrary() async {
+      if (!context.mounted) return;
       ref.invalidate(userThemesProvider);
       final id = ref.read(appearanceProvider).themePackId;
       if (id != null) {
@@ -126,6 +128,7 @@ class AppearancePage extends ConsumerWidget {
               ],
             );
             if (selected == null) return;
+            if (!context.mounted) return;
             if (selected == 'custom') {
               await actions.selectCustom();
             } else if (selected == 'wallpaper') {
@@ -191,10 +194,14 @@ class AppearancePage extends ConsumerWidget {
                   icon: const Icon(Icons.delete_outlined),
                   onPressed: () => _run(context, () async {
                     await ref.read(themeLibraryProvider).remove(pack.id);
-                    if (ref.read(appearanceProvider).themePackId == pack.id) {
-                      await actions.selectThemePack(null);
+                    try {
+                      if (context.mounted &&
+                          ref.read(appearanceProvider).themePackId == pack.id) {
+                        await actions.selectThemePack(null);
+                      }
+                    } finally {
+                      await refreshLibrary();
                     }
-                    await refreshLibrary();
                   }),
                 ),
               ),
@@ -207,17 +214,28 @@ class AppearancePage extends ConsumerWidget {
               icon: const Icon(Icons.file_open_outlined),
               label: const Text('导入主题'),
               onPressed: () => _run(context, () async {
-                final files = await FilePicker.pickFiles(
+                final file = await FilePicker.pickFile(
                   type: FileType.custom,
                   allowedExtensions: ['zip'],
                 );
-                if (files.isEmpty) return;
-                final bytes = await files.single.readAsBytes();
+                if (file == null || !context.mounted) return;
+                final declared = file.lengthSync() ?? await file.length();
+                if (declared != null && declared > themeArchiveByteCap) {
+                  throw StateError(
+                    '主题包超过上限（${themeArchiveByteCap ~/ (1024 * 1024)} MiB）',
+                  );
+                }
+                if (!context.mounted) return;
+                final bytes = await _readThemeArchive(file);
+                if (!context.mounted) return;
                 final saved = await ref
                     .read(themeLibraryProvider)
                     .installBytes(bytes);
-                await actions.selectThemePack(saved.id);
-                await refreshLibrary();
+                try {
+                  if (context.mounted) await actions.selectThemePack(saved.id);
+                } finally {
+                  await refreshLibrary();
+                }
               }),
             ),
             OutlinedButton.icon(
@@ -250,6 +268,7 @@ class AppearancePage extends ConsumerWidget {
                     );
                   bytes = Uint8List.fromList(ZipEncoder().encode(archive));
                 }
+                if (!context.mounted) return;
                 await FilePicker.saveFile(
                   fileName: '${id ?? 'default-glass'}.zip',
                   allowedExtensions: ['zip'],
@@ -263,4 +282,17 @@ class AppearancePage extends ConsumerWidget {
       ],
     );
   }
+}
+
+Future<Uint8List> _readThemeArchive(PlatformFile file) async {
+  final output = BytesBuilder(copy: false);
+  var total = 0;
+  await for (final chunk in file.readAsByteStream()) {
+    output.add(chunk);
+    total += chunk.length;
+    if (total > themeArchiveByteCap) {
+      throw StateError('主题包超过上限（${themeArchiveByteCap ~/ (1024 * 1024)} MiB）');
+    }
+  }
+  return output.takeBytes();
 }
