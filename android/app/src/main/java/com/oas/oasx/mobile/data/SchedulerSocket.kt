@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.isActive
@@ -58,8 +59,9 @@ class SchedulerSocket {
     /// 连接并持续吐状态快照；收集方取消（页面离开）即断开。
     /// state 与 schedule 分开到达，生产者内合并为累计快照再发送：
     /// 下游 conflate 丢弃中间快照时字段不丢（慢消费不会错过状态变化），
-    /// CONFLATED 容量保证 trySend 不因缓冲满失败。合并状态跨重连保留。
-    fun connect(script: String, baseUrl: String): Flow<Snapshot> = channelFlow(capacity = Channel.CONFLATED) {
+    /// CONFLATED 缓冲保证 trySend 不因缓冲满失败。断线即清合并状态
+    /// 并发断开标记（全 null 快照），UI 不显示过期状态。
+    fun connect(script: String, baseUrl: String): Flow<Snapshot> = channelFlow {
         var latestState: String? = null
         var latestSchedule: ScheduleData? = null
         val wsUrl = baseUrl.trimEnd('/')
@@ -105,9 +107,15 @@ class SchedulerSocket {
                             latestState = it
                             recognized = true
                         }
+                        // schedule 解码单独隔离：解码失败只丢本次 schedule
+                        // 更新，已更新的 state 仍须 emit，不能整条丢弃。
                         obj["schedule"]?.takeIf { it !is JsonNull }?.let {
-                            latestSchedule = json.decodeFromJsonElement(ScheduleData.serializer(), it)
-                            recognized = true
+                            try {
+                                latestSchedule = json.decodeFromJsonElement(ScheduleData.serializer(), it)
+                                recognized = true
+                            } catch (_: Exception) {
+                                // 保留上一次有效 schedule
+                            }
                         }
                         if (recognized) trySend(Snapshot(latestState, latestSchedule))
                     } catch (e: Exception) {
@@ -139,8 +147,13 @@ class SchedulerSocket {
             } finally {
                 socket.cancel()
             }
+            // 已断线：清合并状态并发断开标记，UI 立即撤下过期高亮，
+            // 重连后的首条消息从干净状态重新累积。
+            latestState = null
+            latestSchedule = null
+            trySend(Snapshot(null, null))
             delay(backoff)
             backoff = (backoff * 2).coerceAtMost(10_000L)
         }
-    }.conflate()
+    }.buffer(Channel.CONFLATED).conflate()
 }

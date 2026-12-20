@@ -4,8 +4,10 @@ import com.oas.oasx.mobile.net.Api
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
@@ -35,6 +37,9 @@ class LogStream {
 
         /// 构造与后端 /logs/{script}/stream 一致的路径（按 RFC3986 编码单段）。
         internal fun buildStreamUrl(baseUrl: String, script: String): String {
+            // 先经 pathSegment 校验："." / ".." / 空段直接抛错，
+            // OkHttp 的 addPathSegment 对点段同样会折叠错路由。
+            Api.pathSegment(script)
             val parsed = baseUrl.trimEnd('/').toHttpUrlOrNull()
             if (parsed != null) {
                 return parsed.newBuilder()
@@ -61,26 +66,17 @@ class LogStream {
         }
     }
 
-    // channelFlow 带容量参数（callbackFlow 没有）：1024 批缓冲 + overflow 积压。
-    fun connect(script: String, baseUrl: String): Flow<Event> = channelFlow(capacity = 1024) {
+    // channelFlow 本身无容量参数，缓冲由 .buffer(1024) 提供；事件
+    // 用 trySendBlocking 发送：OkHttp SSE 读线程被反压时暂停读 socket，
+    // 日志行不丢、不积压无上限列表，控制事件与行事件同序到达。
+    fun connect(script: String, baseUrl: String): Flow<Event> = channelFlow {
         val url = buildStreamUrl(baseUrl, script)
         val lock = Any()
-        // trySend 失败（消费方跟不上）时积压到 overflow，下个事件先冲刷，
-        // 日志行不静默丢失；容量 1024 让积压只发生在极端慢消费时。
-        val overflow = mutableListOf<String>()
         val closed = AtomicBoolean(false)
         var backoff = 500L
         var es: EventSource? = null
         var reconnectJob: Job? = null
         var reconnect: () -> Unit = {}
-
-        fun flushOverflow() {
-            synchronized(lock) {
-                if (overflow.isNotEmpty() && trySend(Event.Lines(overflow.toList())).isSuccess) {
-                    overflow.clear()
-                }
-            }
-        }
 
         fun dial() {
             if (closed.get()) return
@@ -90,8 +86,7 @@ class LogStream {
                 object : EventSourceListener() {
                     override fun onOpen(eventSource: EventSource, response: Response) {
                         synchronized(lock) { backoff = 500L }
-                        flushOverflow()
-                        trySend(Event.Ready)
+                        trySendBlocking(Event.Ready)
                     }
 
                     override fun onEvent(
@@ -100,24 +95,12 @@ class LogStream {
                     ) {
                         try {
                             when (type) {
-                                "ready", "rotate" -> {
-                                    flushOverflow()
-                                    trySend(Event.Ready)
-                                }
-                                "closed" -> {
-                                    flushOverflow()
-                                    trySend(Event.Closed)
-                                }
+                                "ready", "rotate" -> trySendBlocking(Event.Ready)
+                                "closed" -> trySendBlocking(Event.Closed)
                                 "append", "lines" -> {
                                     val lines = parseLinesPayload(data)
-                                    if (lines.isNotEmpty()) synchronized(lock) {
-                                        val merged = overflow.toList() + lines
-                                        if (trySend(Event.Lines(merged)).isSuccess) {
-                                            overflow.clear()
-                                        } else {
-                                            overflow.clear()
-                                            overflow.addAll(merged)
-                                        }
+                                    if (lines.isNotEmpty()) {
+                                        trySendBlocking(Event.Lines(lines))
                                     }
                                 }
                             }
@@ -175,5 +158,5 @@ class LogStream {
             activeJob?.cancel()
             try { activeEs?.cancel() } catch (_: Exception) {}
         }
-    }
+    }.buffer(1024)
 }

@@ -33,7 +33,7 @@ def main():
         'exceedsMessageLimit(text)',
         'webSocket.close(1009, "message exceeds 1 MiB")',
         'bytes.size > MaxMessageBytes',
-        '}.conflate()',
+        '}.buffer(Channel.CONFLATED).conflate()',
         'OkHttp 回调前已聚合完整消息',
     ]:
         assert token in socket, token
