@@ -61,14 +61,15 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         Prefs.init(this)
         // 启动路径无并发凭据操作，updateBackend 失败意味着 Api
-        // 配置未应用（后续请求会因后端未配置报错）。失败不崩溃：
-        // 记日志并在界面提示，用户到设置页重新保存即可恢复。
+        // 配置未应用（后续请求会因后端未配置报错）。原 check 崩溃
+        // 改为警告：启动无并发，失败可经设置页恢复，崩溃会砖化入口；
+        // 每次启动失败都会提示直至用户修复。
         val applied = Api.updateBackend(Prefs.backend, Prefs.allowInsecureFor(Prefs.backend))
         val startupWarning = if (applied) {
             null
         } else {
             android.util.Log.e("Oasx", "启动时应用已保存后端失败")
-            "启动时应用已保存后端失败，请在设置中重新保存后端"
+            "启动时应用已保存后端失败：请到「设置」检查后端地址并重新保存（HTTP 后端需先允许不安全连接）"
         }
 
         setContent {

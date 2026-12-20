@@ -243,7 +243,8 @@ object AuthStore {
 
     /// 旧版规范化（scheme/host 小写化之前）：旧槽位键与旧密文 AAD
     /// 都以此串派生，迁移读取时回退使用；新写入一律走 canonicalBase。
-    private fun legacyCanonicalBase(baseUrl: String): String =
+    /// internal 可见性仅供迁移与 canonical 对照测试，生产新写入不得调用。
+    internal fun legacyCanonicalBase(baseUrl: String): String =
         baseUrl.trim().trimEnd('/')
 
     private fun legacyTokenKey(baseUrl: String): String =
