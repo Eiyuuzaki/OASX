@@ -404,6 +404,10 @@ void main() {
     expect(find.text('首次配置'), findsOneWidget);
     expect(find.byType(BackButton), findsNothing);
 
+    await tester.enterText(
+      find.byType(TextFormField),
+      'http://127.0.0.1:22267',
+    );
     await tester.tap(find.text('完成'));
     await tester.pumpAndSettle();
     expect(find.text('OASX · 连接'), findsOneWidget);
