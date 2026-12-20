@@ -407,7 +407,7 @@ class _SlidingGlassState extends State<SlidingGlass>
     final value = widget.motion.value;
     if (value == 0) {
       // Out of sight: nothing to fade, and no reason to keep sampling.
-      if (_settled.value != 0) _settled.value = 0;
+      if (_settled.value != 0 || _settled.isAnimating) _settled.value = 0;
     } else if (AppMotion.reduced(context)) {
       _settled.value = value == 1 ? 1 : 0;
     } else if (value == 1) {

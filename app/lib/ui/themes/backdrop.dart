@@ -295,8 +295,12 @@ class _PackLook {
         revision: style.assetRevision,
       );
       if (s.backdropBlur > 0 && !size.isEmpty) {
+        // Bake on a 64dp grid; _softened cover-crops the still to the page.
         soften = _Soften(
-          page: size,
+          page: Size(
+            (size.width / 64).ceil() * 64.0,
+            (size.height / 64).ceil() * 64.0,
+          ),
           density: WallpaperBake.densityAt(k, s.backdropBlur),
           sigma: s.backdropBlur,
           align: s.backdropAlign,
@@ -556,7 +560,12 @@ class _PackShown extends ChangeNotifier {
     if (_subscription == null && (watched || !_rested)) {
       final subscription = _subscription = container.listen(
         _packFramesProvider(key),
-        (_, _) {},
+        (_, next) {
+          if (identical(next, _frames)) return;
+          // The provider disposes the old notifier; it cannot notify again.
+          _frames = next..addListener(_changed);
+          _changed();
+        },
       );
       _frames = subscription.read()..addListener(_changed);
       _rested = false;

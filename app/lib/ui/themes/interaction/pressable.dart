@@ -71,6 +71,7 @@ class _PressableState extends State<Pressable>
   );
 
   Offset? _downAt;
+  int? _pointer;
 
   /// Running while a press in scrollable content waits to show.
   Timer? _delay;
@@ -133,6 +134,7 @@ class _PressableState extends State<Pressable>
 
   /// A scroll or the system took the pointer: no tap to show.
   void _cancel() {
+    _pointer = null;
     _downAt = null;
     _delay?.cancel();
     _delay = null;
@@ -190,10 +192,25 @@ class _PressableState extends State<Pressable>
     if (!_ownsTap) {
       return Listener(
         behavior: widget.behavior,
-        onPointerDown: (e) => _down(e.position),
-        onPointerMove: _move,
-        onPointerUp: (_) => _up(),
-        onPointerCancel: (_) => _cancel(),
+        onPointerDown: (event) {
+          if (_pointer != null) return;
+          _pointer = event.pointer;
+          _down(event.position);
+        },
+        onPointerMove: (event) {
+          if (event.pointer != _pointer) return;
+          _move(event);
+        },
+        onPointerUp: (event) {
+          if (event.pointer != _pointer) return;
+          _pointer = null;
+          _up();
+        },
+        onPointerCancel: (event) {
+          if (event.pointer != _pointer) return;
+          _pointer = null;
+          _cancel();
+        },
         child: child,
       );
     }
