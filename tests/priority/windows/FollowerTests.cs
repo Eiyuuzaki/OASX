@@ -14,6 +14,7 @@ internal static class FollowerTests
             RunningFollowAndSticky(follower);
             ConflictDoesNotOscillateOnDispatch();
             RebindBetweenOnStateSegmentsDoesNotRepushStaleConflicts();
+            RebindReusingSocketsRestoresConflictNotification();
             await RebindResetsRunningKeepsSticky(follower);
             UnbindClearsAll(follower);
             OnStateSingleLockSourceGuard();
@@ -147,7 +148,64 @@ internal static class FollowerTests
         }
     }
 
-    /// <summary>驱动某 config 的状态回调（绕过真实 WS——FakeBackend 无端点）。</summary>
+    /// <summary>Rebind 同集合换序（orderOnly）复用 socket 时 stillCurrent
+    /// 仍为真：冲突清空后恢复成相同内容，恢复通知不得被误抑制（S1）。</summary>
+    private static void RebindReusingSocketsRestoresConflictNotification()
+    {
+        var follower = new SchedulerFollower();
+        var history = new List<string>();
+        var seam = typeof(SchedulerFollower).GetField(
+            "OnStateBetweenSegmentsForTest",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+        Check(seam is not null, "未找到 OnState 两段锁测试接缝");
+        try
+        {
+            follower.Rebind(["oas1", "御灵"], canonical: "oas1");
+            follower.ConflictChanged += c => history.Add(string.Join(",", c));
+            const string serial = "127.0.0.1:16384";
+            FeedState(follower, "oas1", "running", serial);
+            FeedState(follower, "御灵", "running", serial);
+            Check(history.Count == 1 && history[0] == "oas1,御灵", "初始冲突只通知一次");
+
+            var socketsField = typeof(SchedulerFollower).GetField(
+                "_sockets",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            Check(socketsField is not null, "未找到 _sockets 字段");
+            var sockets = socketsField!.GetValue(follower) as Dictionary<string, OasScriptSocket>
+                ?? throw new InvalidOperationException("follower 未绑定");
+            var oas1Socket = sockets["oas1"];
+
+            // 冲突清空并通知
+            FeedState(follower, "御灵", "stopped", serial);
+            Check(history.Count == 2 && history[^1] == "", "冲突清空发出通知");
+
+            // 恢复 OnState 的两段锁间隙注入 orderOnly Rebind（同集合换序+
+            // 换 canonical，socket 复用）：第二段锁 stillCurrent 为真，
+            // 恢复成相同内容的冲突必须通知一次。
+            seam!.SetValue(null, (Action)(() =>
+            {
+                seam.SetValue(null, null);
+                follower.Rebind(["御灵", "oas1"], canonical: "御灵");
+            }));
+            FeedState(follower, "御灵", "running", serial);
+
+            var reboundSockets = socketsField.GetValue(follower) as Dictionary<string, OasScriptSocket>
+                ?? throw new InvalidOperationException("follower 未绑定");
+            Check(ReferenceEquals(oas1Socket, reboundSockets["oas1"]),
+                "orderOnly Rebind 复用 oas1 socket（stillCurrent 路径成立）");
+            Check(history.Count(x => x == "oas1,御灵") == 2,
+                "清空后恢复成相同内容的冲突仍通知一次（不被误抑制）");
+            Check(follower.Conflicts.SequenceEqual(["oas1", "御灵"]),
+                "恢复后冲突集合与通知一致");
+        }
+        finally
+        {
+            seam?.SetValue(null, null);
+            follower.Dispose();
+        }
+    }
+
+    /// <summary>驱动某 config 的状态回调（绕过真实 WS——FakeBackend 无端点）。
     /// 直接驱动真实 OasScriptSocket.Dispatch(json)，与生产路径一致。</summary>
     private static void FeedState(SchedulerFollower follower, string config, string state, string? serial = null)
     {
