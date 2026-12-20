@@ -260,12 +260,16 @@ jobs:
       # 证书在 Publish 签名期间必须保留，打包上传后按 thumbprint
       # 删除（含私钥），不在 runner 上残留。Remove-Item 删证书不保证
       # 清私钥容器，故走 X509Store：先清私钥容器再删证书。
+      # windows-latest 是一次性临时 VM、job 结束后销毁，清理为纵深
+      # 防御；清理失败使 build-windows 失败，release job（needs
+      # build-windows）不发布。
       - name: Remove signing certificate
         if: always() && steps.cert.outputs.signing_thumbprint != ''
         shell: pwsh
         env:
           SIGNING_THUMBPRINT: ${{ steps.cert.outputs.signing_thumbprint }}
         run: |
+          $cleanupFailed = $false
           $store = [System.Security.Cryptography.X509Certificates.X509Store]::new("My", "CurrentUser")
           $cert = $null
           try {
@@ -276,12 +280,12 @@ jobs:
               $false
             )
             if ($found.Count -eq 0) {
-              Write-Output "signing certificate not found; thumbprint=$env:SIGNING_THUMBPRINT"
+              Write-Output "signing certificate not found; thumbprint=$env:SIGNING_THUMBPRINT（无可清理对象）"
             } else {
               $cert = $found[0]
               # 先清私钥容器：CNG 密钥 Delete() 删容器，CSP 置
-              # PersistKeyInCsp=$false 后 Dispose 删容器；清理失败
-              # 只警告，仍继续删证书。
+              # PersistKeyInCsp=$false 后 Dispose 删容器；失败记 ::error
+              # 并置 cleanupFailed，仍继续删证书，步骤末尾统一阻断。
               try {
                 $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
                 if ($null -ne $rsa) {
@@ -293,15 +297,18 @@ jobs:
                       $rsa.PersistKeyInCsp = $false
                       $rsa.Dispose()
                     } else {
-                      Write-Warning "未识别的 RSA 私钥实现 $($rsa.GetType().FullName)，仅 Dispose 密钥对象。"
+                      Write-Output "::error::未识别的 RSA 私钥实现 $($rsa.GetType().FullName)，仅 Dispose 密钥对象。（后果：私钥容器/证书可能残留在本 runner；windows-latest 为一次性临时 VM、job 结束后销毁，残留风险限于本 job，但本步骤将失败并阻断发布）"
+                      $cleanupFailed = $true
                       $rsa.Dispose()
                     }
                   } catch {
-                    Write-Warning "RSA 私钥容器清理失败：$($_.Exception.Message)"
+                    Write-Output "::error::RSA 私钥容器清理失败：$($_.Exception.Message)（后果：私钥容器/证书可能残留在本 runner；windows-latest 为一次性临时 VM、job 结束后销毁，残留风险限于本 job，但本步骤将失败并阻断发布）"
+                    $cleanupFailed = $true
                   }
                 }
               } catch {
-                Write-Warning "RSA 私钥读取失败：$($_.Exception.Message)"
+                Write-Output "::error::RSA 私钥读取失败：$($_.Exception.Message)（后果：私钥容器/证书可能残留在本 runner；windows-latest 为一次性临时 VM、job 结束后销毁，残留风险限于本 job，但本步骤将失败并阻断发布）"
+                $cleanupFailed = $true
               }
               try {
                 $ecdsa = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($cert)
@@ -311,15 +318,18 @@ jobs:
                       $ecdsa.Key.Delete()
                       $ecdsa.Dispose()
                     } else {
-                      Write-Warning "未识别的 ECDSA 私钥实现 $($ecdsa.GetType().FullName)，仅 Dispose 密钥对象。"
+                      Write-Output "::error::未识别的 ECDSA 私钥实现 $($ecdsa.GetType().FullName)，仅 Dispose 密钥对象。（后果：私钥容器/证书可能残留在本 runner；windows-latest 为一次性临时 VM、job 结束后销毁，残留风险限于本 job，但本步骤将失败并阻断发布）"
+                      $cleanupFailed = $true
                       $ecdsa.Dispose()
                     }
                   } catch {
-                    Write-Warning "ECDSA 私钥容器清理失败：$($_.Exception.Message)"
+                    Write-Output "::error::ECDSA 私钥容器清理失败：$($_.Exception.Message)（后果：私钥容器/证书可能残留在本 runner；windows-latest 为一次性临时 VM、job 结束后销毁，残留风险限于本 job，但本步骤将失败并阻断发布）"
+                    $cleanupFailed = $true
                   }
                 }
               } catch {
-                Write-Warning "ECDSA 私钥读取失败：$($_.Exception.Message)"
+                Write-Output "::error::ECDSA 私钥读取失败：$($_.Exception.Message)（后果：私钥容器/证书可能残留在本 runner；windows-latest 为一次性临时 VM、job 结束后销毁，残留风险限于本 job，但本步骤将失败并阻断发布）"
+                $cleanupFailed = $true
               }
               $store.Remove($cert)
               $remaining = $store.Certificates.Find(
@@ -328,7 +338,8 @@ jobs:
                 $false
               )
               if ($remaining.Count -ne 0) {
-                Write-Warning "清理后证书仍在 store 中；thumbprint=$env:SIGNING_THUMBPRINT"
+                Write-Output "::error::清理后证书仍在 store 中；thumbprint=$env:SIGNING_THUMBPRINT（后果：私钥容器/证书可能残留在本 runner；windows-latest 为一次性临时 VM、job 结束后销毁，残留风险限于本 job，但本步骤将失败并阻断发布）"
+                $cleanupFailed = $true
               }
               foreach ($remainingCert in $remaining) { $remainingCert.Dispose() }
             }
@@ -336,6 +347,7 @@ jobs:
             if ($null -ne $cert) { $cert.Dispose() }
             $store.Close()
           }
+          if ($cleanupFailed) { Write-Output "::error::签名证书清理未完成，阻断发布：请检查上方错误后重跑。"; exit 1 }
           Write-Output "signing certificate cleanup completed; thumbprint=$env:SIGNING_THUMBPRINT"
 
   build-android:
