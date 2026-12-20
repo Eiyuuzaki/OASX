@@ -61,9 +61,10 @@ class SchedulerSocket {
     /// 变化），trySend 不因缓冲满失败。断线即清合并状态并发断开
     /// 标记（全 null 快照），UI 不显示过期状态。
     fun connect(script: String, baseUrl: String): Flow<Snapshot> = channelFlow<Snapshot> {
-        // 合并状态由 OkHttp 回调线程写、流协程在断线时清，须 @Volatile。
-        @Volatile var latestState: String? = null
-        @Volatile var latestSchedule: ScheduleData? = null
+        // 合并状态由 OkHttp 回调线程写、流协程在断线时清，用
+        // AtomicReference 保证跨线程可见性。
+        val latestState = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val latestSchedule = java.util.concurrent.atomic.AtomicReference<ScheduleData?>(null)
         val wsUrl = baseUrl.trimEnd('/')
             .replaceFirst("http://", "ws://")
             .replaceFirst("https://", "wss://") + "/ws/" + Api.pathSegment(script)
@@ -115,20 +116,20 @@ class SchedulerSocket {
                         // JsonPrimitive.content 对 JsonNull 返回 "null" 字面量，
                         // 必须以 isString 区分真字符串与 null/数字。
                         (obj["state"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let {
-                            latestState = it
+                            latestState.set(it)
                             recognized = true
                         }
                         // schedule 解码单独隔离：解码失败只丢本次 schedule
                         // 更新，已更新的 state 仍须 emit，不能整条丢弃。
                         obj["schedule"]?.takeIf { it !is JsonNull }?.let {
                             try {
-                                latestSchedule = json.decodeFromJsonElement(ScheduleData.serializer(), it)
+                                latestSchedule.set(json.decodeFromJsonElement(ScheduleData.serializer(), it))
                                 recognized = true
                             } catch (_: Exception) {
                                 // 保留上一次有效 schedule
                             }
                         }
-                        if (recognized) trySend(Snapshot(latestState, latestSchedule))
+                        if (recognized) trySend(Snapshot(latestState.get(), latestSchedule.get()))
                     } catch (e: Exception) {
                         // 单条消息解析失败不中断连接
                     }
@@ -160,8 +161,8 @@ class SchedulerSocket {
             }
             // 已断线：清合并状态并发断开标记，UI 立即撤下过期高亮，
             // 重连后的首条消息从干净状态重新累积。
-            latestState = null
-            latestSchedule = null
+            latestState.set(null)
+            latestSchedule.set(null)
             trySend(Snapshot(null, null))
             delay(backoff)
             backoff = (backoff * 2).coerceAtMost(10_000L)
