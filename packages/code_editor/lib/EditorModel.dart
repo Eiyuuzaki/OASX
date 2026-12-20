@@ -32,9 +32,9 @@ class EditorModel extends ChangeNotifier {
     return listOfCode;
   }
 
-  /// Returns the code of the file where [index] corresponds.
-  String getCodeWithIndex(int index) {
-    return this.allFiles[index].code;
+  /// Returns the code of the file where [index] corresponds, or null if out of range.
+  String? getCodeWithIndex(int index) {
+    return this.getFileWithIndex(index)?.code;
   }
 
   /// Returns the file where [index] corresponds.
@@ -52,19 +52,33 @@ class EditorModel extends ChangeNotifier {
     if (this._isEditing) {
       return;
     }
+    if (i < 0 || i >= this.allFiles.length) {
+      return;
+    }
     this._currentPositionInFiles = i;
     this.notify();
   }
 
   /// Toggle the text field.
   void toggleEditing() {
+    if (this.allFiles.isEmpty) {
+      if (this._isEditing) {
+        this._isEditing = false;
+        this.notify();
+      }
+      return;
+    }
     this._isEditing = !this._isEditing;
     this.notify();
   }
 
   /// Overwrite the current code of the file where [index] corresponds by [newCode].
   void updateCodeOfIndex(int index, String newCode) {
+    if (index < 0 || index >= this.allFiles.length) {
+      return;
+    }
     this.allFiles[index].code = newCode;
+    this.notify();
   }
 
   void notify() => notifyListeners();
@@ -73,7 +87,8 @@ class EditorModel extends ChangeNotifier {
   int get position => this._currentPositionInFiles;
 
   /// Gets which language is currently shown.
-  String get currentLanguage => this.allFiles[this._currentPositionInFiles].language;
+  String get currentLanguage =>
+      this.getFileWithIndex(this._currentPositionInFiles)?.language ?? "text";
 
   /// Is the text field shown?
   bool get isEditing => this._isEditing;

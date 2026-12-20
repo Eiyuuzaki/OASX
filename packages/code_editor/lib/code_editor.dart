@@ -89,7 +89,7 @@ class CodeEditor extends StatefulWidget {
   /// ```
   /// CodeEditor(
   ///   model: myModel,
-  /// ),
+  /// )
   /// ```
   CodeEditor({
     Key? key,
@@ -124,79 +124,126 @@ class _CodeEditorState extends State<CodeEditor> {
   /// We need it to control the content of the text field.
   late TextEditingController editingController;
 
-  /// The new content of a file when the user is editing one.
-  String? newValue;
+  int? lastSyncedPosition;
+  String? lastSyncedCode;
 
   /// The text field wants a focus node.
   FocusNode focusNode = FocusNode();
 
-  /// Initialize the formKey for the text field
-  static final GlobalKey<FormState> editableTextKey = GlobalKey<FormState>();
-
-  // For each filename,
+  // For each file,
   // a stack of undos
   // and a stack of redos.
   // As the user does something in the application, we PUSH an action onto the undo stack.
   // If the user "undos" an action, we POP off the undo stack, do the operation, then we PUSH an action onto the redo stack
   // If the user undos multiple times, then does not redo but instead performs a unique action, we consider the redo stack lost
-  Map<String, List<String>> undos = {};
-  Map<String, List<String>> redos = {};
+  Map<int, List<String>> undos = {};
+  Map<int, List<String>> redos = {};
 
   @override
   void initState() {
     super.initState();
 
-    // Initialize the controller for the text field with the code of the first file.
-    editingController = TextEditingController(text: widget.model.getCodeWithIndex(0));
-
-    newValue = ""; // if there are no changes
-
-    // Init undos/redos stack with an empty array.
-    // Each file has its own history.
-    for (FileEditor file in widget.model.allFiles) {
-      undos[file.name] = [];
-      redos[file.name] = [];
-    }
+    final String initialCode =
+        widget.model.getCodeWithIndex(widget.model.position) ?? "";
+    editingController = TextEditingController(text: initialCode);
+    lastSyncedPosition = widget.model.numberOfFiles == 0
+        ? null
+        : widget.model.position;
+    lastSyncedCode = initialCode;
+    widget.model.addListener(_modelChanged);
   }
 
   @override
   void dispose() {
+    widget.model.removeListener(_modelChanged);
     editingController.dispose();
+    focusNode.dispose();
     super.dispose();
   }
 
-  void recordBeforeAction(FileEditor file) {
-    undos[file.name]!.add(file.code);
-    clearRedos(); // if the user edits an older version, the redo stack is lost
+  @override
+  void didUpdateWidget(covariant CodeEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.model != widget.model) {
+      oldWidget.model.removeListener(_modelChanged);
+      widget.model.addListener(_modelChanged);
+      undos.clear();
+      redos.clear();
+      final int position = widget.model.position;
+      final String code = widget.model.getCodeWithIndex(position) ?? "";
+      editingController.text = code;
+      lastSyncedPosition = widget.model.numberOfFiles == 0 ? null : position;
+      lastSyncedCode = code;
+    }
   }
 
-  void clearRedos() {
-    FileEditor editedFile = widget.model.getFileWithIndex(widget.model.position)!;
-    redos[editedFile.name] = [];
+  void _modelChanged() {
+    if (!mounted) {
+      return;
+    }
+    final int position = widget.model.position;
+    final String code = widget.model.getCodeWithIndex(position) ?? "";
+    if (position != lastSyncedPosition ||
+        (!widget.model.isEditing && code != lastSyncedCode)) {
+      editingController.text = code;
+      lastSyncedPosition = position;
+      lastSyncedCode = code;
+    }
+    setState(() {});
+  }
+
+  void recordBeforeAction(int index) {
+    final FileEditor? file = widget.model.getFileWithIndex(index);
+    if (file == null) {
+      return;
+    }
+    undos.putIfAbsent(index, () => <String>[]).add(file.code);
+    clearRedos(
+      index,
+    ); // if the user edits an older version, the redo stack is lost
+  }
+
+  void clearRedos(int index) {
+    redos[index] = [];
   }
 
   void undo() {
-    int currentPosition = widget.model.position;
-    FileEditor editedFile = widget.model.getFileWithIndex(currentPosition)!;
-    if (undos[editedFile.name]?.length != 0) {
-      String previousState = undos[editedFile.name]!.removeLast();
-      String currentState = editedFile.code;
-      redos[editedFile.name]!.add(currentState);
-      setState(() {
-        widget.model.updateCodeOfIndex(currentPosition, previousState);
-      });
+    final int currentPosition = widget.model.position;
+    final FileEditor? editedFile = widget.model.getFileWithIndex(
+      currentPosition,
+    );
+    final List<String>? undoStack = undos[currentPosition];
+    if (editedFile == null || undoStack == null || undoStack.isEmpty) {
+      return;
     }
+    final String previousState = undoStack.removeLast();
+    final String currentState = editedFile.code;
+    redos.putIfAbsent(currentPosition, () => <String>[]).add(currentState);
+    setState(() {
+      widget.model.updateCodeOfIndex(currentPosition, previousState);
+      editingController.text = previousState;
+      lastSyncedPosition = currentPosition;
+      lastSyncedCode = previousState;
+    });
   }
 
   void redo() {
-    int currentPosition = widget.model.position;
-    FileEditor currentFile = widget.model.getFileWithIndex(currentPosition)!;
-    if (redos[currentFile.name]?.length != 0) {
-      undos[currentFile.name]!.add(currentFile.code);
-      setState(() {
-        widget.model.updateCodeOfIndex(currentPosition, redos[currentFile.name]!.removeLast());
-      });
+    final int currentPosition = widget.model.position;
+    final FileEditor? currentFile = widget.model.getFileWithIndex(
+      currentPosition,
+    );
+    final List<String>? redoStack = redos[currentPosition];
+    if (currentFile == null || redoStack == null || redoStack.isEmpty) {
+      return;
     }
+    final String nextState = redoStack.removeLast();
+    undos.putIfAbsent(currentPosition, () => <String>[]).add(currentFile.code);
+    setState(() {
+      widget.model.updateCodeOfIndex(currentPosition, nextState);
+      editingController.text = nextState;
+      lastSyncedPosition = currentPosition;
+      lastSyncedCode = nextState;
+    });
   }
 
   /// Set the cursor at the end of the editableText.
@@ -210,13 +257,10 @@ class _CodeEditorState extends State<CodeEditor> {
   ///
   /// - [pos] the index where to place the cursor in the text field
   void placeCursor(int pos) {
-    try {
-      editingController.selection = TextSelection.fromPosition(
-        TextPosition(offset: pos),
-      );
-    } catch (e) {
-      throw Exception("code_editor : placeCursor(int pos), pos is not valid.");
-    }
+    final int clampedPos = pos.clamp(0, editingController.text.length);
+    editingController.selection = TextSelection.fromPosition(
+      TextPosition(offset: clampedPos),
+    );
   }
 
   /// Modifies a file according to its language to follow a precise format.
@@ -238,7 +282,9 @@ class _CodeEditorState extends State<CodeEditor> {
         letterSpacing: 1.0,
         fontWeight: FontWeight.normal,
         fontSize: widget.model.styleOptions.fontSizeOfFilename,
-        color: isSelected ? widget.model.styleOptions.editorFilenameColor : widget.model.styleOptions.editorFilenameColor.withOpacity(0.5),
+        color: isSelected
+            ? widget.model.styleOptions.editorFilenameColor
+            : widget.model.styleOptions.editorFilenameColor.withOpacity(0.5),
       ),
     );
   }
@@ -251,7 +297,9 @@ class _CodeEditorState extends State<CodeEditor> {
       decoration: BoxDecoration(
         color: widget.model.styleOptions.editorColor,
         border: Border(
-          bottom: BorderSide(color: widget.model.styleOptions.editorBorderColor),
+          bottom: BorderSide(
+            color: widget.model.styleOptions.editorBorderColor,
+          ),
         ),
       ),
       child: ListView.builder(
@@ -259,7 +307,10 @@ class _CodeEditorState extends State<CodeEditor> {
         itemCount: widget.model.numberOfFiles,
         scrollDirection: Axis.horizontal,
         itemBuilder: (context, int index) {
-          final FileEditor file = widget.model.getFileWithIndex(index)!;
+          final FileEditor? file = widget.model.getFileWithIndex(index);
+          if (file == null) {
+            return SizedBox.shrink();
+          }
 
           return Container(
             margin: EdgeInsets.only(right: 15),
@@ -268,10 +319,11 @@ class _CodeEditorState extends State<CodeEditor> {
                 // Checks if the position of the navbar is the current file.
                 child: showFilename(file.name, widget.model.position == index),
                 onTap: () {
-                  setState(() {
-                    widget.model.changeIndexTo(index);
-                    editingController.text = widget.model.getCodeWithIndex(index);
-                  });
+                  if (widget.model.isEditing ||
+                      index == widget.model.position) {
+                    return;
+                  }
+                  widget.model.changeIndexTo(index);
                 },
               ),
             ),
@@ -285,12 +337,7 @@ class _CodeEditorState extends State<CodeEditor> {
   SingleChildScrollView buildEditableText() {
     return SingleChildScrollView(
       child: Container(
-        padding: EdgeInsets.only(
-          right: 10,
-          left: 10,
-          top: 10,
-          bottom: 50,
-        ),
+        padding: EdgeInsets.only(right: 10, left: 10, top: 10, bottom: 50),
         child: TextField(
           decoration: InputDecoration(border: InputBorder.none),
           autofocus: true,
@@ -299,7 +346,6 @@ class _CodeEditorState extends State<CodeEditor> {
           style: widget.model.styleOptions.textStyleOfTextField,
           focusNode: focusNode,
           controller: editingController,
-          onChanged: (String v) => newValue = v,
           onTapOutside: (_) {
             if (widget.model.styleOptions.removeFocusOfTextFieldOnTapOutside) {
               // Because it's too annoying on IPhone
@@ -308,7 +354,6 @@ class _CodeEditorState extends State<CodeEditor> {
               }
             }
           },
-          key: editableTextKey,
           toolbarOptions: widget.model.styleOptions.toolbarOptions,
         ),
       ),
@@ -320,7 +365,10 @@ class _CodeEditorState extends State<CodeEditor> {
   ///
   /// This button won't appear if the current file is set as `readonly`.
   Widget editButton(String name, void Function() press) {
-    if (widget.model.getFileWithIndex(widget.model.position)?.readonly == true) {
+    final FileEditor? file = widget.model.getFileWithIndex(
+      widget.model.position,
+    );
+    if (file == null || file.readonly) {
       return SizedBox.shrink();
     }
     final opt = widget.model.styleOptions;
@@ -362,29 +410,38 @@ class _CodeEditorState extends State<CodeEditor> {
         buttons.addAll([undoButton, redoButton]);
       }
     }
-    buttons.add(ElevatedButton(
-      style: ElevatedButton.styleFrom(
-        backgroundColor: opt.editButtonBackgroundColor,
-      ),
-      onPressed: press,
-      child: Text(
-        name,
-        style: TextStyle(
-          fontSize: 16.0,
-          fontFamily: "monospace",
-          fontWeight: FontWeight.normal,
-          color: opt.editButtonTextColor,
+    buttons.add(
+      ElevatedButton(
+        style: ElevatedButton.styleFrom(
+          backgroundColor: opt.editButtonBackgroundColor,
+        ),
+        onPressed: press,
+        child: Text(
+          name,
+          style: TextStyle(
+            fontSize: 16.0,
+            fontFamily: "monospace",
+            fontWeight: FontWeight.normal,
+            color: opt.editButtonTextColor,
+          ),
         ),
       ),
-    ));
+    );
     // if the user allowed modifications:
     return Positioned(
       bottom: opt.editButtonPosBottom,
       right: opt.editButtonPosRight,
-      top: (widget.model.isEditing && opt.editButtonPosTop != null && opt.editButtonPosTop! < 50) ? 50 : opt.editButtonPosTop,
+      top:
+          (widget.model.isEditing &&
+              opt.editButtonPosTop != null &&
+              opt.editButtonPosTop! < 50)
+          ? 50
+          : opt.editButtonPosTop,
       left: opt.editButtonPosLeft,
       child: Row(
-        children: opt.reverseEditAndUndoRedoButtons ? buttons.reversed.toList() : buttons,
+        children: opt.reverseEditAndUndoRedoButtons
+            ? buttons.reversed.toList()
+            : buttons,
       ),
     );
   }
@@ -393,24 +450,23 @@ class _CodeEditorState extends State<CodeEditor> {
   /// - [str] the string to insert
   /// - [diff] by default, the cursor is placed after the placed string, but you can change this (example: -1 when quotes are placed in order to have the cursor at the center of the quotes)
   void insertIntoTextField(String str, {int diff = 0}) {
-    // get the position of the cursor in the text field
-    int pos = editingController.selection.baseOffset;
-    // get the current text of the text field
-    String baseText = editingController.text;
-    // get the string: 0 -> pos of the current text and add the wanted string
-    String begin = baseText.substring(0, pos) + str;
-    // if we are already in the end of the string
-    if (baseText.length == pos) {
-      editingController.text = begin;
+    final TextSelection selection = editingController.selection;
+    final String baseText = editingController.text;
+    int start;
+    int end;
+    if (selection.baseOffset < 0 || selection.extentOffset < 0) {
+      start = baseText.length;
+      end = baseText.length;
     } else {
-      // get the end of the string and update the text of the text field
-      String end = baseText.substring(pos, baseText.length);
-      editingController.text = begin + end;
+      final int baseOffset = selection.baseOffset.clamp(0, baseText.length);
+      final int extentOffset = selection.extentOffset.clamp(0, baseText.length);
+      start = baseOffset < extentOffset ? baseOffset : extentOffset;
+      end = baseOffset > extentOffset ? baseOffset : extentOffset;
     }
-    // if we don't do this, when we click on a toolbutton, the method
-    // onChanged() isn't called, so newValue isn't updated
-    newValue = editingController.text;
-    placeCursor(pos + str.length + diff);
+    final String newText = baseText.replaceRange(start, end, str);
+    editingController.text = newText;
+    final int cursorPos = (start + str.length + diff).clamp(0, newText.length);
+    placeCursor(cursorPos);
   }
 
   @override
@@ -423,9 +479,6 @@ class _CodeEditorState extends State<CodeEditor> {
 
     /// The content of the file where position corresponds to the list of file.
     final String? code = widget.model.getCodeWithIndex(position);
-
-    // if the user does not change the value in the text field
-    newValue = code;
 
     /// Creates the toolbar.
     Widget toolBar() {
@@ -446,14 +499,8 @@ class _CodeEditorState extends State<CodeEditor> {
           press: () => insertIntoTextField('""', diff: -1),
           icon: FontAwesomeIcons.quoteLeft,
         ),
-        ToolButton(
-          press: () => insertIntoTextField(":"),
-          symbol: ":",
-        ),
-        ToolButton(
-          press: () => insertIntoTextField(";"),
-          symbol: ";",
-        ),
+        ToolButton(press: () => insertIntoTextField(":"), symbol: ":"),
+        ToolButton(press: () => insertIntoTextField(";"), symbol: ";"),
         ToolButton(
           press: () => insertIntoTextField('()', diff: -1),
           symbol: "()",
@@ -493,9 +540,7 @@ class _CodeEditorState extends State<CodeEditor> {
         width: double.infinity,
         decoration: BoxDecoration(
           color: opt.editorColor,
-          border: Border(
-            bottom: BorderSide(color: opt.editorBorderColor),
-          ),
+          border: Border(bottom: BorderSide(color: opt.editorBorderColor)),
         ),
         child: ListView.builder(
           padding: EdgeInsets.only(left: 15, top: 8, bottom: 8),
@@ -534,9 +579,27 @@ class _CodeEditorState extends State<CodeEditor> {
       );
     }
 
-    // We place the cursor in the end of the text field.
-    if (widget.model.isEditing && widget.model.styleOptions.placeCursorAtTheEndOnEdit) {
-      placeCursorAtTheEnd();
+    if (widget.model.numberOfFiles == 0) {
+      return Column(
+        children: <Widget>[
+          widget.disableNavigationbar ? SizedBox.shrink() : buildNavbar(),
+          Container(
+            width: double.infinity,
+            height: opt.heightOfContainer,
+            color: opt.editorColor,
+            child: Center(
+              child: Text(
+                "No files",
+                style: TextStyle(
+                  color: opt.editorFilenameColor,
+                  fontFamily: opt.fontFamily,
+                  fontSize: opt.fontSize,
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
     }
 
     /// We toggle the editor and the text field.
@@ -565,21 +628,28 @@ class _CodeEditorState extends State<CodeEditor> {
                 ),
                 // The OK button
                 editButton("OK", () {
-                  // Here, the user completed a change in the code
+                  final int savePosition = widget.model.position;
+                  final FileEditor? file = widget.model.getFileWithIndex(
+                    savePosition,
+                  );
+                  if (file == null) {
+                    return;
+                  }
+                  final String language = file.language;
                   setState(() {
-                    recordBeforeAction(widget.model.getFileWithIndex(position)!);
+                    recordBeforeAction(savePosition);
 
-                    String newCode = newValue ?? "";
+                    String newCode = editingController.text;
                     if (widget.textModifier != null) {
-                      newCode = widget.textModifier!(widget.model.currentLanguage, newCode);
+                      newCode = widget.textModifier!(language, newCode);
                     }
-                    if (widget.formatters.contains(widget.model.currentLanguage)) {
-                      newCode = format(newCode, widget.model.currentLanguage);
+                    if (widget.formatters.contains(language)) {
+                      newCode = format(newCode, language);
                     }
-                    editingController.text = newCode; // without it editing twice the same file in a row would display the previous content
-                    widget.model.updateCodeOfIndex(position, newCode);
+                    editingController.text = newCode;
+                    widget.model.updateCodeOfIndex(savePosition, newCode);
                     widget.model.toggleEditing();
-                    widget.onSubmit?.call(widget.model.currentLanguage, newCode);
+                    widget.onSubmit?.call(language, newCode);
                   });
                 }),
               ],
@@ -616,6 +686,21 @@ class _CodeEditorState extends State<CodeEditor> {
                 editButton(opt.editButtonName, () {
                   setState(() {
                     widget.model.toggleEditing();
+                    if (widget.model.isEditing) {
+                      final int currentPosition = widget.model.position;
+                      final String currentCode =
+                          widget.model.getCodeWithIndex(currentPosition) ?? "";
+                      editingController.text = currentCode;
+                      lastSyncedPosition = currentPosition;
+                      lastSyncedCode = currentCode;
+                      if (opt.placeCursorAtTheEndOnEdit) {
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          if (mounted) {
+                            placeCursorAtTheEnd();
+                          }
+                        });
+                      }
+                    }
                   });
                 }),
               ],
