@@ -384,8 +384,15 @@ private fun saveToDownloads(context: Context, name: String, content: String): St
 
 fun writeExportFile(base: File, name: String, content: String): File {
     val target = exportTargetFile(base, name)
+    // 清理此前崩溃/断电遗留的导出临时文件，避免在导出目录堆积。
+    base.listFiles()
+        ?.filter { it.name.startsWith(".oasx-export-") && it.name.endsWith(".tmp") }
+        ?.forEach { runCatching { it.delete() } }
     // 原子替换：先写同目录临时文件并落盘，再 move 覆盖目标；
     // 崩溃/断电只会留下临时文件，不会把既有导出截断成半截。
+    // 符号链接语义：move 覆盖的是链接本身（目标为符号链接时链接
+    // 被替换为普通文件、链接目标不受影响），导出目录为应用私有
+    // 目录，此语义可接受。
     val temp = Files.createTempFile(base.toPath(), ".oasx-export-", ".tmp")
     try {
         java.io.FileOutputStream(temp.toFile()).use { output ->

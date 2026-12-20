@@ -16,7 +16,7 @@ def main():
     for token in [
         'if (schedBusy || !schedKnown) return',
         'schedScope.launch {',
-        'kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO)',
+        'kotlinx.coroutines.NonCancellable +',
         'kotlinx.coroutines.withTimeoutOrNull(10_000)',
         'while (wsState == schedBusyFrom)',
         'catch (e: kotlinx.coroutines.CancellationException) {\n                throw e',

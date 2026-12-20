@@ -151,7 +151,11 @@ fun TasksPage(backend: String) {
                         opBusy = true
                         scope.launch {
                             try {
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                // 写请求已发出后页面离开也不中断（NonCancellable）。
+                                kotlinx.coroutines.withContext(
+                                    kotlinx.coroutines.NonCancellable +
+                                        kotlinx.coroutines.Dispatchers.IO
+                                ) {
                                     Api.post("/${Api.pathSegment(script)}/start")
                                 }
                                 status = "已发送启动"
@@ -265,7 +269,11 @@ fun TasksPage(backend: String) {
                     opBusy = true
                     scope.launch {
                         try {
-                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            // 写请求已发出后页面离开也不中断（NonCancellable）。
+                            kotlinx.coroutines.withContext(
+                                kotlinx.coroutines.NonCancellable +
+                                    kotlinx.coroutines.Dispatchers.IO
+                            ) {
                                 Api.post("/${Api.pathSegment(script)}/stop")
                             }
                             status = "已发送停止"

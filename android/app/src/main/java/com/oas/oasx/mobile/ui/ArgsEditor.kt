@@ -160,7 +160,11 @@ fun ArgsEditor(script: String, task: String, onBack: () -> Unit) {
                             val path = "/${Api.pathSegment(script)}/${Api.pathSegment(task)}" +
                                 "/${Api.pathSegment(edit.group)}/${Api.pathSegment(edit.name)}/value" +
                                 "?types=${Api.queryValue(edit.type)}&value=${Api.queryValue(newValue)}"
-                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            // 写请求已发出后页面离开也不中断（NonCancellable）。
+                            kotlinx.coroutines.withContext(
+                                kotlinx.coroutines.NonCancellable +
+                                    kotlinx.coroutines.Dispatchers.IO
+                            ) {
                                 Api.put(path, "")
                             }
                             status = "已保存：${I18n.t(edit.title)}"

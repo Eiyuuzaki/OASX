@@ -52,6 +52,18 @@ object Prefs {
         prefs.edit().putStringSet(InsecureOriginsKey, origins).apply()
     }
 
+    /// 保存后端地址与该 origin 的明文许可：单次 edit 一次落盘，
+    /// 不出现「地址已存、许可未存」的中间态。
+    fun saveBackend(baseUrl: String, allowed: Boolean) {
+        val editor = prefs.edit().putString("backend", baseUrl)
+        originOf(baseUrl)?.let { origin ->
+            val origins = insecureOrigins().toMutableSet()
+            if (allowed) origins.add(origin) else origins.remove(origin)
+            editor.putStringSet(InsecureOriginsKey, origins)
+        }
+        editor.apply()
+    }
+
     /// init 之后可随时取用（MainActivity onCreate 先 init）。
     fun get(): SharedPreferences = prefs
 

@@ -99,7 +99,11 @@ fun HomePage(
             try {
                 val path = if (stopping) "/${Api.pathSegment(script)}/stop"
                     else "/${Api.pathSegment(script)}/start"
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                // 写请求已发出后页面离开也不中断（NonCancellable）。
+                kotlinx.coroutines.withContext(
+                    kotlinx.coroutines.NonCancellable +
+                        kotlinx.coroutines.Dispatchers.IO
+                ) {
                     Api.post(path)
                 }
                 // 等 WS 确认新状态，最多 10 秒兜底。

@@ -95,7 +95,11 @@ fun AssetsPage(backend: String) {
         collectMsg = "执行中…"
         scope.launch {
             try {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                // 写请求已发出后页面离开也不中断（NonCancellable）。
+                kotlinx.coroutines.withContext(
+                    kotlinx.coroutines.NonCancellable +
+                        kotlinx.coroutines.Dispatchers.IO
+                ) {
                     action(acc.config)
                 }
                 collectMsg = okMsg

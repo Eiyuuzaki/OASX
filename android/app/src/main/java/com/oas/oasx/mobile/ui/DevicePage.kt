@@ -154,16 +154,22 @@ fun DevicePage(onBack: () -> Unit) {
             val isCurrent = cur?.serial == ins.serial
             Card(
                 Modifier.fillMaxWidth().clickable(enabled = !switching) {
+                    if (switching) return@clickable
                     val cfg = config ?: return@clickable
+                    // busy 在 launch 前置位：enabled 检查与置位之间无双击窗口。
+                    switching = true
                     status = "切换中…"
                     scope.launch {
-                        switching = true
                         try {
                             val body = Api.json.encodeToString(
                                 SwitchBody.serializer(),
                                 SwitchBody(cfg, ins.serial),
                             )
-                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            // 写请求已发出后页面离开也不中断（NonCancellable）。
+                            kotlinx.coroutines.withContext(
+                                kotlinx.coroutines.NonCancellable +
+                                    kotlinx.coroutines.Dispatchers.IO
+                            ) {
                                 Api.putJsonOrThrow<DeviceCurrent>("/device/current", body)
                             }
                             status = "已切换到 ${ins.serial}（下次启动脚本生效）"

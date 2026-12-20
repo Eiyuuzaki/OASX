@@ -189,11 +189,17 @@ fun NotifyPage(onBack: () -> Unit) {
                             cycleHours = cycleHours.toIntOrNull() ?: 6,
                         ),
                     )
+                    // busy 在 launch 前置位：enabled 检查与置位之间无双击窗口。
+                    if (busy) return@Button
+                    busy = true
                     status = "保存中…"
                     scope.launch {
-                        busy = true
                         try {
-                            val resp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            // 写请求已发出后页面离开也不中断（NonCancellable）。
+                            val resp = kotlinx.coroutines.withContext(
+                                kotlinx.coroutines.NonCancellable +
+                                    kotlinx.coroutines.Dispatchers.IO
+                            ) {
                                 Api.putJsonOrThrow<NotifyApi.SimpleResp>("/notify/config", body)
                             }
                             status = if (resp.success) "已保存" else (resp.error ?: "保存失败")
@@ -212,9 +218,10 @@ fun NotifyPage(onBack: () -> Unit) {
 
             OutlinedButton(
                 onClick = {
+                    if (busy) return@OutlinedButton
+                    busy = true
                     status = "发送中…"
                     scope.launch {
-                        busy = true
                         try {
                             val resp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                                 Api.postJsonOrThrow<NotifyTestResp>("/notify/test")
