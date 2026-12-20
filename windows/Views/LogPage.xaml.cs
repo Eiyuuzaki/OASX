@@ -70,9 +70,9 @@ public partial class LogPage : UserControl
     /// <summary>全量行缓存（筛选切换时重建 _lines，不丢数据）。</summary>
     private readonly List<LogRow> _allRows = [];
     private int _historyGen;
-    /// <summary>当前流连接代次（OasLogStream.Start 的 onStarted 回调写入）；
-    /// 旧连接迟到事件按此过滤，卸载时置 0 全丢。UI 线程写、SSE
-    /// 线程池读，全部读写须走 Volatile。</summary>
+    /// <summary>当前流连接代次；onStarted 经 WriteStreamConnectionId 单调递增写入，
+    /// 重置时显式写 0。旧连接迟到事件按此过滤，卸载时置 0 全丢。
+    /// UI 线程写、SSE 线程池读，读走 Volatile。</summary>
     private long _streamConnectionId;
     private Action<long, string[]>? _linesHandler;
     private Action<long, string>? _statusHandler;
@@ -196,6 +196,20 @@ public partial class LogPage : UserControl
         StartStreamForSelection();
     }
 
+    /// <summary>单调递增写入流连接代次，避免迟到的旧代次回调覆盖新代次。</summary>
+    private void WriteStreamConnectionId(long id)
+    {
+        // onStarted 回调与重置写 0 均在 UI 线程，但 SSE 线程池只读；
+        // 单调写防快速切换脚本时旧 Start 的迟到回调把新代次覆盖回旧值。
+        // 重置写 0 走 Volatile.Write，不经此法；0 是显式失效，不是代次回退。
+        while (true)
+        {
+            var current = Volatile.Read(ref _streamConnectionId);
+            if (id <= current) return;
+            if (Interlocked.CompareExchange(ref _streamConnectionId, id, current) == current) return;
+        }
+    }
+
     /// <summary>按当前选中脚本（重）启动日志流：停旧流、清列表、
     /// 拉历史、订阅增量。SelectionChanged 与缓存页重 Loaded 共用。</summary>
     private async void StartStreamForSelection()
@@ -240,9 +254,9 @@ public partial class LogPage : UserControl
             if (connectionId == Volatile.Read(ref _streamConnectionId)) OnLinesReceived(lines, gen);
         };
         _stream.LinesReceived += _linesHandler;
-        // 代次经 onStarted 在后台任务启动前同步写入：首批事件
-        // 派发时字段已就绪，不再被旧值 0 误丢。
-        _stream.Start(script, id => Volatile.Write(ref _streamConnectionId, id));
+        // 代次经 onStarted 在后台任务启动前同步单调写入：首批事件
+        // 派发时字段已就绪，且旧代次回调不会覆盖新代次。
+        _stream.Start(script, WriteStreamConnectionId);
         await RefreshStateAsync(script, gen);
         if (gen == _historyGen) ScrollToEnd();
     }

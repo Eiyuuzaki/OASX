@@ -106,36 +106,102 @@ internal static class RedirectTests
         Check(message.Contains(status.ToString()) && !second.Pending, $"{route} SSE {status} 拒绝跳转且第二端口无连接");
     }
 
-    /// <summary>代次竞态回归（MF2）：Start 的 onStarted 须在返回前同步
-    /// 确定代次，订阅方字段在首批事件派发前已就绪——旧写法
-    /// `_field = stream.Start(...)` 会被 Task.Run 抢先派发而误丢首批。</summary>
+    /// <summary>代次竞态回归（MF2）：确定性验证 onStarted 在后台任务启动前
+    /// 就绪代次字段、旧写法存在字段未就绪窗口、首批日志不误丢，
+    /// 以及 onStarted 抛异常时回滚且后续 Start 可用。
+    /// seam 为 internal 字段且无 InternalsVisibleTo，沿 FollowerTests
+    /// 先例以反射赋值。</summary>
     private static async Task LogStreamGenerationAssignedBeforeFirstEvent(LoopbackServer server)
     {
         Select(server);
         SaveToken(server, Token);
-        await using var logs = new OasLogStream();
-        long field = 0;
-        var syncFired = false;
-        var dropped = 0;
-        var received = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-        logs.LinesReceived += (id, lines) =>
+        var seam = typeof(OasLogStream).GetField(
+            "BeforeBackgroundStartForTest",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+        Check(seam is not null, "未找到 OasLogStream 代次就绪测试接缝");
+
+        // ① 新写法：在 seam 中确定性验证 onStarted 已先写入代次字段。
+        await using (var logs = new OasLogStream())
         {
-            if (System.Threading.Volatile.Read(ref field) == id) received.TrySetResult(lines);
-            else System.Threading.Interlocked.Increment(ref dropped);
-        };
-        var gen = logs.Start("oas1", id =>
+            long field = 0;
+            long seamField = -1;
+            long seamGeneration = 0;
+            var seamFired = false;
+            var dropped = 0;
+            var received = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            logs.LinesReceived += (id, lines) =>
+            {
+                if (System.Threading.Volatile.Read(ref field) == id) received.TrySetResult(lines);
+                else System.Threading.Interlocked.Increment(ref dropped);
+            };
+            seam!.SetValue(logs, (Action<long>)(generation =>
+            {
+                seamField = System.Threading.Volatile.Read(ref field);
+                seamGeneration = generation;
+                seamFired = true;
+            }));
+
+            var gen = logs.Start("oas1", id => System.Threading.Volatile.Write(ref field, id));
+            seam!.SetValue(logs, null);
+            Check(seamFired && seamGeneration == gen && seamField == gen,
+                "onStarted 在后台任务启动前就绪代次字段（确定性）");
+
+            using var request = await server.NextAsync();
+            Check(request.Line.StartsWith("GET /logs/oas1/stream"), "日志流请求已发出");
+            request.Json("event: lines\ndata: {\"lines\":[\"首批日志\"]}\n\n");
+            var lines = await received.Task.WaitAsync(Limit);
+            Check(lines.SequenceEqual(["首批日志"]) && System.Threading.Volatile.Read(ref dropped) == 0,
+                "Start 后立即派发的首批日志不被代次门误丢");
+            logs.Stop();
+        }
+
+        // ② 旧写法：Start 返回前字段仍为旧值，确定性证明存在误丢窗口。
+        await using (var logs = new OasLogStream())
         {
-            System.Threading.Volatile.Write(ref field, id);
-            syncFired = true;
-        });
-        Check(syncFired && System.Threading.Volatile.Read(ref field) == gen,
-            "onStarted 在 Start 返回前同步确定代次（事件派发前字段已就绪）");
-        using var request = await server.NextAsync();
-        Check(request.Line.StartsWith("GET /logs/oas1/stream"), "日志流请求已发出");
-        request.Json("event: lines\ndata: {\"lines\":[\"首批日志\"]}\n\n");
-        var lines = await received.Task.WaitAsync(Limit);
-        Check(lines.SequenceEqual(["首批日志"]) && System.Threading.Volatile.Read(ref dropped) == 0,
-            "Start 后立即派发的首批日志不被代次门误丢");
+            long field = 0;
+            long seamField = -1;
+            long seamGeneration = 0;
+            var seamFired = false;
+            seam!.SetValue(logs, (Action<long>)(generation =>
+            {
+                seamField = System.Threading.Volatile.Read(ref field);
+                seamGeneration = generation;
+                seamFired = true;
+            }));
+
+            var gen2 = logs.Start("oas1");
+            seam!.SetValue(logs, null);
+            System.Threading.Volatile.Write(ref field, gen2);
+            Check(seamFired && seamField == 0 && seamGeneration == gen2 && gen2 != 0,
+                "旧写法在后台任务启动前字段仍为旧值（确定性）");
+
+            using var request = await server.NextAsync();
+            Check(request.Line.StartsWith("GET /logs/oas1/stream"), "旧写法回归流请求已发出");
+            logs.Stop();
+        }
+
+        // ③ onStarted 抛异常时回滚；随后正常 Start 仍可用。
+        await using (var logs = new OasLogStream())
+        {
+            var threw = false;
+            try
+            {
+                logs.Start("oas1", _ => throw new InvalidOperationException("模拟 onStarted 失败"));
+            }
+            catch (InvalidOperationException)
+            {
+                threw = true;
+            }
+            Check(threw, "onStarted 异常向调用方重新抛出");
+            Check(!logs.IsRunning, "onStarted 异常后流已回滚且未运行");
+
+            logs.Start("oas1");
+            Check(logs.IsRunning, "onStarted 异常后可再次正常启动");
+            using var request = await server.NextAsync();
+            Check(request.Line.StartsWith("GET /logs/oas1/stream"), "异常回滚后正常流请求已发出");
+            logs.Stop();
+            Check(!logs.IsRunning, "停止正常流后状态为未运行");
+        }
     }
 
     private static async Task WebSocketRedirect(LoopbackServer first, LoopbackServer second, int status)

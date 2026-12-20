@@ -23,6 +23,10 @@ public sealed class OasLogStream : IAsyncDisposable
     private readonly object _lifecycleGate = new();
     private CancellationTokenSource? _cts;
     private long _generation;
+    /// <summary>测试 seam：onStarted 成功后、Task.Run 前同步调用，传入本次代次，
+    /// 供回归测试确定性证明代次字段就绪时序；生产路径恒为 null。
+    /// 仅测试赋值，用完须置 null 防串扰。</summary>
+    internal Action<long>? BeforeBackgroundStartForTest;
 
     /// <summary>收到一批日志行（增量）。参数：连接代次、日志行。</summary>
     public event Action<long, string[]>? LinesReceived;
@@ -36,7 +40,10 @@ public sealed class OasLogStream : IAsyncDisposable
     /// 代次在锁内确定后、后台任务启动前，于调用方线程同步调用
     /// onStarted：订阅方在回调中就绪代次字段，任何事件派发前
     /// 字段已设置，不丢首批事件。返回本次连接代次，订阅方据此
-    /// 过滤旧连接迟到事件。</summary>
+    /// 过滤旧连接迟到事件。
+    /// Start/Stop 由 UI 线程调用，以与订阅方代次字段的写入线程一致；
+    /// onStarted 不得重入 Start/Stop，以免与回滚判定产生竞态。
+    /// onStarted 抛出异常时 Start 回滚并重新抛出，流保持未运行。</summary>
     public long Start(string script, Action<long>? onStarted = null)
     {
         Stop();
@@ -51,7 +58,28 @@ public sealed class OasLogStream : IAsyncDisposable
         }
         // 锁外同步回调：后台任务尚未启动，无事件可派发；
         // 回调只应就绪订阅方字段，不得重入 Start/Stop。
-        onStarted?.Invoke(generation);
+        // seam 同样在后台任务启动前同步执行；任一回调抛出异常均回滚，
+        // 避免留下 IsRunning=true 但没有后台任务的僵尸流。
+        try
+        {
+            onStarted?.Invoke(generation);
+            BeforeBackgroundStartForTest?.Invoke(generation);
+        }
+        catch
+        {
+            lock (_lifecycleGate)
+            {
+                if (_generation == generation)
+                {
+                    _cts = null;
+                    IsRunning = false;
+                }
+            }
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+            cts.Dispose();
+            throw;
+        }
         _ = Task.Run(async () =>
         {
             try
