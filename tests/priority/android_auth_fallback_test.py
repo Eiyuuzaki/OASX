@@ -1,5 +1,6 @@
 """源级核验：Android 凭据解密失败时删除坏凭据并降级为未配对，不向请求链抛异常；
 SF-4 规范化小写化后的旧键迁移：新键未命中回退旧键、迁移删旧键、清除不复活；
+migrated 置位后旧键回退永久关闭（MF-1：clear→重配对→新键损坏不复活其他拼写旧键）；
 修复态守卫按后端路径精确豁免 pair/revoke 恢复路径，守卫拒绝走
 RepairGuardException 类型判定。"""
 import pathlib
@@ -29,13 +30,25 @@ def main():
     assert body.index('try {') < body.index('AuthCrypto.decrypt(')
 
     # 旧键迁移：旧 AAD 解密、新 AAD 重加密、删旧键；迁移写失败不抛错。
+    # migrated 标记与迁移写同一 commit 落盘（MF-1）。
     for token in [
         'AuthCrypto.decrypt(masterKey(), oldEncoded, legacyCanonical)',
         'AuthCrypto.encrypt(masterKey(), plaintext, canonical)',
-        'putString(newKey, reEncrypted).remove(oldKey).commit()',
+        'putString(newKey, reEncrypted)',
+        '.putBoolean(migratedMarker, true).remove(oldKey).commit()',
         'prefs.edit().remove(oldKey).apply()',
     ]:
         assert token in body, token
+    # migrated 门控：置位后旧键回退永久关闭，新键损坏/缺失也不回退。
+    for token in [
+        'auth.migrated.token.',
+        'auth.migrated.rotation.',
+        'auth.migrated.repair.',
+        'private fun migratedKey(prefix: String, canonical: String)',
+    ]:
+        assert token in store, token
+    assert 'if (prefs.contains(migratedMarker))' in body
+    assert 'putBoolean(migratedKey(RepairPrefix, canonical), true)' in store
     # 清除/重写路径新旧键全删，旧键不得复活已撤销凭据。
     clear_start = store.index('fun clearToken(baseUrl: String)')
     clear_body = store[clear_start:store.index('private fun repairKey', clear_start)]
@@ -48,6 +61,13 @@ def main():
     save_start = store.index('fun saveToken(baseUrl: String')
     save_body = store[save_start:store.index('fun needsRepair', save_start)]
     assert 'remove(legacyTokenKey(baseUrl))' in save_body
+    # 配对成功三槽位 migrated 全置位，旧键回退永久关闭。
+    for token in [
+        'putBoolean(migratedKey(TokenPrefix, canonical), true)',
+        'putBoolean(migratedKey(PendingPrefix, canonical), true)',
+        'putBoolean(migratedKey(RepairPrefix, canonical), true)',
+    ]:
+        assert token in save_body, token
 
     # 修复态守卫按后端路径精确豁免 pair/revoke 恢复路径，守卫拒绝走 RepairGuardException 类型判定。
     assert 'fun isAuthRecoveryPath(encodedPath: String, basePath: String): Boolean' in api
@@ -60,7 +80,7 @@ def main():
     assert 'catch (e: Api.RepairGuardException)' in settings
     assert 'if (!AuthStore.needsRepair(base)) throw e' not in settings
 
-    print('PASS: undecryptable token removed/unpaired; legacy-key migration with old-key deletion; repair guard exact-exempts pair/revoke with typed rejection')
+    print('PASS: undecryptable token removed/unpaired; legacy-key migration with old-key deletion; migrated marker permanently closes legacy fallback; repair guard exact-exempts pair/revoke with typed rejection')
 
 
 if __name__ == "__main__":

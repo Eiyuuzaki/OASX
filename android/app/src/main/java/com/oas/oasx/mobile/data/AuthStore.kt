@@ -18,6 +18,14 @@ object AuthStore {
     private const val TokenTombstonePrefix = "auth.tombstone.token."
     private const val PendingTombstonePrefix = "auth.tombstone.rotation."
     private const val RepairTombstonePrefix = "auth.tombstone.repair."
+    private const val TokenMigratedPrefix = "auth.migrated.token."
+    private const val PendingMigratedPrefix = "auth.migrated.rotation."
+    private const val RepairMigratedPrefix = "auth.migrated.repair."
+
+    // tombstone 是已清除态守卫：阻止旧键回退，下次写入时移除。
+    // migrated 表示新格式已确认在用：该槽位及 canonical 的旧键回退永久关闭。
+    // migrated 不随 clearToken/clearPending 移除，因此 clear→重配对→新键损坏，
+    // 也不能复活其他拼写的旧密文。
     private val lock = Any()
 
     /// 测试注入点：JVM 单元测试无 Android Context，经此注入假
@@ -51,27 +59,40 @@ object AuthStore {
     }
 
     /// 加密槽位读取（含旧键迁移）：先读新键；新键未命中且旧键
-    /// 不同时回退旧键——旧密文以旧规范化串为 AAD 解密，成功后以
-    /// 新 AAD 重加密写入新键并删除旧键（删除而非保留：留着旧键
-    /// 会在新键被清除后复活已撤销的凭据）。迁移写失败不抛错、
-    /// 旧键保留，下次读取重试；旧密文解密失败按坏凭据删除。
+    /// 不同时，仅在 migrated 未置位且未命中 tombstone 时回退旧键
+    /// ——旧密文以旧规范化串为 AAD 解密，成功后以新 AAD 重加密写入
+    /// 新键并删除旧键（删除而非保留：留着旧键会在新键被清除后
+    /// 复活已撤销的凭据）。新键首次成功读取或写入后置 migrated，
+    /// 永久关闭该 canonical 的旧键回退。迁移写失败不抛错、旧键
+    /// 保留，下次读取重试；旧密文解密失败按坏凭据删除。
     private fun readEncrypted(baseUrl: String, prefix: String): String? {
         val canonical = canonicalBase(baseUrl)
         val prefs = prefs()
         val newKey = prefix + sha256(canonical)
+        val migratedMarker = migratedKey(prefix, canonical)
         prefs.getString(newKey, null)?.let { encoded ->
             try {
-                return AuthCrypto.decrypt(masterKey(), encoded, canonical)
+                val plaintext = AuthCrypto.decrypt(masterKey(), encoded, canonical)
+                if (!prefs.contains(migratedMarker)) {
+                    prefs.edit().putBoolean(migratedMarker, true).apply()
+                }
+                return plaintext
             } catch (e: java.security.GeneralSecurityException) {
                 prefs.edit().remove(newKey).apply()
-                // 新键损坏时继续检查 tombstone 并回退旧键，本次读取内完成迁移。
+                // 新键损坏后仍须检查 migrated 与 tombstone，决定是否允许回退旧键。
             } catch (e: java.security.ProviderException) {
                 prefs.edit().remove(newKey).apply()
-                // 新键损坏时继续检查 tombstone 并回退旧键，本次读取内完成迁移。
+                // 新键损坏后仍须检查 migrated 与 tombstone，决定是否允许回退旧键。
             }
         }
         val legacyCanonical = legacyCanonicalBase(baseUrl)
         val oldKey = prefix + sha256(legacyCanonical)
+        // migrated 置位后旧键回退永久关闭：新键损坏或缺失也不回退，
+        // 顺带清扫本拼写旧键，防其他拼写遗留密文复活。
+        if (prefs.contains(migratedMarker)) {
+            if (oldKey != newKey) prefs.edit().remove(oldKey).apply()
+            return null
+        }
         // 清除后写入的 tombstone 阻止其他旧拼写遗留键复活；重新配对或写入会清除标记。
         if (prefs.contains(tombstoneKey(prefix, canonical))) {
             if (oldKey != newKey) prefs.edit().remove(oldKey).apply()
@@ -90,7 +111,8 @@ object AuthStore {
         }
         try {
             val reEncrypted = AuthCrypto.encrypt(masterKey(), plaintext, canonical)
-            prefs.edit().putString(newKey, reEncrypted).remove(oldKey).commit()
+            prefs.edit().putString(newKey, reEncrypted)
+                .putBoolean(migratedMarker, true).remove(oldKey).commit()
         } catch (e: java.security.GeneralSecurityException) {
             // 重加密失败保留旧键与明文返回，下次读取再试迁移。
         } catch (e: java.security.ProviderException) {
@@ -106,14 +128,21 @@ object AuthStore {
         // 重新配对成功即解除「需重新配对」终态标志，并清掉旧候选，
         // 避免孤儿 pending 被后续轮换误恢复；旧键一并删除防复活。
         // 重新写入同时清除 tombstone，避免新凭据被旧的清除标记遮蔽。
+        // 配对成功断言三槽位进入新格式体制（token 写入、pending 与 repair 清除），
+        // 旧键回退永久关闭。删除先于写入：规范化前后同键（小写/IP 地址）时
+        // put 须后于 remove，否则同编辑器内后发的 remove 会删掉刚写的 token。
         check(
-            prefs().edit().putString(tokenKey(canonical), encoded)
+            prefs().edit()
                 .remove(repairKey(canonical)).remove(pendingKey(canonical))
                 .remove(legacyTokenKey(baseUrl)).remove(legacyPendingKey(baseUrl))
                 .remove(legacyRepairKey(baseUrl))
                 .remove(tombstoneKey(TokenPrefix, canonical))
                 .remove(tombstoneKey(PendingPrefix, canonical))
-                .remove(tombstoneKey(RepairPrefix, canonical)).commit()
+                .remove(tombstoneKey(RepairPrefix, canonical))
+                .putString(tokenKey(canonical), encoded)
+                .putBoolean(migratedKey(TokenPrefix, canonical), true)
+                .putBoolean(migratedKey(PendingPrefix, canonical), true)
+                .putBoolean(migratedKey(RepairPrefix, canonical), true).commit()
         ) { "配对凭据保存失败" }
     }
 
@@ -121,27 +150,39 @@ object AuthStore {
     /// 配对，避免拿着已损坏的身份反复重试轮换。
     fun needsRepair(baseUrl: String): Boolean = synchronized(lock) {
         val prefs = prefs()
+        val canonical = canonicalBase(baseUrl)
         val newKey = repairKey(baseUrl)
         if (prefs.contains(newKey)) return@synchronized prefs.getBoolean(newKey, false)
+        val oldKey = legacyRepairKey(baseUrl)
+        // migrated 置位后旧 repair 键永不再读：新键缺失也直接判 false，
+        // 顺带清扫本拼写旧键。
+        if (prefs.contains(migratedKey(RepairPrefix, canonical))) {
+            if (oldKey != newKey) prefs.edit().remove(oldKey).apply()
+            return@synchronized false
+        }
         // 旧键迁移：新键不存在而旧键存在时搬运并删旧键（防旧值
         // 在后续写入/清除后重新生效）；迁移写失败仍返回旧值。
-        val oldKey = legacyRepairKey(baseUrl)
-        if (prefs.contains(tombstoneKey(RepairPrefix, canonicalBase(baseUrl)))) {
+        if (prefs.contains(tombstoneKey(RepairPrefix, canonical))) {
             if (oldKey != newKey) prefs.edit().remove(oldKey).apply()
             return@synchronized false
         }
         if (oldKey == newKey || !prefs.contains(oldKey)) return@synchronized false
         val value = prefs.getBoolean(oldKey, false)
-        prefs.edit().putBoolean(newKey, value).remove(oldKey).commit()
+        prefs.edit().putBoolean(newKey, value)
+            .putBoolean(migratedKey(RepairPrefix, canonical), true)
+            .remove(oldKey).commit()
         value
     }
 
     fun setNeedsRepair(baseUrl: String, value: Boolean) = synchronized(lock) {
         val canonical = canonicalBase(baseUrl)
+        // 删除先于写入：规范化前后同键时 put 须后于 remove，防自删（见 saveToken）。
         check(
-            prefs().edit().putBoolean(repairKey(canonical), value)
+            prefs().edit()
                 .remove(legacyRepairKey(baseUrl))
-                .remove(tombstoneKey(RepairPrefix, canonical)).commit()
+                .remove(tombstoneKey(RepairPrefix, canonical))
+                .putBoolean(repairKey(canonical), value)
+                .putBoolean(migratedKey(RepairPrefix, canonical), true).commit()
         ) {
             "重新配对标志保存失败"
         }
@@ -156,10 +197,13 @@ object AuthStore {
         require(token.isNotBlank()) { "pending token must not be blank" }
         val canonical = canonicalBase(baseUrl)
         val encoded = AuthCrypto.encrypt(masterKey(), token, canonical)
+        // 删除先于写入：规范化前后同键时 put 须后于 remove，防自删（见 saveToken）。
         check(
-            prefs().edit().putString(pendingKey(canonical), encoded)
+            prefs().edit()
                 .remove(legacyPendingKey(baseUrl))
-                .remove(tombstoneKey(PendingPrefix, canonical)).commit()
+                .remove(tombstoneKey(PendingPrefix, canonical))
+                .putString(pendingKey(canonical), encoded)
+                .putBoolean(migratedKey(PendingPrefix, canonical), true).commit()
         ) { "候选凭据保存失败" }
     }
 
@@ -175,11 +219,15 @@ object AuthStore {
         val prefs = prefs()
         val pending = pendingKey(canonical)
         val encoded = checkNotNull(prefs.getString(pending, null))
+        // 删除先于写入：规范化前后同键时 put 须后于 remove，防自删（见 saveToken）。
         check(
-            prefs.edit().putString(tokenKey(canonical), encoded).remove(pending)
+            prefs.edit().remove(pending)
                 .remove(legacyTokenKey(baseUrl)).remove(legacyPendingKey(baseUrl))
                 .remove(tombstoneKey(TokenPrefix, canonical))
-                .remove(tombstoneKey(PendingPrefix, canonical)).commit()
+                .remove(tombstoneKey(PendingPrefix, canonical))
+                .putString(tokenKey(canonical), encoded)
+                .putBoolean(migratedKey(TokenPrefix, canonical), true)
+                .putBoolean(migratedKey(PendingPrefix, canonical), true).commit()
         ) {
             "轮换凭据保存失败"
         }
@@ -187,6 +235,7 @@ object AuthStore {
 
     fun clearPending(baseUrl: String) = synchronized(lock) {
         val canonical = canonicalBase(baseUrl)
+        // migrated 跨清除保留，防止后续新键损坏时回退读取旧键。
         check(
             prefs().edit().putBoolean(tombstoneKey(PendingPrefix, canonical), true)
                 .remove(pendingKey(canonical))
@@ -198,6 +247,7 @@ object AuthStore {
         val canonical = canonicalBase(baseUrl)
         // 新旧键全删：只删新键时旧键回退读取会复活已撤销凭据。
         // tombstone 使其他旧拼写遗留键也不能复活；重新配对/写入会清除标记。
+        // migrated 跨清除保留，防止 clear→重配对后新键损坏时旧密文复活。
         check(
             prefs().edit()
                 .putBoolean(tombstoneKey(TokenPrefix, canonical), true)
@@ -217,6 +267,14 @@ object AuthStore {
             TokenPrefix -> TokenTombstonePrefix + sha256(canonical)
             PendingPrefix -> PendingTombstonePrefix + sha256(canonical)
             RepairPrefix -> RepairTombstonePrefix + sha256(canonical)
+            else -> throw IllegalArgumentException("未知凭据前缀")
+        }
+
+    private fun migratedKey(prefix: String, canonical: String): String =
+        when (prefix) {
+            TokenPrefix -> TokenMigratedPrefix + sha256(canonical)
+            PendingPrefix -> PendingMigratedPrefix + sha256(canonical)
+            RepairPrefix -> RepairMigratedPrefix + sha256(canonical)
             else -> throw IllegalArgumentException("未知凭据前缀")
         }
 
@@ -242,7 +300,8 @@ object AuthStore {
     private fun tokenKey(baseUrl: String): String = TokenPrefix + sha256(canonicalBase(baseUrl))
 
     /// 旧版规范化（scheme/host 小写化之前）：旧槽位键与旧密文 AAD
-    /// 都以此串派生，迁移读取时回退使用；新写入一律走 canonicalBase。
+    /// 都以此串派生，仅迁移回退读取（migrated 置位前）可调用；
+    /// migrated 置位后旧键永不再读。新写入一律走 canonicalBase。
     /// internal 可见性仅供迁移与 canonical 对照测试，生产新写入不得调用。
     internal fun legacyCanonicalBase(baseUrl: String): String =
         baseUrl.trim().trimEnd('/')

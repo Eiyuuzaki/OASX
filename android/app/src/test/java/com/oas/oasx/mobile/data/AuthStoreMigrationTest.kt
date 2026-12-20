@@ -188,6 +188,65 @@ class AuthStoreMigrationTest {
         assertNull(AuthStore.pendingToken(baseUrl))
     }
 
+    // 验证清除后重写的损坏新键不会让其他拼写的旧凭据复活。
+    @Test
+    fun clearThenRepairThenDamagedNewKeyDoesNotResurrectOtherSpellingLegacy() {
+        val upper = "HTTP://MyHost:1"
+        val lower = "http://MyHost:1"
+        val upperKey = legacyKey("auth.token.", upper)
+        val lowerKey = legacyKey("auth.token.", lower)
+        fake.edit()
+            .putString(upperKey, AuthCrypto.encrypt(key, "upper-token", legacyCanonical(upper)))
+            .putString(lowerKey, AuthCrypto.encrypt(key, "lower-token", legacyCanonical(lower)))
+            .commit()
+
+        AuthStore.clearToken(lower)
+        AuthStore.saveToken(lower, "new-token")
+        fake.edit()
+            .putString(newKey("auth.token.", lower), "not-valid-base64%%%")
+            .commit()
+
+        assertNull(AuthStore.tokenFor(upper))
+        assertFalse(fake.contains(upperKey))
+    }
+
+    // 验证已迁移标记阻止旧 repair 标记复活。
+    @Test
+    fun repairMigratedMarkerBlocksLegacyRepairFlag() {
+        val lower = "http://MyHost:1"
+        val upper = "HTTP://MyHost:1"
+        val upperKey = legacyKey("auth.repair.", upper)
+
+        AuthStore.setNeedsRepair(lower, false)
+        fake.edit().remove(newKey("auth.repair.", lower)).commit()
+        fake.edit().putBoolean(upperKey, true).commit()
+
+        assertFalse(AuthStore.needsRepair(upper))
+        assertFalse(fake.contains(upperKey))
+    }
+
+    // 规范化前后键名相同时，写入不应被清理旧键时误删。
+    @Test
+    fun lowercaseWritePathsPersistWithoutSelfDelete() {
+        val baseUrl = "http://192.168.1.5:22288"
+
+        AuthStore.saveToken(baseUrl, "tok")
+        assertEquals("tok", AuthStore.tokenFor(baseUrl))
+
+        AuthStore.stagePending(baseUrl, "cand")
+        assertEquals("cand", AuthStore.pendingToken(baseUrl))
+
+        AuthStore.commitPending(baseUrl, "cand")
+        assertEquals("cand", AuthStore.tokenFor(baseUrl))
+        assertNull(AuthStore.pendingToken(baseUrl))
+
+        AuthStore.setNeedsRepair(baseUrl, true)
+        assertTrue(AuthStore.needsRepair(baseUrl))
+
+        AuthStore.setNeedsRepair(baseUrl, false)
+        assertFalse(AuthStore.needsRepair(baseUrl))
+    }
+
     private fun legacyCanonical(baseUrl: String): String =
         baseUrl.trim().trimEnd('/')
 
