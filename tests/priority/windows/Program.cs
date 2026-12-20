@@ -69,24 +69,32 @@ internal static class Program
         });
         app.Startup += async (_, _) =>
         {
+            // 组间重置全局账号上下文：防上一组的 Current/账号列表
+            // 泄漏到下一组（测试隔离）。
+            async Task RunIsolated(Func<Task> run)
+            {
+                GlobalAccountContext.Instance.ResetForAuthChange();
+                await run();
+            }
+
             try
             {
-                await AccountTests.Run();
-                await AccountNullSafetyTests.Run();
-                await ResourceTests.Run();
-                await FollowerTests.Run();
-                await MergeStatsTests.Run();
-                await DashboardFollowTests.Run();
-                await NetworkTests.Run();
-                await AuthTests.Run();
-                await RotationRecoveryTests.Run();
-                await RedirectTests.Run();
-                await ErrorImageTests.Run();
-                await ErrorCleanupTests.Run();
-                await WeeklyCrossWeekTests.Run();
-                await ErrorRaceTests.Run();
-                await UpdateCheckerTests.Run();
-                await SecurityAndLifecycleTests.Run();
+                await RunIsolated(AccountTests.Run);
+                await RunIsolated(AccountNullSafetyTests.Run);
+                await RunIsolated(ResourceTests.Run);
+                await RunIsolated(FollowerTests.Run);
+                await RunIsolated(MergeStatsTests.Run);
+                await RunIsolated(DashboardFollowTests.Run);
+                await RunIsolated(NetworkTests.Run);
+                await RunIsolated(AuthTests.Run);
+                await RunIsolated(RotationRecoveryTests.Run);
+                await RunIsolated(RedirectTests.Run);
+                await RunIsolated(ErrorImageTests.Run);
+                await RunIsolated(ErrorCleanupTests.Run);
+                await RunIsolated(WeeklyCrossWeekTests.Run);
+                await RunIsolated(ErrorRaceTests.Run);
+                await RunIsolated(UpdateCheckerTests.Run);
+                await RunIsolated(SecurityAndLifecycleTests.Run);
                 Console.WriteLine($"通过 {_checks} 个断言，证据目录：{Output}");
             }
             catch (Exception ex)

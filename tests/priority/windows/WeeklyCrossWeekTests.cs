@@ -10,7 +10,10 @@ namespace PriorityRegression;
 /// 跨周保存不把旧周完成项写进新周；语句顺序与守卫存在性用源级断言补齐。</summary>
 internal static class WeeklyCrossWeekTests
 {
-    private const string WeeklyKey = "weeklyChecklist";
+    // 存储键从 ActivityPage 私有常量反射读取，不再硬编码副本
+    // （生产改键名时测试自动跟随，不会静默测错键）。
+    private static readonly string WeeklyKey =
+        (string)Field(typeof(ActivityPage), "WeeklyKey", true).GetValue(null)!;
 
     internal static Task Run()
     {
@@ -150,8 +153,28 @@ internal static class WeeklyCrossWeekTests
             GlobalAccountContext.Instance.SetCurrent(accountA);
             Call(scoped, "LoadWeekly");
             Check(scopedIds.Contains(7), "切回账号 A 后手动标记仍在");
-            OasSettings.Set("weeklyChecklist:cfg-a|rk-a", "");
-            OasSettings.Set("weeklyChecklist:cfg-b|rk-b", "");
+
+            // S4：账号刚切换、清单未重载时勾选旧清单条目——
+            // EnsureWeeklyCurrent 须因 scope 变化先重载到 B 并丢弃
+            // 本次修改，A 的勾选不得写进 B 的作用域键。Id 7 在 A
+            // 清单为未勾选（手动取消），置 true 必触发 DoneChanged。
+            // SetCurrent 可能经 OnContextChanged 同步重载，故显式把
+            // _weeklyScope 拨回 A 作用域模拟「重载未发生」的竞态。
+            GlobalAccountContext.Instance.SetCurrent(accountB);
+            Field(typeof(ActivityPage), "_weeklyScope")
+                .SetValue(scoped, $"{WeeklyKey}:cfg-a|rk-a");
+            var staleItems = (List<WeeklyItemVm>)Field(typeof(ActivityPage), "_weekly")
+                .GetValue(scoped)!;
+            staleItems.Single(x => x.Id == 7).Done = true;
+            var reloadedB = (List<WeeklyItemVm>)Field(typeof(ActivityPage), "_weekly")
+                .GetValue(scoped)!;
+            Check(!reloadedB.Single(x => x.Id == 7).Done,
+                "scope 变化后清单重载到 B，旧勾选被丢弃");
+            var bRaw = OasSettings.Get($"{WeeklyKey}:cfg-b|rk-b", "");
+            Check(bRaw.Length == 0 || !bRaw.Contains("\"done\":[7]"),
+                "账号 A 的勾选不写进账号 B 作用域键");
+            OasSettings.Set($"{WeeklyKey}:cfg-a|rk-a", "");
+            OasSettings.Set($"{WeeklyKey}:cfg-b|rk-b", "");
 
             // 源级断言：_weeklyWeek 先于 UpdateWeeklySummary 赋值（无递归重载），
             // ApplyWeeklySignals 与 AutoSet 均以 EnsureWeeklyCurrent 返回值作丢弃守卫。
@@ -176,6 +199,12 @@ internal static class WeeklyCrossWeekTests
                 "AutoSet 跨周丢弃后外层停止应用剩余信号");
             Check(src.Contains("WeeklyStorageKey()", StringComparison.Ordinal),
                 "周常存储按账号作用域隔离");
+            Check(src.Contains("OasSettings.Set(_weeklyScope", StringComparison.Ordinal),
+                "SaveWeekly 用清单所属作用域键写入");
+            Check(src.Contains("_weeklyScope == WeeklyStorageKey()", StringComparison.Ordinal),
+                "EnsureWeeklyCurrent 把 scope 变化视为重载");
+            Check(src.Contains("_lastBoardWeek != boardWeek", StringComparison.Ordinal),
+                "跨周首抓 board 强制绕过后端缓存");
             var contextChanged = SourceFiles.Slice(src, "private void OnContextChanged",
                 "private void OnAccountsLoaded");
             Check(contextChanged.Contains("LoadWeekly();", StringComparison.Ordinal),
