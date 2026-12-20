@@ -116,6 +116,11 @@ public partial class LogPage : UserControl
     private void Page_Loaded(object sender, RoutedEventArgs e)
     {
         EnsureStatusHandler();
+        // 与 ActivityPage/StatisticsPage 同口径：Loaded 内以 -=/+=
+        // 幂等重订阅账号切换（Unloaded 已摘除，缓存页重显须恢复）。
+        var ctx = GlobalAccountContext.Instance;
+        ctx.CurrentChanged -= OnAccountChanged;
+        ctx.CurrentChanged += OnAccountChanged;
         // 首次 Loaded 时 LoadAsync 可能尚未选出脚本（SelectedItem
         // 为 null），由 SelectionChanged 启动流，此处不动作；
         // 缓存页重显时流已在 Unloaded 停止，按当前选中重启。
