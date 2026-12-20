@@ -96,12 +96,17 @@ jobs:
           python3 tests/priority/android_export_test.py --java-home "$JAVA_HOME" --android-jar "$ANDROID_HOME/platforms/android-35/android.jar"
           python3 tests/priority/android_transfer_test.py --java-home "$JAVA_HOME"
 
-      # Android 静态检查已迁至 android-ci.yml（PR 与发布标签均触发）。
+      # Android 静态检查在 android-ci.yml；PR 自行触发，发布链经 android-static job 以 workflow_call 复用。
+
+  # 发布门控：PR 时 android-ci.yml 自行触发报告；发布链在此复用同一检查，避免 tag 双跑。
+  android-static:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    uses: ./.github/workflows/android-ci.yml
 
   build-windows:
     runs-on: windows-latest
     if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
-    needs: test-windows
+    needs: [test-windows, android-static]
     timeout-minutes: 30
     outputs:
       signing_status: ${{ steps.signing.outputs.signing_status }}
@@ -253,23 +258,90 @@ jobs:
           if-no-files-found: error
 
       # 证书在 Publish 签名期间必须保留，打包上传后按 thumbprint
-      # 删除（含私钥），不在 runner 上残留。
+      # 删除（含私钥），不在 runner 上残留。Remove-Item 删证书不保证
+      # 清私钥容器，故走 X509Store：先清私钥容器再删证书。
       - name: Remove signing certificate
         if: always() && steps.cert.outputs.signing_thumbprint != ''
         shell: pwsh
         env:
           SIGNING_THUMBPRINT: ${{ steps.cert.outputs.signing_thumbprint }}
         run: |
-          $certificatePath = "Cert:\CurrentUser\My\$env:SIGNING_THUMBPRINT"
-          if (Test-Path $certificatePath) {
-            Remove-Item $certificatePath -Force
+          $store = [System.Security.Cryptography.X509Certificates.X509Store]::new("My", "CurrentUser")
+          $cert = $null
+          try {
+            $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+            $found = $store.Certificates.Find(
+              [System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,
+              $env:SIGNING_THUMBPRINT,
+              $false
+            )
+            if ($found.Count -eq 0) {
+              Write-Output "signing certificate not found; thumbprint=$env:SIGNING_THUMBPRINT"
+            } else {
+              $cert = $found[0]
+              # 先清私钥容器：CNG 密钥 Delete() 删容器，CSP 置
+              # PersistKeyInCsp=$false 后 Dispose 删容器；清理失败
+              # 只警告，仍继续删证书。
+              try {
+                $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
+                if ($null -ne $rsa) {
+                  try {
+                    if ($rsa -is [System.Security.Cryptography.RSACng]) {
+                      $rsa.Key.Delete()
+                      $rsa.Dispose()
+                    } elseif ($rsa -is [System.Security.Cryptography.RSACryptoServiceProvider]) {
+                      $rsa.PersistKeyInCsp = $false
+                      $rsa.Dispose()
+                    } else {
+                      Write-Warning "未识别的 RSA 私钥实现 $($rsa.GetType().FullName)，仅 Dispose 密钥对象。"
+                      $rsa.Dispose()
+                    }
+                  } catch {
+                    Write-Warning "RSA 私钥容器清理失败：$($_.Exception.Message)"
+                  }
+                }
+              } catch {
+                Write-Warning "RSA 私钥读取失败：$($_.Exception.Message)"
+              }
+              try {
+                $ecdsa = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($cert)
+                if ($null -ne $ecdsa) {
+                  try {
+                    if ($ecdsa -is [System.Security.Cryptography.ECDsaCng]) {
+                      $ecdsa.Key.Delete()
+                      $ecdsa.Dispose()
+                    } else {
+                      Write-Warning "未识别的 ECDSA 私钥实现 $($ecdsa.GetType().FullName)，仅 Dispose 密钥对象。"
+                      $ecdsa.Dispose()
+                    }
+                  } catch {
+                    Write-Warning "ECDSA 私钥容器清理失败：$($_.Exception.Message)"
+                  }
+                }
+              } catch {
+                Write-Warning "ECDSA 私钥读取失败：$($_.Exception.Message)"
+              }
+              $store.Remove($cert)
+              $remaining = $store.Certificates.Find(
+                [System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,
+                $env:SIGNING_THUMBPRINT,
+                $false
+              )
+              if ($remaining.Count -ne 0) {
+                Write-Warning "清理后证书仍在 store 中；thumbprint=$env:SIGNING_THUMBPRINT"
+              }
+              foreach ($remainingCert in $remaining) { $remainingCert.Dispose() }
+            }
+          } finally {
+            if ($null -ne $cert) { $cert.Dispose() }
+            $store.Close()
           }
           Write-Output "signing certificate cleanup completed; thumbprint=$env:SIGNING_THUMBPRINT"
 
   build-android:
     runs-on: ubuntu-latest
     if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
-    needs: test-android
+    needs: [test-android, android-static]
     timeout-minutes: 30
 
     steps:

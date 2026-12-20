@@ -1,18 +1,12 @@
 # Android 源级静态检查（纯 Python 扫描，无需 JDK/SDK）。
-# 自 release-windows.yml 迁出：PR（android/ 或静态测试变更）与
-# 发布标签均触发，发布链的 Android 构建门控仍由 release-windows.yml
-# 的 test-android（单元测试+探针）承担。
+# PR 每次都报告（always-report），避免必需检查在 paths 不命中时卡住 PR。
+# 发布链（tag/手动）由 release-windows.yml 经 workflow_call 调用本工作流作门控；
+# 本文件不再单独监听 tag，避免同 tag 重复运行。test-android 仍承担单元测试+探针门控。
 name: Android CI
 
 on:
+  workflow_call: {}
   pull_request:
-    paths:
-      - "android/**"
-      - "tests/priority/android_*"
-      - ".github/workflows/android-ci.yml"
-  push:
-    tags:
-      - "v*"
   workflow_dispatch: {}
 
 permissions:
