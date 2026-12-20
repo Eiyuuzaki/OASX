@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# PR 新提交取消旧运行；tag/手动构建不取消（发布链完整性优先）。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   ContinuousIntegrationBuild: "true"
 
@@ -21,6 +26,18 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Guard against merge residue
+        shell: pwsh
+        run: |
+          $bad = @()
+          $bad += git grep -l -E '^(<<<<<<<|>>>>>>>)' -- . ':!.github/workflows/release-windows.yml'
+          $bad += git ls-files '*.orig' '*.rej'
+          if ($bad) {
+            $bad | ForEach-Object { Write-Error "merge residue: $_" }
+            exit 1
+          }
+          Write-Output "no merge residue"
 
       - name: Setup .NET 8
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
@@ -123,16 +140,46 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
           "resolved: $version"
 
+      # 签名证书由仓库 secrets 提供（OASX_SIGNING_PFX_BASE64 / OASX_SIGNING_PFX_PASSWORD）。
+      # 配置了证书时 publish 强制签名（OasxRequireSigning=true），未签名即构建失败；
+      # 未配置时产物未签名，release 说明如实标注（不静默吞掉回归）。
+      - name: Import signing certificate
+        id: cert
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.OASX_SIGNING_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.OASX_SIGNING_PFX_PASSWORD }}
+        run: |
+          if (-not $env:PFX_BASE64) {
+            Write-Warning "未配置 OASX_SIGNING_PFX_BASE64 secret，本次构建产物将未签名。"
+            "require_signing=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "oasx-signing.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
+          $secure = ConvertTo-SecureString $env:PFX_PASSWORD -AsPlainText -Force
+          Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $secure | Out-Null
+          Remove-Item $pfx -Force
+          "require_signing=true" >> $env:GITHUB_OUTPUT
+          Write-Output "signing certificate imported; signing required"
+
       - name: Publish (self-contained win-x64)
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: dotnet publish windows/OASX.WPF.csproj -c Release -r win-x64 --self-contained -p:Version=$env:VERSION
+          REQUIRE_SIGNING: ${{ steps.cert.outputs.require_signing }}
+        run: dotnet publish windows/OASX.WPF.csproj -c Release -r win-x64 --self-contained -p:Version=$env:VERSION -p:OasxRequireSigning=$env:REQUIRE_SIGNING
 
       - name: Detect Windows signing status
         id: signing
         shell: pwsh
+        env:
+          REQUIRE_SIGNING: ${{ steps.cert.outputs.require_signing }}
         run: |
           $exe = "windows/bin/Release/net8.0-windows/win-x64/publish/oasx.exe"
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            Write-Error "发布产物缺失：$exe"
+            exit 1
+          }
           $signature = Get-AuthenticodeSignature $exe
           # 自签名证书在未导入信任的机器上状态为 NotTrusted，仍属"已签名"
           if ($signature.SignerCertificate -and $signature.Status -eq "Valid") {
@@ -151,7 +198,11 @@ jobs:
             "signing_status=unsigned" >> $env:GITHUB_OUTPUT
             "signing_subject=" >> $env:GITHUB_OUTPUT
             "signing_thumbprint=" >> $env:GITHUB_OUTPUT
-            Write-Output "Windows executable is unsigned: $($signature.Status)"
+            if ($env:REQUIRE_SIGNING -eq "true") {
+              Write-Error "已配置签名证书但 oasx.exe 未签名（状态 $($signature.Status)），签名回归，构建失败。"
+              exit 1
+            }
+            Write-Warning "Windows executable is unsigned: $($signature.Status)"
           }
 
       - name: Package zip
@@ -162,7 +213,8 @@ jobs:
           $dir = "windows/bin/Release/net8.0-windows/win-x64/publish"
           Get-ChildItem $dir -Filter *.log -ErrorAction SilentlyContinue | Remove-Item -Force
           $signature = Get-AuthenticodeSignature (Join-Path $dir "oasx.exe")
-          if ($signature.SignerCertificate) {
+          # 导出条件与签名状态判定一致：仅 Valid/NotTrusted 才导出证书。
+          if ($signature.SignerCertificate -and $signature.Status -in @("Valid", "NotTrusted")) {
             Export-Certificate -Cert $signature.SignerCertificate -FilePath (Join-Path $dir "oasx-dev.cer") -Type CERT | Out-Null
           } else {
             Write-Warning "oasx.exe 未签名，跳过证书导出。"

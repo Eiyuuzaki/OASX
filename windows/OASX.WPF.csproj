@@ -11,6 +11,7 @@
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <RestoreLockedMode Condition="'$(ContinuousIntegrationBuild)' == 'true'">true</RestoreLockedMode>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <OasxRequireSigning Condition="'$(OasxRequireSigning)' == ''">false</OasxRequireSigning>
     <OasxSigningCertSubject Condition="'$(OasxSigningCertSubject)' == ''">CN=OASX Dev</OasxSigningCertSubject>
   </PropertyGroup>
 
@@ -38,13 +39,15 @@
 
   <!-- 自动签名输出文件，签名脚本位于 windows/sign-output.ps1。缺少证书或 signtool 时默认警告并继续构建；
        设置 OasxRequireSigning=true 后，缺少签名条件会使构建失败。
-       SignOutput 签 bin 下 Build 产物（本地运行）；SignPublish 签发布目录产物——publish 复制的是
-       obj 下 apphost，只签 Build 产物不能保证发布目录中的 oasx.exe 已签名，故两处都签。 -->
-  <Target Name="SignOutput" AfterTargets="Build" Condition="Exists('$(TargetPath)')">
-    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\sign-output.ps1&quot; -TargetPath &quot;$(TargetPath)&quot; -Required &quot;$(OasxRequireSigning)&quot; -Subject &quot;$(OasxSigningCertSubject)&quot;" />
+       签名对象必须是 apphost exe（$(AssemblyName).exe）：$(TargetFileName) 是托管 dll，
+       签 dll 不能让 oasx.exe 带签名。SignOutput 签 bin 下 apphost（本地运行）；
+       SignPublish 签发布目录 apphost——publish 复制的是 obj 下 apphost，只签 Build
+       产物不能保证发布目录中的 oasx.exe 已签名，故两处都签。 -->
+  <Target Name="SignOutput" AfterTargets="Build" Condition="Exists('$(TargetDir)$(AssemblyName).exe')">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\sign-output.ps1&quot; -TargetPath &quot;$(TargetDir)$(AssemblyName).exe&quot; -Required &quot;$(OasxRequireSigning)&quot; -Subject &quot;$(OasxSigningCertSubject)&quot;" />
   </Target>
-  <Target Name="SignPublish" AfterTargets="Publish" Condition="Exists('$(PublishDir)$(TargetFileName)')">
-    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\sign-output.ps1&quot; -TargetPath &quot;$(PublishDir)$(TargetFileName)&quot; -Required &quot;$(OasxRequireSigning)&quot; -Subject &quot;$(OasxSigningCertSubject)&quot;" />
+  <Target Name="SignPublish" AfterTargets="Publish" Condition="Exists('$(PublishDir)$(AssemblyName).exe')">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\sign-output.ps1&quot; -TargetPath &quot;$(PublishDir)$(AssemblyName).exe&quot; -Required &quot;$(OasxRequireSigning)&quot; -Subject &quot;$(OasxSigningCertSubject)&quot;" />
   </Target>
 
 </Project>

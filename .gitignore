@@ -16,3 +16,6 @@ android/.idea/
 *.log
 .DS_Store
 Thumbs.db
+# 合并残留（CI 守卫同步拦截）
+*.orig
+*.rej
