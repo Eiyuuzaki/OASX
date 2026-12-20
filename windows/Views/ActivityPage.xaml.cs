@@ -124,6 +124,32 @@ public partial class ActivityPage : UserControl
 
     /// <summary>_weekly 清单所属周（CurrentWeekKey 口径）；换周后先重载再保存/判定。</summary>
     private string _weeklyWeek = "";
+    private string _weeklyScope = "";
+
+    /// <summary>周常存储按账号作用域隔离：手动标记与完成状态属于当前账号，
+    /// 账号切换后不串扰；未选账号时用旧的全局键。</summary>
+    private static string WeeklyStorageKey()
+    {
+        var entry = GlobalAccountContext.Instance.Current;
+        return entry is null ? WeeklyKey : $"{WeeklyKey}:{entry.Config}|{entry.RoleKey}";
+    }
+
+    /// <summary>读周常原始设置；账号作用域键首次为空时迁移旧全局键并消费之。</summary>
+    private static string ReadWeeklyRaw(string key)
+    {
+        var raw = OasSettings.Get(key, "");
+        if (raw.Length == 0 && key != WeeklyKey)
+        {
+            var legacy = OasSettings.Get(WeeklyKey, "");
+            if (legacy.Length > 0)
+            {
+                OasSettings.Set(key, legacy);
+                OasSettings.Set(WeeklyKey, "");
+                return legacy;
+            }
+        }
+        return raw;
+    }
 
     /// <summary>周常清单（按用户意见精简）。
     /// 可自动判定的三项（寮三十/狩猎战/逢魔）由每日任务与活动时段反推；
@@ -181,6 +207,8 @@ public partial class ActivityPage : UserControl
         _lastFoster = null;
         _lastFosterIdentity = null;
 
+        // 周常按账号作用域隔离：切换后按新账号重载清单与手动标记。
+        LoadWeekly();
         _ = LoadAsync();
         _ = LoadFosterAsync();
     }
@@ -308,12 +336,13 @@ public partial class ActivityPage : UserControl
     private void LoadWeekly()
     {
         var week = CurrentWeekKey();
-        if (_weeklyWeek != week)
+        var scope = WeeklyStorageKey();
+        if (_weeklyWeek != week || _weeklyScope != scope)
             _manualIds.Clear();
         var done = new HashSet<int>();
         try
         {
-            var raw = OasSettings.Get(WeeklyKey, "");
+            var raw = ReadWeeklyRaw(scope);
             if (raw.Length > 0)
             {
                 using var doc = JsonDocument.Parse(raw);
@@ -378,6 +407,7 @@ public partial class ActivityPage : UserControl
         WeeklyList.ItemsSource = null;
         WeeklyList.ItemsSource = _weekly;
         _weeklyWeek = week;
+        _weeklyScope = scope;
         UpdateWeeklySummary();
     }
 
@@ -409,7 +439,7 @@ public partial class ActivityPage : UserControl
 
         try
         {
-            OasSettings.Set(WeeklyKey, JsonSerializer.Serialize(new
+            OasSettings.Set(WeeklyStorageKey(), JsonSerializer.Serialize(new
             {
                 week = CurrentWeekKey(),
                 done = _weekly.Where(x => x.Done).Select(x => x.Id).ToArray(),
@@ -426,14 +456,21 @@ public partial class ActivityPage : UserControl
     /// <summary>把客户端数据反推成周常依据；可自动判定的三项直接打勾
     /// （用户手动取消过的条目不再自动改，记录在 settings.manual 里）。</summary>
     private void ApplyWeeklySignals(OasActivityApi.WeeklySignals? sig,
-        OasActivityApi.ActivityBoard? board)
+        OasActivityApi.ActivityBoard? board, string boardWeek)
     {
         if (!EnsureWeeklyCurrent())
         {
+            RefreshBoardSoon();
+            return;
+        }
+        // board 在旧周抓取（请求跨越周一 5:00）：信号不属于当前周，丢弃并刷新。
+        if (boardWeek != CurrentWeekKey())
+        {
+            RefreshBoardSoon();
             return;
         }
 
-        foreach (var item in _weekly)
+        foreach (var item in _weekly.ToArray())
         {
             item.SignalText = "";
         }
@@ -492,21 +529,25 @@ public partial class ActivityPage : UserControl
 
         // 自动勾选：寮三十 / 狩猎战（用户手动取消过的不覆盖）
         // ⚠️ 逢魔不做完成判定：候选信号 sfv_daily_fengmo 语义未验证
-        AutoSet(5, guild.Done);
-        AutoSet(7, hunt.Done);
-
-        void AutoSet(int id, bool done)
+        // AutoSet 返回 false 表示应用途中跨周已丢弃，剩余信号不再应用。
+        if (AutoSet(5, guild.Done))
         {
-            // 若此处跨周，丢弃该信号。
+            AutoSet(7, hunt.Done);
+        }
+
+        bool AutoSet(int id, bool done)
+        {
+            // 若此处跨周，丢弃该信号并通知外层停止。
             if (!EnsureWeeklyCurrent())
             {
-                return;
+                RefreshBoardSoon();
+                return false;
             }
 
             var item = _weekly.FirstOrDefault(x => x.Id == id);
             if (item is null || !done || _manualIds.Contains(id) || item.Done)
             {
-                return;
+                return true;
             }
             _applyingSignals = true;
             try
@@ -517,8 +558,12 @@ public partial class ActivityPage : UserControl
             {
                 _applyingSignals = false;
             }
+            return true;
         }
     }
+
+    /// <summary>周常信号因跨周被丢弃后立即重拉 board，让新周尽快拿到本周围信号。</summary>
+    private void RefreshBoardSoon() => _ = LoadAsync(force: true);
 
     private void UpdateWeeklySummary()
     {
@@ -785,6 +830,8 @@ public partial class ActivityPage : UserControl
 
         try
         {
+            // board 周标识在请求发出前捕获：响应跨越周界时信号按旧周丢弃。
+            var boardWeek = CurrentWeekKey();
             var board = await OasActivityApi.GetBoardAsync(entry.Config, force);
             if (generation != _loadGen || !ReferenceEquals(ctx.Current, entry))
             {
@@ -876,7 +923,7 @@ public partial class ActivityPage : UserControl
                 .ToList();
 
             // 阴阳寮
-            ApplyWeeklySignals(board.WeeklySignals, board);
+            ApplyWeeklySignals(board.WeeklySignals, board, boardWeek);
 
             ActivityText.Text = board.ActivityAvailable && board.Activity?.Count > 0
                 ? string.Join("\n", board.Activity)
