@@ -22,6 +22,9 @@ def _strip_comments_and_strings(text):
     字符字面量 '…' 一并剥离（含 '"'、'\\'' 与转义）：未建模时
     '"' 会误开字符串状态，吞掉其后真实代码的剥离定位
     （android 树内 NotifyApi/TransferApi 等文件确有 '"' 字面量）。
+    字符字面量与普通字符串均不能跨行（Java/Kotlin 语法），
+    char/string 状态遇换行立即复位 normal：未闭合的 ' 或 "
+    只影响本行，不把后续整文件吞成字面量而错位剥离定位。
     """
     result = []
     i = 0
@@ -76,7 +79,11 @@ def _strip_comments_and_strings(text):
                 result.append("\n" if text[i] == "\n" else " ")
                 i += 1
         elif state == "string":
-            if text[i] == "\\" and i + 1 < len(text):
+            if text[i] == "\n":
+                result.append("\n")
+                i += 1
+                state = "normal"
+            elif text[i] == "\\" and i + 1 < len(text):
                 result.extend(
                     "\n" if char == "\n" else " " for char in text[i:i + 2]
                 )
@@ -89,7 +96,11 @@ def _strip_comments_and_strings(text):
                 result.append("\n" if text[i] == "\n" else " ")
                 i += 1
         elif state == "char":
-            if text[i] == "\\" and i + 1 < len(text):
+            if text[i] == "\n":
+                result.append("\n")
+                i += 1
+                state = "normal"
+            elif text[i] == "\\" and i + 1 < len(text):
                 result.extend(
                     "\n" if char == "\n" else " " for char in text[i:i + 2]
                 )
@@ -309,6 +320,21 @@ def _run_synthetic_tests():
         (
             "判定点前字符字面量转义真 fail 通过",
             "val q = '\\''\nif (!resp.isSuccessful) fail(resp)\n",
+            True,
+        ),
+        (
+            "判定点前未闭合字符字面量真 fail 通过",
+            "val q = 'x\nif (!resp.isSuccessful) fail(resp)\n",
+            True,
+        ),
+        (
+            "判定点前未闭合字符字面量且真语句 throw 必须失败",
+            "val q = 'x\nif (!resp.isSuccessful) throw Error()\n",
+            False,
+        ),
+        (
+            "判定点前未闭合字符串真 fail 通过",
+            'val s = "abc\nif (!resp.isSuccessful) fail(resp)\n',
             True,
         ),
     ]

@@ -41,15 +41,30 @@ jobs:
       # 自检在优化模式下仍生效。assert 检查走 tokenize 精确
       # 匹配 NAME token（任意位置的 assert 关键字，含一行式
       # `if x: assert ...`；字符串与注释内的 assert 文本不误
-      # 报，AssertionError 等标识符不误报）。其余 priority
+      # 报，AssertionError 等标识符不误报）。检查先跑负例
+      # 自检（注入裸 assert 的样本须被检出、干净样本须放行），
+      # 自检不过则闸门自身失效、直接失败。其余 priority
       # 脚本仍用 assert，CI 不以 -O 运行它们，故不在此步范围。
       - name: Gate script assert-free and -O check
         run: |
           python3 - <<'PY'
           import io, sys, tokenize
+          def bare_asserts(src):
+              return [t for t in tokenize.tokenize(io.BytesIO(src).readline)
+                      if t.type == tokenize.NAME and t.string == "assert"]
+          # 负例自检：裸 assert 样本（语句式与一行式）须检出；
+          # 干净样本（字符串/注释内 assert 文本、AssertionError
+          # 标识符）须放行。自检失败说明闸门失效，直接失败。
+          for sample in (b"assert x\n", b"if x: assert y\n"):
+              if not bare_asserts(sample):
+                  print(f"闸门负例自检失败：未检出 {sample!r}", file=sys.stderr)
+                  sys.exit(1)
+          clean = b's = "assert x"  # assert y\nraise AssertionError("z")\n'
+          if bare_asserts(clean):
+              print("闸门负例自检失败：干净样本被误报", file=sys.stderr)
+              sys.exit(1)
           src = open("tests/priority/android_auth_fallback_test.py", "rb").read()
-          bad = [t for t in tokenize.tokenize(io.BytesIO(src).readline)
-                 if t.type == tokenize.NAME and t.string == "assert"]
+          bad = bare_asserts(src)
           if bad:
               for t in bad:
                   print(f"裸 assert 残留 line {t.start[0]}：-O 下会被跳过，须改 _check", file=sys.stderr)

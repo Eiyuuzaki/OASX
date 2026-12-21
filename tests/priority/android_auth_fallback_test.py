@@ -5,6 +5,7 @@ migrated 置位后旧键回退永久关闭（MF-1：clear→重配对→新键�
 RepairGuardException 类型判定。"""
 import os
 import pathlib
+import sys
 from pathlib import Path
 
 
@@ -100,10 +101,15 @@ def main():
     # 凑数）。字符字面量 '…' 已建模（含 '"'、'\'' 与转义）：
     # 扫描覆盖 android 整树（含 .java），Java 中 '"' 很常见，
     # 未建模会使状态机错位、把真实代码中的 // 当字符串内容吞掉
-    # 而漏检同行写入口。局限：Kotlin 字符串模板 "${…}" 内嵌套
+    # 而漏检同行写入口。字符字面量与普通字符串均不能跨行
+    # （Java/Kotlin 语法），char/string 状态遇换行立即复位
+    # code：未闭合的 ' 或 " 只影响本行，不会把后续整文件吞成
+    # 字面量而静默漏检。局限：Kotlin 字符串模板 "${…}" 内嵌套
     # 引号未建模（模板内出现引号会使字符串状态提前结束）；
-    # android 树内当前无此类写法（已核），出现时守门方向为多报
-    # （模板后代码被当代码扫描），不漏检。
+    # android 树内当前无此类写法（已核）。出现时守门双向都
+    # 可能出错：字符串提前结束后其后 // 可能被当注释剥离而
+    # 漏检同行写入口，反之模板后代码也可能被当代码扫描而
+    # 多报——引入模板内嵌套引号写法前须先为 ${…} 建模。
     def strip_comments(text):
         out = []
         i, n = 0, len(text)
@@ -175,6 +181,14 @@ def main():
                 i += 1
                 continue
             if state == "string":
+                # 普通字符串不能跨行：遇换行复位 code，未闭合的
+                # " 只影响本行（同 char 状态，见下）。
+                if c == "\n":
+                    state = "code"
+                    out.append(c)
+                    at_line_start = True
+                    i += 1
+                    continue
                 out.append(c)
                 if c == "\\" and i + 1 < n:
                     out.append(text[i + 1])
@@ -187,7 +201,14 @@ def main():
             if state == "char":
                 # 字符字面量：转义（\'、\\、\" 等）整段保留，
                 # 未转义的 ' 结束字面量；字面量内的 " 不开字符串
-                # 状态、// 不开注释状态。
+                # 状态、// 不开注释状态。字面量不能跨行：遇换行
+                # 复位 code，未闭合的 ' 不吞后续行。
+                if c == "\n":
+                    state = "code"
+                    out.append(c)
+                    at_line_start = True
+                    i += 1
+                    continue
                 out.append(c)
                 if c == "\\" and i + 1 < n:
                     out.append(text[i + 1])
@@ -222,14 +243,25 @@ def main():
     # 原始字符串内的 // 是字符串内容，不得吞掉其后真实代码。
     _check(strip_comments('# if (!committed)\nif (!committed) {}').count('if (!committed)') == 1, "strip_comments 行首 # 自检失败")
     _check(strip_comments('val s = """a // b"""\nif (!committed) {}').count('if (!committed)') == 1, "strip_comments 原始字符串自检失败")
+    # 未闭合字面量换行复位自检：未闭合的 ' 或 " 只影响本行，
+    # 下一行行注释仍须剥离（无复位时 // 会被当字面量内容、
+    # 注释内计数目标误计）。char 与 raw 检测优先级：字面量内
+    # 的 """ 不得触发原始字符串状态，其后行注释仍须剥离。
+    _check(strip_comments("val q = 'x\n// if (!committed)").count('if (!committed)') == 0, "strip_comments 未闭合字符字面量换行复位自检失败")
+    _check(strip_comments('val s = "abc\n// if (!committed)').count('if (!committed)') == 0, "strip_comments 未闭合字符串换行复位自检失败")
+    _check(strip_comments('val q = \'"""\'; // if (!committed)').count('if (!committed)') == 0, "strip_comments 字面量内三引号优先级自检失败")
 
     # 修复标志只置 true：写 false 入口已删除（markNeedsRepair），
     # 防「先写 false 再读」吞遗留终态的回归靠源级断言守门。
-    # 守门扫描范围取 git 已跟踪文件（git ls-files 下 android/
-    # 的 .kt/.java，含全部源集）：范围由版本库定义，不依赖
-    # 「build/ 仅产物」的剪枝前提——被跟踪的手写源码（含
-    # build/ 下的 .kt）一律入扫，未跟踪的构建产物天然不在
-    # 范围。git 不可用时回退 os.walk 遍历剪枝（见
+    # 守门扫描范围取 git ls-files -co --exclude-standard 下
+    # android/ 的 .kt/.java（含全部源集）：已跟踪文件与未跟踪
+    # 未忽略文件一律入扫——范围由版本库与忽略规则定义，不
+    # 依赖「build/ 仅产物」的剪枝前提：被跟踪的手写源码（含
+    # build/ 下的 .kt）入扫，本地新建未 git add 的 .kt 也入扫
+    # （本地预提交检查不漏），未跟踪构建产物被 .gitignore
+    # 排除不入扫。CI 干净检出无未跟踪文件，范围与已跟踪一致。
+    # git 不可用时回退 os.walk 遍历剪枝并打印警告；CI 环境
+    # （CI=true）git 失败直接报错，不静默回退（见
     # iter_source_files）。setNeeds 前缀的调用与引用形态
     # （setNeedsRepair(、带空格写法、::setNeedsRepair 方法
     # 引用、setNeeds 前缀改名如 setNeedsRepairFlag() 都会被
@@ -249,6 +281,11 @@ def main():
     _check(write_entry.search(strip_comments('setNeedsRepair(false)')), "真实 setNeeds 调用须触发写入口守门")
     _check(not write_entry.search(strip_comments("char q = '\"'; // setNeedsRepair(false)")), "字符字面量后注释内 setNeeds 不得触发写入口守门")
     _check(write_entry.search(strip_comments("char q = '\"';\nsetNeedsRepair(false)")), "字符字面量后真实 setNeeds 调用须触发写入口守门")
+    # 未闭合字面量换行复位（写入口方向）：上一行未闭合的 '
+    # 不得吞掉下一行行注释的剥离（注释内写入口误触发），
+    # 下一行真实调用仍须触发（漏检方向）。
+    _check(not write_entry.search(strip_comments("val q = 'x\n// setNeedsRepair(false)")), "未闭合字符字面量后注释内 setNeeds 不得触发写入口守门")
+    _check(write_entry.search(strip_comments("val q = 'x\nsetNeedsRepair(false)")), "未闭合字符字面量后真实 setNeeds 调用须触发写入口守门")
     offenders = []
     android_root = root / "android"
 
@@ -267,22 +304,26 @@ def main():
         )
 
     def iter_source_files(repo_root, android_root, use_git=True):
-        # 主路径：git ls-files 列已跟踪文件，取 android/ 下
-        # .kt/.java 且工作区仍存在者（已跟踪但已删除的文件
-        # 跳过）。范围由版本库定义：手写源码无论落在哪个目录
-        # （含 build/）只要被跟踪即入扫，未跟踪构建产物不入
-        # 扫——不依赖「build/ 仅产物」前提。git 不可用（无
-        # git/非仓库/命令失败）时回退 os.walk 遍历剪枝：
-        # android 根与模块根（含嵌套模块如 libs/x）下的
-        # build/.gradle 子目录直接剪掉（回退路径保留此前
-        # 「build/ 仅产物」前提，见 _is_module_root）。
+        # 主路径：git ls-files -co --exclude-standard 列已跟踪
+        # 与未跟踪未忽略文件，取 android/ 下 .kt/.java 且工作
+        # 区仍存在者（已跟踪但已删除的文件跳过）。范围由版本
+        # 库与忽略规则定义：手写源码无论落在哪个目录（含
+        # build/）只要被跟踪即入扫，本地新建未 add 的 .kt 也
+        # 入扫，未跟踪构建产物被忽略规则排除——不依赖
+        # 「build/ 仅产物」前提。git 不可用（无 git/非仓库/命令
+        # 失败）时回退 os.walk 遍历剪枝：android 根与模块根
+        # （含嵌套模块如 libs/x）下的 build/.gradle 子目录
+        # 直接剪掉（回退路径保留此前「build/ 仅产物」前提，见
+        # _is_module_root）。回退不静默：打印警告到 stderr；
+        # CI 环境（CI=true）git 失败直接抛错——CI 守门范围
+        # 不得悄悄变化。
         if use_git:
             try:
                 import subprocess as _subprocess
 
                 _rel = android_root.relative_to(repo_root).as_posix()
                 _out = _subprocess.run(
-                    ["git", "ls-files", "-z", "--", _rel],
+                    ["git", "ls-files", "-co", "--exclude-standard", "-z", "--", _rel],
                     cwd=repo_root,
                     capture_output=True,
                     check=True,
@@ -297,8 +338,13 @@ def main():
                         if _path.is_file():
                             _found.append(_path)
                 return sorted(_found)
-            except Exception:
-                pass
+            except Exception as _exc:
+                if os.environ.get("CI") == "true":
+                    raise
+                print(
+                    f"警告：git ls-files 扫描失败（{_exc}），回退 os.walk 剪枝遍历",
+                    file=sys.stderr,
+                )
         _found = []
         for dirpath, dirnames, filenames in os.walk(android_root):
             current = Path(dirpath)
@@ -313,7 +359,8 @@ def main():
 
     # 扫描范围自检（临时目录树实测）：
     # 主路径（临时 git 仓库）：已跟踪文件入扫（含 build/ 下
-    # 被跟踪的 .kt 与源码包 build 段），未跟踪文件不入扫。
+    # 被跟踪的 .kt 与源码包 build 段），未跟踪未忽略文件入扫，
+    # 被 .gitignore 忽略的文件不入扫。
     # 回退路径（use_git=False）：模块根与嵌套模块 build
     # 排除、源码包 build 段不排除、.gradle 排除。
     import tempfile as _tempfile
@@ -359,6 +406,8 @@ def main():
         if _git_ok:
             _untracked = _root / "app/src/main/java/com/oas/Untracked.kt"
             _untracked.write_text("", encoding="utf-8")
+            (_root / ".gitignore").write_text("Ignored.kt\n", encoding="utf-8")
+            (_root / "app/src/main/java/com/oas/Ignored.kt").write_text("", encoding="utf-8")
             _found_git = {
                 str(p.relative_to(_root)).replace(os.sep, "/")
                 for p in iter_source_files(_root, _root, use_git=True)
@@ -370,11 +419,16 @@ def main():
                     ".gradle/X.kt",
                     "app/build/generated/X.kt",
                     "app/src/main/java/com/oas/build/Foo.kt",
+                    "app/src/main/java/com/oas/Untracked.kt",
                     "libs/x/build/Y.kt",
                     "libs/x/src/main/java/com/oas/Bar.kt",
                 },
                 f"守门 git 扫描范围自检失败: {sorted(_found_git)}",
             )
+        elif os.environ.get("CI") == "true":
+            raise AssertionError("CI 环境 git 不可用，git 扫描范围自检不得跳过")
+        else:
+            print("SKIP: git 不可用，git 扫描范围自检跳过（本地）")
 
     for path in iter_source_files(root, android_root):
         text = path.read_text(encoding="utf-8", errors="replace")
