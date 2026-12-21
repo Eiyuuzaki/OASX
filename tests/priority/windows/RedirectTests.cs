@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -416,8 +417,10 @@ internal static class RedirectTests
             Exception? catchError = null;
             try { await oldCatch; }
             catch (Exception ex) { catchError = ex; }
-            if (stepError is not null) throw stepError;
-            if (catchError is not null) throw catchError;
+            // ExceptionDispatchInfo 保原始堆栈：throw stepError 会
+            // 把堆栈重置到此处，失败定位丢失真正抛错点。
+            if (stepError is not null) ExceptionDispatchInfo.Capture(stepError).Throw();
+            if (catchError is not null) ExceptionDispatchInfo.Capture(catchError).Throw();
             Check(ReferenceEquals(handlerField.GetValue(page), raceHandlerB),
                 "旧代次迟到摘除不误伤新代次 handler");
 
@@ -497,6 +500,9 @@ internal static class RedirectTests
         {
             using var inCallback = new ManualResetEventSlim(false);
             using var releaseCallback = new ManualResetEventSlim(false);
+            using var disposeWaitEntered = new ManualResetEventSlim(false);
+            logs.DisposeWaitEnteredForTest = disposeWaitEntered;
+            Task? disposeTask = null;
             var startTask = Task.Run(() => logs.Start("oas1", _ =>
             {
                 inCallback.Set();
@@ -504,28 +510,31 @@ internal static class RedirectTests
             }));
             try
             {
+                // 窗口打开前置确定性成立：_inStartCallback 在
+                // onStarted 调用前已于临界区内置 1，inCallback 在
+                // 回调内 Set——观察到 inCallback 即窗口确已打开；
+                // 回调阻塞于 releaseCallback 闸门，startTask 未完成
+                // 进一步证明窗口仍开着（Stop 断言不空转）。
                 Check(inCallback.Wait(Limit), "窗口期用例回调已进入");
+                Check(!startTask.IsCompleted, "窗口期用例回调仍阻塞于闸门");
 
                 var stopThrew = false;
                 try { logs.Stop(); }
                 catch (InvalidOperationException) { stopThrew = true; }
                 Check(stopThrew, "回调窗口期另一线程 Stop 因重入被拦截");
+                Check(!startTask.IsCompleted, "Stop 被拦截后回调窗口仍打开");
 
-                var disposeWatch = System.Diagnostics.Stopwatch.StartNew();
-                var disposeTask = Task.Run(async () => await logs.DisposeAsync());
-                // 确定性同步点：自旋至 disposeTask 进入 Running
-                // （已在 Wait(1000) 内）再断言未完成。窗口未关闭
-                // 时 DisposeAsync 完成只有两条路径——闸门释放或
-                // Wait 满 1s 超时；观察点在 Wait 启动后远小于 1s
-                // 内且闸门未释放，未完成是必然而非时序巧合。
-                while (disposeTask.Status != TaskStatus.Running)
-                {
-                    if (disposeWatch.Elapsed > Limit)
-                        throw new TimeoutException("DisposeAsync 未进入等待");
-                    await Task.Yield();
-                }
-                Check(!disposeTask.IsCompleted && disposeWatch.ElapsedMilliseconds < 900,
-                    "跨线程 DisposeAsync 等待回调窗口关闭");
+                disposeTask = Task.Run(async () => await logs.DisposeAsync());
+                // 确定性同步点：等 DisposeAsync 进入 Wait 前的测试
+                // 信号（DisposeWaitEnteredForTest），而非轮询
+                // Task.Status——Task.Run(async …) 的解包代理任务
+                // 挂起后状态未必经历 Running，轮询会偶发超时或在
+                // Wait 尚未开始时假阳性。信号到达时 DisposeAsync
+                // 正处于 Wait(1000) 入口；闸门未释放前 Wait 只能
+                // 以满 1s 超时返回，信号后立即断言未完成不依赖
+                // 墙钟阈值（信号→断言间隔远小于 1s 上限）。
+                Check(disposeWaitEntered.Wait(Limit), "DisposeAsync 已进入回调窗口等待");
+                Check(!disposeTask.IsCompleted, "跨线程 DisposeAsync 等待回调窗口关闭");
 
                 releaseCallback.Set();
                 await startTask.WaitAsync(Limit);
@@ -535,15 +544,37 @@ internal static class RedirectTests
             finally
             {
                 releaseCallback.Set();
+                // 先等 disposeTask 完成再置空钩子并让 using 释放
+                // 信号事件：disposeTask 可能尚未执行到 Set，提前
+                // 置空/释放会让其 Set 落在已释放事件上。成功路径
+                // 已在 try 内 await 观察过 disposeTask，此处 catch
+                // 只兜失败路径（主异常优先传播）。
+                if (disposeTask is not null)
+                {
+                    try { await disposeTask.WaitAsync(Limit); }
+                    catch { /* 主异常优先；dispose 异常不掩盖失败信号 */ }
+                }
+                try { await startTask.WaitAsync(Limit); }
+                catch { /* 同上：失败路径下观察 startTask 异常，避免未观察异常 */ }
+                logs.DisposeWaitEnteredForTest = null;
             }
 
             // 排空本用例可能已建立的连接，避免污染后续用例的
             // NextAsync。判断在 disposeTask 完成之后：Stop 已
             // 取消 cts，RunAsync 的 SendAsync 要么在取消前已完成
             // 连接（连接已在监听队列），要么被取消中止（不会再
-            // 产生新连接）；以有界 accept 取走已排队连接（若
-            // 有），超时即证明无连接排队，不做轮询猜测。
-            using var drained = await server.TryNextAsync(TimeSpan.FromMilliseconds(500));
+            // 产生新连接）。循环有界 accept 直到一个 500ms 窗口
+            // 内无连接到达为止（排队中可能不止一条，只取一条会
+            // 漏排）：500ms 是「取消前已在途的连接抵达 accept
+            // 队列」的上界假设——loopback 上连接建立为亚毫秒级，
+            // 500ms 对慢 CI 仍留有数量级余量；若 CI 出现排空后
+            // 残留连接的偶发失败，应先怀疑此上界而非生产代码。
+            var drainedCount = 0;
+            while (await server.TryNextAsync(TimeSpan.FromMilliseconds(500)) is { } drained)
+            {
+                drained.Dispose();
+                Check(++drainedCount <= 10, "窗口期用例排空连接数有界");
+            }
             Check(!server.Pending, "窗口期用例排空后无残留连接");
         }
     }
@@ -709,8 +740,12 @@ internal static class RedirectTests
 
         // 有界 accept：超时内无连接排队返回 null（连接已被取消
         // 中止的排空判定用，不做轮询猜测）。已 accept 但读取
-        // 失败（客户端取消后中止连接、未发请求）同样视为已排空
-        // 返回 null；真实协议断言仍走严格的 NextAsync。
+        // 失败只在「客户端取消后中止连接」两类异常下视为已排空
+        // 返回 null：OperationCanceledException（本方法超时令牌
+        // 触发）与 IOException（含 EndOfStreamException——连接
+        // 被中止/未发请求即断开）；其余异常（如响应头解析的
+        // 协议错误）继续抛出，不被排空判定吞掉。真实协议断言
+        // 仍走严格的 NextAsync。
         internal async Task<LoopbackRequest?> TryNextAsync(TimeSpan timeout)
         {
             using var cts = new CancellationTokenSource(timeout);
@@ -718,7 +753,12 @@ internal static class RedirectTests
             try { client = await _listener.AcceptTcpClientAsync(cts.Token); }
             catch (OperationCanceledException) { return null; }
             try { return await LoopbackRequest.ReadAsync(client, cts.Token); }
-            catch { client.Dispose(); return null; }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException)
+            {
+                client.Dispose();
+                return null;
+            }
+            catch { client.Dispose(); throw; }
         }
 
         public void Dispose() => _listener.Stop();

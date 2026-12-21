@@ -44,6 +44,13 @@ public sealed class OasLogStream : IAsyncDisposable
     /// 此为实例字段，实例释放即失效，但同实例多段测试间须置空防串扰。</summary>
     internal Action<long>? BeforeBackgroundStartForTest;
 
+    /// <summary>测试 seam：DisposeAsync 进入回调窗口等待（Wait 调用
+    /// 前）时 Set，供回归测试确定性证明「已进入等待」而非轮询
+    /// Task.Status（解包代理任务未必经历 Running 状态，轮询会
+    /// 偶发超时或假阳性）；生产路径恒为 null。仅测试赋值，用完
+    /// 须置 null 防串扰；测试须以 try/finally 置 null。</summary>
+    internal ManualResetEventSlim? DisposeWaitEnteredForTest;
+
     /// <summary>收到一批日志行（增量）。参数：连接代次、日志行。</summary>
     public event Action<long, string[]>? LinesReceived;
 
@@ -368,6 +375,7 @@ public sealed class OasLogStream : IAsyncDisposable
         // 抛错使病理回调可观察，而非让 Dispose 无限挂起。
         // 跨线程 Dispose 在回调窗口期同样走此等待：等待解除后
         // Stop 在临界区内完成，不依赖归属线程放行。
+        DisposeWaitEnteredForTest?.Set();
         _callbackDone.Wait(1000);
         Stop();
         return ValueTask.CompletedTask;
