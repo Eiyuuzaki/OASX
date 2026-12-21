@@ -264,6 +264,13 @@ public partial class LogPage : UserControl
         {
             // async void 中 Start 重抛的异常若不捕获会成为未观察异常；
             // onStarted 回滚后流保持未运行，记录并提示即可。
+            // 启动失败即摘除订阅：失败后到下次启动之间 handler 不挂在
+            // 未运行流上，失败重试不会重复订阅/重复处理。
+            if (_linesHandler is not null)
+            {
+                _stream.LinesReceived -= _linesHandler;
+                _linesHandler = null;
+            }
             if (gen == _historyGen)
             {
                 SetStatus($"日志流启动失败：{ex.Message}");
@@ -271,7 +278,16 @@ public partial class LogPage : UserControl
             }
             return;
         }
-        await RefreshStateAsync(script, gen);
+        try
+        {
+            await RefreshStateAsync(script, gen);
+        }
+        catch (Exception ex)
+        {
+            // 状态刷新失败不成为 async void 未观察异常；流本身已启动，
+            // 仅提示状态可能过期。
+            if (gen == _historyGen) SetStatus($"状态刷新失败：{ex.Message}");
+        }
         if (gen == _historyGen) ScrollToEnd();
     }
 

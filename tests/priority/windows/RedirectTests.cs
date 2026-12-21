@@ -221,35 +221,42 @@ internal static class RedirectTests
             Check(!logs.IsRunning, "停止正常流后状态为未运行");
         }
 
-        // ④ 同一实例 Stop→Start：重置字段后以单调写入设置新代次。
-        await using (var logs = new OasLogStream())
+        // ④ 同一实例 Stop→Start：代次写入走 LogPage 生产方法
+        // WriteStreamConnectionId（反射调用），重置镜像生产
+        // Volatile.Write(ref _streamConnectionId, 0)（StartStreamForSelection
+        // 与 Page_Unloaded）；单调写拒绝旧代次、重置后新代次可写。
         {
-            long field = 0;
+            var page = new LogPage();
+            var idField = typeof(LogPage).GetField("_streamConnectionId", Private)!;
+            var writeMethod = typeof(LogPage).GetMethod("WriteStreamConnectionId", Private)!;
+            void WriteProduction(long id) => writeMethod.Invoke(page, [id]);
+            long ReadId() => (long)idField.GetValue(page)!;
+
+            WriteProduction(5);
+            Check(ReadId() == 5, "生产单调写写入新代次");
+            WriteProduction(3);
+            Check(ReadId() == 5, "生产单调写拒绝旧代次覆盖");
+            WriteProduction(5);
+            Check(ReadId() == 5, "生产单调写同代次重复写无变化");
+            idField.SetValue(page, 0L);
+            WriteProduction(6);
+            Check(ReadId() == 6, "重置写 0 后新代次可写入");
+
+            var logs = (OasLogStream)typeof(LogPage).GetField("_stream", Private)!.GetValue(page)!;
             long seamField = -1;
             long seamGeneration = 0;
             var seamFired = false;
             var dropped = 0;
             var received = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-            void WriteMonotonic(long id)
-            {
-                while (true)
-                {
-                    var current = System.Threading.Volatile.Read(ref field);
-                    if (id <= current) return;
-                    if (System.Threading.Interlocked.CompareExchange(ref field, id, current) == current) return;
-                }
-            }
-
             logs.LinesReceived += (id, lines) =>
             {
-                if (id == System.Threading.Volatile.Read(ref field)) received.TrySetResult(lines);
+                if (id == ReadId()) received.TrySetResult(lines);
                 else System.Threading.Interlocked.Increment(ref dropped);
             };
 
-            var gen1 = logs.Start("oas1", WriteMonotonic);
-            Check(gen1 > 0 && System.Threading.Volatile.Read(ref field) == gen1,
-                "同实例首次启动写入代次字段");
+            idField.SetValue(page, 0L);
+            var gen1 = logs.Start("oas1", WriteProduction);
+            Check(gen1 > 0 && ReadId() == gen1, "同实例首次启动经生产方法写入代次字段");
 
             using (var request = await server.NextAsync())
             {
@@ -262,13 +269,13 @@ internal static class RedirectTests
                 "同实例首次启动首批日志未被代次门误丢");
 
             logs.Stop();
-            System.Threading.Volatile.Write(ref field, 0);
+            idField.SetValue(page, 0L);
             Check(!logs.IsRunning, "同实例停止后状态为未运行");
 
             received = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
             seam!.SetValue(logs, (Action<long>)(generation =>
             {
-                seamField = System.Threading.Volatile.Read(ref field);
+                seamField = ReadId();
                 seamGeneration = generation;
                 seamFired = true;
             }));
@@ -276,7 +283,7 @@ internal static class RedirectTests
             long gen2;
             try
             {
-                gen2 = logs.Start("oas1", WriteMonotonic);
+                gen2 = logs.Start("oas1", WriteProduction);
             }
             finally
             {
@@ -285,7 +292,7 @@ internal static class RedirectTests
 
             Check(seamFired && seamGeneration == gen2 && seamField == gen2,
                 "同实例重启时 onStarted 在后台任务启动前就绪代次字段");
-            Check(gen2 > gen1 && System.Threading.Volatile.Read(ref field) == gen2,
+            Check(gen2 > gen1 && ReadId() == gen2,
                 "同实例重启写入更大的新代次");
 
             using (var request = await server.NextAsync())

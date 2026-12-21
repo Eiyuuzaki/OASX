@@ -75,6 +75,8 @@ public sealed class OasLogStream : IAsyncDisposable
         }
         catch
         {
+            // 回滚只做状态复位与 cts 取消/释放，不调用 Stop：回调标志
+            // 仍置 1，Stop 会被重入守卫拦截；标志在 finally 复位。
             lock (_lifecycleGate)
             {
                 if (_generation == generation)
@@ -283,6 +285,12 @@ public sealed class OasLogStream : IAsyncDisposable
 
     public ValueTask DisposeAsync()
     {
+        // 回调窗口期 Dispose 不得被重入守卫抛错打断：等待窗口结束
+        // （回调为同步短操作，上限 1s）后正常停止；超时仍置位属
+        // 回调死锁，Stop 将抛错暴露。
+        var deadline = Environment.TickCount64 + 1000;
+        while (Volatile.Read(ref _inStartCallback) != 0 && Environment.TickCount64 < deadline)
+            Thread.Yield();
         Stop();
         return ValueTask.CompletedTask;
     }
