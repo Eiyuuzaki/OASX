@@ -3,7 +3,9 @@ SF-4 规范化小写化后的旧键迁移：新键未命中回退旧键、迁移
 migrated 置位后旧键回退永久关闭（MF-1：clear→重配对→新键损坏不复活其他拼写旧键）；
 修复态守卫按后端路径精确豁免 pair/revoke 恢复路径，守卫拒绝走
 RepairGuardException 类型判定。"""
+import os
 import pathlib
+from pathlib import Path
 
 
 def main():
@@ -99,36 +101,71 @@ def main():
     offenders = []
     android_root = root / "android"
 
-    def is_build_output(rel_parts):
-        # 只排除模块根构建输出：build/.gradle 位于 android 根
-        # （rel_parts[0]）或模块根（rel_parts[1]，如 app/build）。
-        # 任意层级的 build 段都排除会误伤源码包路径段（如
-        # com/.../build/ 下的源文件被静默跳过、守门失效）。
-        return rel_parts[0] in ("build", ".gradle") or (
-            len(rel_parts) > 1 and rel_parts[1] in ("build", ".gradle")
+    def _check(condition, message):
+        # 自检显式 raise：assert 在 python -O 下会被跳过，自检
+        # 失效会让守门谓词/剥离逻辑的回归静默通过。
+        if not condition:
+            raise AssertionError(message)
+
+    def _is_module_root(dirpath):
+        # Gradle 模块根以 build.gradle(.kts) 标记：只有模块根
+        # 下的 build/.gradle 才是构建产物目录；源码包路径段
+        # （如 com/oas/build/）的父目录无此标记，不误剪。
+        return any(
+            (dirpath / name).is_file()
+            for name in ("build.gradle", "build.gradle.kts")
         )
 
-    # 排除谓词自检：模块根构建输出排除、源码包 build 段不排除。
-    assert is_build_output(("app", "build", "generated", "X.kt"))
-    assert is_build_output(("build", "X.kt"))
-    assert is_build_output((".gradle", "X.kt"))
-    assert not is_build_output(
-        ("app", "src", "main", "java", "com", "oas", "build", "Foo.kt")
-    )
-    assert not is_build_output(
-        ("app", "src", "test", "java", "com", "oas", "oasx", "mobile", "data", "AuthStoreMigrationTest.kt")
-    )
+    def iter_source_files(android_root):
+        # os.walk 遍历剪枝：android 根与模块根（含嵌套模块如
+        # libs/x）下的 build/.gradle 子目录直接剪掉，不再进入
+        # ——既排除嵌套模块构建产物（只查相对段前两层会漏
+        # 嵌套模块），也省去遍历构建产物树的开销。剪枝按目录
+        # 结构判断而非绝对路径段：仓库位于名为 build 的目录
+        # 下时相对结构不变，守门不整体失效。
+        for dirpath, dirnames, filenames in os.walk(android_root):
+            current = Path(dirpath)
+            if current == android_root or _is_module_root(current):
+                dirnames[:] = [
+                    d for d in dirnames if d not in ("build", ".gradle")
+                ]
+            for name in sorted(filenames):
+                if name.endswith((".kt", ".java")):
+                    yield current / name
 
-    for path in sorted(android_root.rglob("*")):
-        if path.suffix not in (".kt", ".java") or not path.is_file():
-            continue
-        # 构建产物排除按 android 相对路径段判断：用绝对路径
-        # parts 时仓库若位于名为 build/.gradle 的目录下整树会被
-        # 跳过、守门静默失效；相对段再收窄到模块根（见
-        # is_build_output），不误伤源码包路径段。
-        rel_parts = path.relative_to(android_root).parts
-        if is_build_output(rel_parts):
-            continue
+    # 剪枝自检（临时目录树实测遍历行为）：模块根与嵌套模块
+    # build 排除、源码包 build 段不排除、.gradle 排除。
+    import tempfile as _tempfile
+
+    with _tempfile.TemporaryDirectory() as _tmp:
+        _root = Path(_tmp)
+        for _rel in (
+            "build/X.kt",
+            ".gradle/X.kt",
+            "app/build.gradle.kts",
+            "app/build/generated/X.kt",
+            "app/src/main/java/com/oas/build/Foo.kt",
+            "libs/x/build.gradle",
+            "libs/x/build/Y.kt",
+            "libs/x/src/main/java/com/oas/Bar.kt",
+        ):
+            _p = _root / _rel
+            _p.parent.mkdir(parents=True, exist_ok=True)
+            _p.write_text("", encoding="utf-8")
+        _found = {
+            str(p.relative_to(_root)).replace(os.sep, "/")
+            for p in iter_source_files(_root)
+        }
+        _check(
+            _found
+            == {
+                "app/src/main/java/com/oas/build/Foo.kt",
+                "libs/x/src/main/java/com/oas/Bar.kt",
+            },
+            f"守门遍历剪枝自检失败: {sorted(_found)}",
+        )
+
+    for path in iter_source_files(android_root):
         text = path.read_text(encoding="utf-8", errors="replace")
         if write_entry.search(text):
             offenders.append(str(path.relative_to(root)))
@@ -240,10 +277,10 @@ def main():
 
     # strip_comments 自检：行/块/嵌套块注释内的计数目标不计数，
     # 字符串内的 // 不误切真实代码。
-    assert strip_comments('val a = "https://x" // if (!committed)\nif (!committed) {}').count('if (!committed)') == 1
-    assert strip_comments('/* if (!committed) */ if (!committed) {}').count('if (!committed)') == 1
-    assert strip_comments('/* /* */ if (!committed) */').count('if (!committed)') == 0
-    assert strip_comments('val s = "/*"\nif (!committed) {}').count('if (!committed)') == 1
+    _check(strip_comments('val a = "https://x" // if (!committed)\nif (!committed) {}').count('if (!committed)') == 1, "strip_comments 行注释自检失败")
+    _check(strip_comments('/* if (!committed) */ if (!committed) {}').count('if (!committed)') == 1, "strip_comments 块注释自检失败")
+    _check(strip_comments('/* /* */ if (!committed) */').count('if (!committed)') == 0, "strip_comments 嵌套块注释自检失败")
+    _check(strip_comments('val s = "/*"\nif (!committed) {}').count('if (!committed)') == 1, "strip_comments 字符串自检失败")
 
     store_code = strip_comments(store)
     assert store_code.count('if (!committed)') >= 2

@@ -454,11 +454,11 @@ class AuthStoreMigrationTest {
     /// commit 还是 apply。failCommits 时 commit 返回 false；默认
     /// 保守模型两处都不应用。applyMemoryOnCommitFailure 置位时
     /// 改「内存已应用」模型假设（对真实 SharedPreferences 失败
-    /// 行为的模拟：commit 失败时内存视图通常已应用、仅落盘
-    /// 失败；此为模型假设，真机/Robolectric 未验证）：commit
-    /// 失败仍把更新应用到内存视图、仅落盘快照不变——同进程
-    /// 后续读看到新状态、不再重试迁移，simulateCrash 后内存
-    /// 回滚到落盘状态才重试。三处写失败用例在此模式下运行，
+    /// 行为的模拟；此为模型假设，真机/Robolectric 未验证）。
+    /// 假设条件明确为：commit 返回 false 时，内存视图已应用
+    /// 本次更新、仅落盘失败——同进程后续读看到新状态、不再
+    /// 重试迁移，simulateCrash 后内存回滚到落盘状态才重试。
+    /// 三处写失败用例在此模式下运行，
     /// 真正区分两种模型（保守模型下 simulateCrash 对失败写无
     /// 实际效果，钉不住重启语义）。全量迁移/拦截测试的最终
     /// 回归在 CI 跑（本地无 JDK）。
