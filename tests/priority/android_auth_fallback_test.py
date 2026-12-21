@@ -97,12 +97,18 @@ def main():
 
     write_entry = _re.compile(r"(?:\bsetNeeds\w*\s*\(|::\s*setNeeds\w*)")
     offenders = []
-    for path in sorted((root / "android").rglob("*")):
+    android_root = root / "android"
+    for path in sorted(android_root.rglob("*")):
         if path.suffix not in (".kt", ".java") or not path.is_file():
             continue
-        if "build" in path.parts or ".gradle" in path.parts:
+        # 构建产物排除按 android 相对路径段判断：用绝对路径
+        # parts 时仓库若位于名为 build/.gradle 的目录下整树会被
+        # 跳过、守门静默失效。相对段只排除 android 树内的
+        # Gradle 构建输出目录（*/build、.gradle）。
+        rel_parts = path.relative_to(android_root).parts
+        if "build" in rel_parts or ".gradle" in rel_parts:
             continue
-        text = path.read_text(encoding="utf-8", errors="ignore")
+        text = path.read_text(encoding="utf-8", errors="replace")
         if write_entry.search(text):
             offenders.append(str(path.relative_to(root)))
     assert not offenders, f"setNeeds 写 false 入口被重新引入: {offenders}"
@@ -121,14 +127,28 @@ def main():
     assert 'val committed = prefs.edit().putBoolean(newKey, value)' in store
     # 重试分支本身须存在（不只写法存在）：两处迁移写各有
     # if (!committed) 重试，commitMarker 内两次 commit（首次+重试）。
-    # 局限：文本计数可被注释/死代码满足，只作源级辅助守门；重试
-    # 行为本身由 AuthStoreMigrationTest 三处写失败用例覆盖
-    # （失败返回明文/旧值、重启后重试成功）。
-    assert store.count('if (!committed)') >= 2
-    assert store.count('putBoolean(key, true).commit()') >= 2
+    # 计数前剥离注释（整行 //、# 与行尾 //），防注释文本凑数；
+    # 局限：剥离后文本计数仍可被死代码满足，只作源级辅助守门；
+    # 重试行为本身由 AuthStoreMigrationTest 三处写失败用例覆盖
+    # （真实 SP 失败模型：同进程内存已应用、重启后重试成功）。
+    def strip_comments(text):
+        kept = []
+        for line in text.splitlines():
+            stripped = line.lstrip()
+            if stripped.startswith("//") or stripped.startswith("#"):
+                continue
+            idx = line.find("//")
+            if idx > 0 and line[idx - 1] != ":":
+                line = line[:idx]
+            kept.append(line)
+        return "\n".join(kept)
+
+    store_code = strip_comments(store)
+    assert store_code.count('if (!committed)') >= 2
+    assert store_code.count('putBoolean(key, true).commit()') >= 2
     # needsRepair 新键命中补标记：saveToken/markNeedsRepair/needsRepair
     # 三处写 RepairPrefix migrated 标记。
-    assert store.count('putBoolean(migratedKey(RepairPrefix, canonical), true)') >= 3
+    assert store_code.count('putBoolean(migratedKey(RepairPrefix, canonical), true)') >= 3
     # 显式 Authorization 只在核验端点放行修复守卫：通用放行会让
     # 修复态下任意业务路径凭自带头绕过守卫。
     assert 'fun isCredentialVerificationPath(encodedPath: String, basePath: String): Boolean' in api

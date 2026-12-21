@@ -154,10 +154,11 @@ class AuthStoreMigrationTest {
         assertFalse(fake.contains(oldKey))
     }
 
-    // token 槽位迁移写失败路径：迁移 commit 失败时本次读返回
-    // 明文（不抛错）；落盘状态未变，重启后下次读取重试迁移成功。
-    // 真实 SP 失败时内存可能已应用、同进程不重试，故断言经
-    // simulateCrash 钉重启后语义（见 FakeSharedPreferences 注释）。
+    // token 槽位迁移写失败路径（真实 SP 失败模型：commit 失败
+    // 时内存已应用、仅落盘失败）：本次读返回明文（不抛错），
+    // 同进程内存已是迁移后状态（新键在、旧键已删，不再重试
+    // 迁移）；落盘状态未变，模拟重启回滚内存后旧键仍在，
+    // 重启后下次读取重试迁移成功落盘。
     @Test
     fun migrationCommitFailureRetainsLegacyAndRetries() {
         val baseUrl = "HTTP://MyHost:1"
@@ -167,7 +168,13 @@ class AuthStoreMigrationTest {
             .putString(oldKey, AuthCrypto.encrypt(key, "legacy-token", legacyCanonical(baseUrl)))
             .commit()
 
+        fake.applyMemoryOnCommitFailure = true
         fake.failCommits = true
+        assertEquals("legacy-token", AuthStore.tokenFor(baseUrl))
+        // 同进程：迁移写已应用到内存视图（新键在、旧键已删），
+        // 再次读走新键、不再触发迁移重试。
+        assertTrue(fake.contains(migratedKey))
+        assertFalse(fake.contains(oldKey))
         assertEquals("legacy-token", AuthStore.tokenFor(baseUrl))
         // 模拟重启：内存回滚到落盘快照后，旧键仍在、新键未落盘。
         fake.simulateCrash()
@@ -180,11 +187,11 @@ class AuthStoreMigrationTest {
         assertTrue(fake.contains(migratedKey))
     }
 
-    // commitMarker 写失败路径：新键命中但标记缺失时补标记 commit
-    // 失败（重试一次仍失败）——本次读明文照常返回、标记未落盘
-    // （不静默当作已落盘），重启后下次读取重试补标记成功。
-    // 真实 SP 失败时内存可能已应用、同进程不重试，故断言经
-    // simulateCrash 钉重启后语义（见 FakeSharedPreferences 注释）。
+    // commitMarker 写失败路径（真实 SP 失败模型）：新键命中但
+    // 标记缺失时补标记 commit 失败（重试一次仍失败）——本次读
+    // 明文照常返回；同进程内存已见标记（已应用、不再重试补
+    // 标记），但标记未落盘（不静默当作已落盘），模拟重启后
+    // 标记仍缺失，下次读取重试补标记成功。
     @Test
     fun markerBackfillCommitFailureReturnsPlaintextAndRetries() {
         val baseUrl = "http://myhost:1"
@@ -197,7 +204,11 @@ class AuthStoreMigrationTest {
             .commit()
         assertFalse(fake.contains(marker))
 
+        fake.applyMemoryOnCommitFailure = true
         fake.failCommits = true
+        assertEquals("tok-1", AuthStore.tokenFor(baseUrl))
+        // 同进程：补标记已应用到内存视图，再读不再重试补标记。
+        assertTrue(fake.contains(marker))
         assertEquals("tok-1", AuthStore.tokenFor(baseUrl))
         // 模拟重启：内存回滚到落盘快照后，标记仍缺失（未落盘）。
         fake.simulateCrash()
@@ -208,11 +219,11 @@ class AuthStoreMigrationTest {
         assertTrue(fake.contains(marker))
     }
 
-    // repair 槽位迁移写失败路径：旧 repair 键迁移 commit 失败时
-    // 本次读返回旧值 true、新键与标记未落盘；重启后下次读取
-    // 重试迁移成功（旧键删除、新键与标记落盘）。真实 SP 失败
-    // 时内存可能已应用、同进程不重试，故断言经 simulateCrash
-    // 钉重启后语义（见 FakeSharedPreferences 注释）。
+    // repair 槽位迁移写失败路径（真实 SP 失败模型）：旧 repair
+    // 键迁移 commit 失败时本次读返回旧值 true；同进程内存已是
+    // 迁移后状态（新键与标记在、旧键已删，不再重试迁移）；
+    // 落盘未变，模拟重启后旧键仍在、新键与标记未落盘，下次
+    // 读取重试迁移成功。
     @Test
     fun repairMigrationCommitFailureReturnsLegacyValueAndRetries() {
         val baseUrl = "HTTP://MyHost:1"
@@ -220,7 +231,13 @@ class AuthStoreMigrationTest {
         val marker = "auth.migrated.repair." + sha256(AuthStore.canonicalBase(baseUrl))
         fake.edit().putBoolean(oldKey, true).commit()
 
+        fake.applyMemoryOnCommitFailure = true
         fake.failCommits = true
+        assertTrue(AuthStore.needsRepair(baseUrl))
+        // 同进程：迁移写已应用到内存视图，再读走新键不再重试。
+        assertTrue(fake.contains(newKey("auth.repair.", baseUrl)))
+        assertTrue(fake.contains(marker))
+        assertFalse(fake.contains(oldKey))
         assertTrue(AuthStore.needsRepair(baseUrl))
         // 模拟重启：内存回滚到落盘快照后，旧键仍在、新键与标记未落盘。
         fake.simulateCrash()
@@ -315,6 +332,39 @@ class AuthStoreMigrationTest {
         assertNull(AuthStore.tokenFor(baseUrl))
     }
 
+    // 非 canonical 拼写（大写 scheme/host + 尾斜杠）行为：旧键
+    // 以该拼写布置时，同拼写读取触发迁移（旧键删除、新键与
+    // 标记落盘）；随后以 canonical 拼写 clearToken，tombstone
+    // 使非 canonical 拼写的遗留旧键也不能复活且被读路径清扫。
+    @Test
+    fun nonCanonicalSpellingLegacyMigratesAndClears() {
+        val nonCanonical = "HTTP://MyHost:1/"
+        val canonicalSpelling = "http://myhost:1"
+        assertEquals(
+            AuthStore.canonicalBase(canonicalSpelling),
+            AuthStore.canonicalBase(nonCanonical),
+        )
+        val oldKey = legacyKey("auth.token.", nonCanonical)
+        val migratedKey = newKey("auth.token.", nonCanonical)
+        fake.edit()
+            .putString(oldKey, AuthCrypto.encrypt(key, "tok-1", legacyCanonical(nonCanonical)))
+            .commit()
+
+        assertEquals("tok-1", AuthStore.tokenFor(nonCanonical))
+        assertFalse(fake.contains(oldKey))
+        assertTrue(fake.contains(migratedKey))
+        assertEquals("tok-1", AuthStore.tokenFor(canonicalSpelling))
+
+        // 重新布置非 canonical 拼写旧键后以 canonical 拼写清除：
+        // tombstone 阻止复活，读路径顺带清扫该拼写旧键。
+        fake.edit()
+            .putString(oldKey, AuthCrypto.encrypt(key, "tok-1", legacyCanonical(nonCanonical)))
+            .commit()
+        AuthStore.clearToken(canonicalSpelling)
+        assertNull(AuthStore.tokenFor(nonCanonical))
+        assertFalse(fake.contains(oldKey))
+    }
+
     // 惰性补标记用 commit 同步落盘：崩溃（丢弃待落盘 apply）后
     // 标记仍在，新键随后损坏也不能借其他拼写的旧键复活。Fake 的
     // commit 快照模型能区分 apply/commit：若生产误改回 apply，
@@ -401,20 +451,20 @@ class AuthStoreMigrationTest {
     /// 是落盘快照。commit 成功两处同应用；apply 只应用内存视图
     /// （待落盘）；simulateCrash 把内存视图回滚到落盘快照，模拟
     /// 进程被杀时待落盘 apply 丢失——由此能区分生产写标记用
-    /// commit 还是 apply。failCommits 时 commit 返回 false 且两处
-    /// 都不应用。与真实 SharedPreferences 的差异须注意：真实
-    /// commit 失败时内存视图通常已应用、仅落盘失败——同进程
-    /// 后续读看到的是新状态、不会重试迁移，只有进程重启后
-    /// 内存回滚到落盘状态才会重试。本 Fake 保守地两处都不应用，
-    /// 故写失败用例的断言只钉两种模型共有的语义：本次读返回
-    /// 明文/旧值（不抛错），且落盘状态未变、重启后下次读取
-    /// 重试成功；同进程内存可见性差异不在本套件覆盖内（需真实
-    /// SP 或 Robolectric 才能验）。全量迁移/拦截测试的最终回归
-    /// 在 CI 跑（本地无 JDK）。
+    /// commit 还是 apply。failCommits 时 commit 返回 false；默认
+    /// 保守模型两处都不应用。applyMemoryOnCommitFailure 置位时
+    /// 改真实 SharedPreferences 失败模型：commit 失败仍把更新
+    /// 应用到内存视图、仅落盘快照不变——同进程后续读看到新
+    /// 状态、不再重试迁移，simulateCrash 后内存回滚到落盘状态
+    /// 才重试。三处写失败用例在此模式下运行，真正区分两种
+    /// 模型（保守模型下 simulateCrash 对失败写无实际效果，
+    /// 钉不住重启语义）。全量迁移/拦截测试的最终回归在 CI 跑
+    /// （本地无 JDK）。
     private class FakeSharedPreferences : SharedPreferences {
         private val values = mutableMapOf<String, Any?>()
         private val persisted = mutableMapOf<String, Any?>()
         var failCommits: Boolean = false
+        var applyMemoryOnCommitFailure: Boolean = false
 
         fun simulateCrash() {
             values.clear()
@@ -485,8 +535,13 @@ class AuthStoreMigrationTest {
             }
 
             override fun commit(): Boolean {
-                // 写失败时不应用任何更新（内存与落盘都不动）。
-                if (failCommits) return false
+                // 写失败：保守模型两处都不应用；真实 SP 模型
+                // （applyMemoryOnCommitFailure）内存已应用、仅
+                // 落盘失败，simulateCrash 后回滚。
+                if (failCommits) {
+                    if (applyMemoryOnCommitFailure) applyTo(values)
+                    return false
+                }
                 applyTo(values)
                 applyTo(persisted)
                 return true
