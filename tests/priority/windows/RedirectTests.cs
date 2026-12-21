@@ -69,6 +69,9 @@ internal static class RedirectTests
 
     // 排空中止形态白名单：仅客户端 EOF（EndOfStreamException）
     // 与令牌取消（OperationCanceledException，含子类）放行。
+    // 仅判顶层异常类型，不沿 InnerException 链穿透：客户端
+    // EOF 若被包装进 IOException，顶层为 IOException 即不
+    // 放行（诊断串 DescribeAbort 沿链展开，判定口径刻意更窄）。
     // Abort=null 表示成功读取（或 accept 超时），不在白名单
     // 内：IsClientAbort(null)=false，成功读取不会被误判为中止
     // 通过；调用方只在中止路径（drained=null）断言形态，成功
@@ -87,7 +90,7 @@ internal static class RedirectTests
     // 重置被 IOException 包装时，顶层 HResult 通常是通用的
     // COR_E_IO（0x80131620），套接字错误码（如 10054）在内层
     // SocketException 里——只打印顶层值会误导判定。故沿
-    // InnerException 链逐层打印类型全名与 HResult，首个
+    // InnerException 链逐层打印类型全名与 HResult，每个
     // SocketException 另附 SocketErrorCode 数值（如 10054）。
     // 裸 IOException 不在白名单内，断言失败时凭此串区分是
     // 客户端重置还是服务端 IO 故障，再决定是否扩白名单——
