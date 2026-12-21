@@ -1,10 +1,25 @@
 package com.oas.oasx.mobile.net
 
+import android.content.SharedPreferences
+import com.oas.oasx.mobile.data.AuthStore
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import okhttp3.Call
+import okhttp3.Connection
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 
@@ -15,6 +30,8 @@ class BackendGateTest {
     private var previousAllowInsecure = false
     private lateinit var previousRepairFlagReader: (String) -> Boolean
     private lateinit var previousTokenProvider: (String) -> String?
+    private var previousPrefsOverride: SharedPreferences? = null
+    private var previousMasterKeyOverride: (() -> SecretKey)? = null
 
     @Before
     fun setUp() {
@@ -22,6 +39,8 @@ class BackendGateTest {
         previousAllowInsecure = Api.allowInsecureBackend
         previousRepairFlagReader = Api.repairFlagReader
         previousTokenProvider = Api.tokenProvider
+        previousPrefsOverride = AuthStore.prefsOverride
+        previousMasterKeyOverride = AuthStore.masterKeyOverride
         // updateBackend/withCredentialGate 本身不触达 AuthStore/
         // prefs()（只动 rotationLock 与 backendConfig）；注入仅为
         // 隔离单例 Api 被其他测试类残留的接缝状态。
@@ -33,6 +52,8 @@ class BackendGateTest {
     fun tearDown() {
         Api.repairFlagReader = previousRepairFlagReader
         Api.tokenProvider = previousTokenProvider
+        AuthStore.prefsOverride = previousPrefsOverride
+        AuthStore.masterKeyOverride = previousMasterKeyOverride
         assertTrue(Api.updateBackend(previousBaseUrl, previousAllowInsecure))
     }
 
@@ -103,13 +124,205 @@ class BackendGateTest {
         assertFalse(Api.repairGuardBlocks(false, "/tasks/list", "", false))
     }
 
-    /// 逃生口前提：凭据门只做串行化、不查修复态守卫，修复态下
-    /// 本地清除（clearToken）可在门内执行，不被守卫阻断。
+    /// 逃生口真实路径：凭据门只做串行化、不查修复态守卫，修复态下
+    /// 经门内 clearToken 真实清除本地凭据（旧用例只验 lambda 执行、
+    /// 未验清除结果）。repairFlagReader 改写由 tearDown 还原。
     @Test
     fun credentialGateRunsLocalClearWhileRepairNeeded() {
+        val base = "http://127.0.0.1:22288"
+        AuthStore.prefsOverride = FakeSharedPreferences()
+        val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        AuthStore.masterKeyOverride = { key }
+
+        AuthStore.saveToken(base, "tok-1")
+        AuthStore.markNeedsRepair(base)
+        Api.repairFlagReader = { AuthStore.needsRepair(it) }
+        assertTrue(AuthStore.needsRepair(base))
+
+        Api.withCredentialGate { AuthStore.clearToken(base) }
+
+        assertFalse(AuthStore.hasToken(base))
+        assertFalse(AuthStore.needsRepair(base))
+    }
+
+    /// 拦截器接线（SF-2）：纯函数 repairGuardBlocks 已有用例，此处
+    /// 直调 authInterceptor 验证接线——参数顺序、显式 Authorization
+    /// 放行、pair 不带凭据、revoke 带凭据、伪装路径不豁免。接线
+    /// 写反（如 basePath/encodedPath 互换）纯函数用例测不出来。
+    @Test
+    fun authInterceptorWiresRepairGuardAndTokenAttachment() {
+        val base = "http://127.0.0.1:22288"
         Api.repairFlagReader = { true }
-        var ran = false
-        Api.withCredentialGate { ran = true }
-        assertTrue(ran)
+        Api.tokenProvider = { "tok-1" }
+
+        fun request(path: String, method: String = "GET", explicitAuthorization: String? = null): Request {
+            val builder = Request.Builder()
+                .url("$base$path")
+                .method(method, if (method == "GET") null else "".toRequestBody())
+            if (explicitAuthorization != null) {
+                builder.header("Authorization", explicitAuthorization)
+            }
+            return builder.build()
+        }
+
+        fun assertBlocked(req: Request, config: Api.BackendConfig = Api.BackendConfig(base, true)) {
+            try {
+                Api.authInterceptor { config }.intercept(FakeChain(req))
+                fail("预期抛出 RepairGuardException")
+            } catch (_: Api.RepairGuardException) {
+                // 修复态守卫阻断普通请求，符合预期。
+            }
+        }
+
+        assertBlocked(request("/tasks/list"))
+
+        val pairChain = FakeChain(request("/auth/pair", "POST"))
+        Api.authInterceptor { Api.BackendConfig(base, true) }.intercept(pairChain)
+        assertNull(pairChain.proceededRequest?.header("Authorization"))
+
+        val revokeChain = FakeChain(request("/auth/revoke", "POST"))
+        Api.authInterceptor { Api.BackendConfig(base, true) }.intercept(revokeChain)
+        assertEquals("Bearer tok-1", revokeChain.proceededRequest?.header("Authorization"))
+
+        assertBlocked(request("/x/auth/revoke"))
+
+        val explicitChain = FakeChain(request("/tasks/list", explicitAuthorization = "Bearer explicit"))
+        Api.authInterceptor { Api.BackendConfig(base, true) }.intercept(explicitChain)
+        assertEquals("Bearer explicit", explicitChain.proceededRequest?.header("Authorization"))
+
+        Api.repairFlagReader = { false }
+        val normalChain = FakeChain(request("/tasks/list"))
+        Api.authInterceptor { Api.BackendConfig(base, true) }.intercept(normalChain)
+        assertEquals("Bearer tok-1", normalChain.proceededRequest?.header("Authorization"))
+
+        Api.repairFlagReader = { true }
+        val apiBase = "$base/api"
+        val apiPairChain = FakeChain(request("/api/auth/pair", "POST"))
+        Api.authInterceptor { Api.BackendConfig(apiBase, true) }.intercept(apiPairChain)
+        assertNull(apiPairChain.proceededRequest?.header("Authorization"))
+
+        assertBlocked(request("/auth/pair", "POST"), Api.BackendConfig(apiBase, true))
+    }
+
+    /// 直调拦截器的假链：记录 proceed 收到的请求，返回 200 空响应。
+    private class FakeChain(
+        private val originalRequest: Request,
+    ) : Interceptor.Chain {
+        var proceededRequest: Request? = null
+            private set
+
+        override fun request(): Request = originalRequest
+
+        override fun proceed(request: Request): Response {
+            proceededRequest = request
+            return Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .build()
+        }
+
+        override fun connection(): Connection? = null
+
+        override fun call(): Call = OkHttpClient().newCall(originalRequest)
+
+        override fun connectTimeoutMillis(): Int = 0
+
+        override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+
+        override fun readTimeoutMillis(): Int = 0
+
+        override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+
+        override fun writeTimeoutMillis(): Int = 0
+
+        override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+    }
+
+    /// AuthStore 测试注入用内存 SharedPreferences（与迁移测试同语义：
+    /// commit 同步应用、put null 删键）。
+    private class FakeSharedPreferences : SharedPreferences {
+        private val values = mutableMapOf<String, Any?>()
+
+        override fun getAll(): Map<String, *> = values.toMap()
+
+        override fun getString(key: String, defValue: String?): String? =
+            values[key] as? String ?: defValue
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String, defValues: MutableSet<String>?): MutableSet<String>? =
+            (values[key] as? Set<String>)?.toMutableSet() ?: defValues
+
+        override fun getInt(key: String, defValue: Int): Int = values[key] as? Int ?: defValue
+        override fun getLong(key: String, defValue: Long): Long = values[key] as? Long ?: defValue
+        override fun getFloat(key: String, defValue: Float): Float = values[key] as? Float ?: defValue
+        override fun getBoolean(key: String, defValue: Boolean): Boolean =
+            values[key] as? Boolean ?: defValue
+
+        override fun contains(key: String): Boolean = values.containsKey(key)
+
+        override fun edit(): SharedPreferences.Editor = FakeEditor()
+
+        override fun registerOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?
+        ) = Unit
+
+        override fun unregisterOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?
+        ) = Unit
+
+        private inner class FakeEditor : SharedPreferences.Editor {
+            private val updates = mutableMapOf<String, Any?>()
+            private val removals = mutableSetOf<String>()
+            private var clearAll = false
+
+            override fun putString(key: String, value: String?): SharedPreferences.Editor =
+                applyUpdate(key, value)
+
+            override fun putStringSet(
+                key: String,
+                value: MutableSet<String>?
+            ): SharedPreferences.Editor = applyUpdate(key, value?.toSet())
+
+            override fun putInt(key: String, value: Int): SharedPreferences.Editor = applyUpdate(key, value)
+
+            override fun putLong(key: String, value: Long): SharedPreferences.Editor = applyUpdate(key, value)
+
+            override fun putFloat(key: String, value: Float): SharedPreferences.Editor = applyUpdate(key, value)
+
+            override fun putBoolean(key: String, value: Boolean): SharedPreferences.Editor =
+                applyUpdate(key, value)
+
+            override fun remove(key: String): SharedPreferences.Editor {
+                updates.remove(key)
+                removals.add(key)
+                return this
+            }
+
+            override fun clear(): SharedPreferences.Editor {
+                clearAll = true
+                return this
+            }
+
+            override fun commit(): Boolean {
+                if (clearAll) values.clear()
+                removals.forEach(values::remove)
+                updates.forEach { (k, v) ->
+                    if (v == null) values.remove(k) else values[k] = v
+                }
+                return true
+            }
+
+            override fun apply() {
+                commit()
+            }
+
+            private fun applyUpdate(key: String, value: Any?): SharedPreferences.Editor {
+                removals.remove(key)
+                updates[key] = value
+                return this
+            }
+        }
     }
 }
