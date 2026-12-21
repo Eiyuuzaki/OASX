@@ -336,8 +336,8 @@ internal static class RedirectTests
 
         // ⑥ 订阅摘除代次守卫（SF-6）：DetachLinesHandlerIfCurrent 只
         // 摘实例同一的 handler，旧代次 Start 失败的 catch 不会把新
-        // 代次已挂上的订阅摘掉致日志静默丢失；含旧代次迟到摘除的
-        // 真实竞态路径与 SSE 投递验证。
+        // 代次已挂上的订阅摘掉致日志静默丢失；含旧代次迟到摘除
+        // （闸门排序）路径与 SSE 投递验证。
         {
             var page = new LogPage();
             var handlerField = typeof(LogPage).GetField("_linesHandler", Private)!;
@@ -359,12 +359,14 @@ internal static class RedirectTests
             detachMethod.Invoke(page, [handlerA]);
             Check(handlerField.GetValue(page) is null, "摘除当前 handler 后字段置空");
 
-            // 真实竞态路径（多线程交错）：旧代次 handlerA 已挂载，
+            // 迟到摘除路径（闸门排序）：旧代次 handlerA 已挂载，
             // 旧代次 Start 失败的 catch 在独立线程被闸门拦住；
             // 主线程按生产 StartStreamForSelection 口径摘旧挂新
             // （字段先指向 handlerB）后放闸，旧 catch 迟到执行
             // DetachLinesHandlerIfCurrent(handlerA)——新订阅不得被
-            // 误摘，且真实 SSE 投递只到 handlerB。
+            // 误摘，且真实 SSE 投递只到 handlerB。闸门保证的是
+            // 确定性的「迟到摘除」时序，非并发交错竞态；摘除与
+            // 挂载的并发窗口由实例同一性守卫本身覆盖（上方两例）。
             var idField = typeof(LogPage).GetField("_streamConnectionId", Private)!;
             var writeMethod = typeof(LogPage).GetMethod("WriteStreamConnectionId", Private)!;
             long ReadId() => (long)idField.GetValue(page)!;
@@ -385,16 +387,23 @@ internal static class RedirectTests
             using var catchGate = new ManualResetEventSlim(false);
             var oldCatch = Task.Run(() =>
             {
-                catchGate.Wait();
+                if (!catchGate.Wait(Limit)) throw new TimeoutException("旧代次 catch 闸门等待超时");
                 detachMethod.Invoke(page, [raceHandlerA]);
             });
 
-            // 生产口径：先摘旧订阅，再字段指向新 handler 并挂载。
-            stream.LinesReceived -= raceHandlerA;
-            handlerField.SetValue(page, raceHandlerB);
-            stream.LinesReceived += raceHandlerB;
-
-            catchGate.Set();
+            try
+            {
+                // 生产口径：先摘旧订阅，再字段指向新 handler 并挂载。
+                stream.LinesReceived -= raceHandlerA;
+                handlerField.SetValue(page, raceHandlerB);
+                stream.LinesReceived += raceHandlerB;
+            }
+            finally
+            {
+                // 闸门释放入 finally：主线程步骤抛错时后台线程不
+                // 永久阻塞，异常经 await oldCatch 可观察。
+                catchGate.Set();
+            }
             await oldCatch;
             Check(ReferenceEquals(handlerField.GetValue(page), raceHandlerB),
                 "旧代次迟到摘除不误伤新代次 handler");
@@ -402,17 +411,17 @@ internal static class RedirectTests
             try
             {
                 var raceGen = stream.Start("oas1", id => writeMethod.Invoke(page, [id]));
-                Check(raceGen > 0, "竞态用例流启动代次为正");
-                Check(ReadId() == raceGen, "竞态用例代次字段已写入");
+                Check(raceGen > 0, "迟到摘除用例流启动代次为正");
+                Check(ReadId() == raceGen, "迟到摘除用例代次字段已写入");
 
                 using (var request = await server.NextAsync())
                 {
-                    Check(request.Line.StartsWith("GET /logs/oas1/stream"), "竞态用例日志流请求已发出");
-                    request.Json("event: lines\ndata: {\"lines\":[\"竞态日志\"]}\n\n");
+                    Check(request.Line.StartsWith("GET /logs/oas1/stream"), "迟到摘除用例日志流请求已发出");
+                    request.Json("event: lines\ndata: {\"lines\":[\"迟到摘除日志\"]}\n\n");
                 }
 
                 var raceLines = await newReceived.Task.WaitAsync(Limit);
-                Check(raceLines.SequenceEqual(["竞态日志"]),
+                Check(raceLines.SequenceEqual(["迟到摘除日志"]),
                     "迟到摘除后新代次订阅仍投递");
                 Check(System.Threading.Volatile.Read(ref oldReceived) == 0,
                     "迟到摘除后旧 handler 未收到投递");
@@ -425,11 +434,19 @@ internal static class RedirectTests
 
         // ⑦ 线程契约违约可观察：运行中跨线程 Start 抛
         // InvalidOperationException；停止后归属清除，可在其他
-        // 线程重新 Start。
+        // 线程重新 Start。首启请求先消费，重启动后的 NextAsync
+        // 才无歧义对应重启动的连接（首启连接留在队列会冒充）。
         await using (var logs = new OasLogStream())
         {
+            var delivered = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            logs.LinesReceived += (_, lines) => delivered.TrySetResult(lines);
+
             logs.Start("oas1");
             Check(logs.IsRunning, "违约用例流已启动");
+            // 消费首启请求且保持套接字打开至 Stop：不回复则客户端
+            // 等待响应头，不触发断线重连的第二条连接。
+            using var firstRequest = await server.NextAsync();
+            Check(firstRequest.Line.StartsWith("GET /logs/oas1/stream"), "违约用例首启流请求已发出");
 
             var crossThreadThrew = false;
             await Task.Run(() =>
@@ -449,9 +466,60 @@ internal static class RedirectTests
             logs.Stop();
             await Task.Run(() => logs.Start("oas1"));
             Check(logs.IsRunning, "停止后可在其他线程重新 Start");
-            using var request = await server.NextAsync();
-            Check(request.Line.StartsWith("GET /logs/oas1/stream"), "跨线程重启动流请求已发出");
+            using (var request = await server.NextAsync())
+            {
+                Check(request.Line.StartsWith("GET /logs/oas1/stream"), "跨线程重启动流请求已发出");
+                request.Json("event: lines\ndata: {\"lines\":[\"重启动日志\"]}\n\n");
+            }
+            var deliveredLines = await delivered.Task.WaitAsync(Limit);
+            Check(deliveredLines.SequenceEqual(["重启动日志"]), "跨线程重启动后 SSE 投递正常");
             logs.Stop();
+        }
+
+        // ⑧ 回调窗口期跨线程语义（契约统一）：窗口内 Stop 因
+        // 重入抛 InvalidOperationException（不分线程）；跨线程
+        // DisposeAsync 等待窗口关闭后正常停止，不因归属抛错。
+        await using (var logs = new OasLogStream())
+        {
+            using var inCallback = new ManualResetEventSlim(false);
+            using var releaseCallback = new ManualResetEventSlim(false);
+            var startTask = Task.Run(() => logs.Start("oas1", _ =>
+            {
+                inCallback.Set();
+                if (!releaseCallback.Wait(Limit)) throw new TimeoutException("回调释放闸门等待超时");
+            }));
+            try
+            {
+                Check(inCallback.Wait(Limit), "窗口期用例回调已进入");
+
+                var stopThrew = false;
+                try { logs.Stop(); }
+                catch (InvalidOperationException) { stopThrew = true; }
+                Check(stopThrew, "回调窗口期跨线程 Stop 因重入被拦截");
+
+                var disposeTask = Task.Run(async () => await logs.DisposeAsync());
+                // 窗口未关闭前 DisposeAsync 须在等待（上限 1s 内不完成）。
+                await Task.Delay(200);
+                Check(!disposeTask.IsCompleted, "跨线程 DisposeAsync 等待回调窗口关闭");
+
+                releaseCallback.Set();
+                await startTask.WaitAsync(Limit);
+                await disposeTask.WaitAsync(Limit);
+                Check(!logs.IsRunning, "跨线程 DisposeAsync 窗口关闭后正常停止");
+            }
+            finally
+            {
+                releaseCallback.Set();
+            }
+
+            // 排空本用例可能已建立的连接，避免污染后续用例的
+            // NextAsync：RunAsync 若在 Stop 取消前已连接，连接留在
+            // 监听队列；取消胜出则无连接。短暂轮询后有则消费。
+            for (var i = 0; i < 30 && !server.Pending; i++) await Task.Delay(10);
+            if (server.Pending)
+            {
+                using var drained = await server.NextAsync();
+            }
         }
     }
 

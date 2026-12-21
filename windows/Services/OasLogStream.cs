@@ -27,10 +27,12 @@ public sealed class OasLogStream : IAsyncDisposable
     // 读写全部在 _lifecycleGate 临界区内完成（入口检查亦入锁），
     // 不混用 Volatile 读与锁内普通写。
     private int _inStartCallback;
-    // 运行期归属线程：Start 成功启动时记录调用线程；运行中从其他
-    // 线程 Start、或回调窗口期从其他线程 Stop/Dispose 均为契约
-    // 违约，抛 InvalidOperationException 使违约可观察。流停止后
-    // 清除，下次 Start 重新记录（异步清理路径的 Stop 不受限）。
+    // 运行期归属线程：Start 成功启动时记录调用线程。运行中从
+    // 其他线程 Start 为契约违约，抛 InvalidOperationException
+    // 使违约可观察；回调窗口期 Stop 因重入抛（不分线程，见
+    // Stop）；跨线程 DisposeAsync 等待窗口关闭后正常停止（见
+    // DisposeAsync）。流停止后清除，下次 Start 重新记录（异步
+    // 清理路径的 Stop 不受限）。
     private int _ownerThreadId;
     // 回调窗口完成事件：DisposeAsync 以事件等待替代忙等。事件与流
     // 实例同生命周期（Dispose 后仍可能 Start），不 Dispose；未访问
@@ -57,17 +59,23 @@ public sealed class OasLogStream : IAsyncDisposable
     /// 过滤旧连接迟到事件。
     /// 线程模型契约：Start/Stop/DisposeAsync 由 UI 线程串行调用；
     /// onStarted 在 Start 调用方线程同步执行，回调只应做代次
-    /// 字段 CAS 写入（如 LogPage.WriteStreamConnectionId），
-    /// 不得投递或等待 UI 线程、不得阻塞——DisposeAsync 的事件
-    /// 等待不构成死锁环的前提即在于此。onStarted/测试 seam
-    /// 回调执行期间重入 Start/Stop 会被标志硬拦截，抛出
-    /// InvalidOperationException 并触发本次 Start 回滚；回调
-    /// 窗口外的并发调用不在契约内，_lifecycleGate 仅保证
-    /// cts/代次状态一致，回调标志与完成事件的转换在同一临界
-    /// 区内完成。契约违约由代码强制：运行中跨线程 Start、回调
-    /// 窗口期跨线程 Stop/Dispose 均抛 InvalidOperationException
-    /// （归属线程见 _ownerThreadId）。onStarted 抛出异常时 Start
-    /// 回滚并重新抛出，流保持未运行。</summary>
+    /// 字段单调写入（订阅方以 Interlocked.CompareExchange 实现，
+    /// 如 LogPage.WriteStreamConnectionId），不得投递或等待 UI
+    /// 线程、不得阻塞——DisposeAsync 的事件等待不构成死锁环的
+    /// 前提即在于此。onStarted/测试 seam 回调执行期间重入
+    /// Start/Stop 会被标志硬拦截，抛出 InvalidOperationException
+    /// 并触发本次 Start 回滚；回调窗口外的并发调用不在契约内，
+    /// _lifecycleGate 仅保证 cts/代次状态一致，回调标志与完成
+    /// 事件的转换在同一临界区内完成。契约违约由代码强制：运行
+    /// 中跨线程 Start 抛 InvalidOperationException；回调窗口期
+    /// Stop 因重入抛 InvalidOperationException（不分线程，窗口
+    /// 内任何 Stop 均为重入，见 Stop）；跨线程 DisposeAsync
+    /// 等待窗口关闭后正常停止（见 DisposeAsync）。归属线程绑定
+    /// 为运行期严格语义：流运行中在另一线程再次 Start（含
+    /// await 后续行换线程）会抛，调用点须保证 Start/Stop 在
+    /// 同一归属线程串行调用；停止后归属清除，异步清理路径的
+    /// Stop 不受限。onStarted 抛出异常时 Start 回滚并重新抛出，
+    /// 流保持未运行。</summary>
     public long Start(string script, Action<long>? onStarted = null)
     {
         lock (_lifecycleGate)
@@ -150,6 +158,11 @@ public sealed class OasLogStream : IAsyncDisposable
         return generation;
     }
 
+    /// <summary>停止流订阅并取消后台任务。onStarted 回调窗口期
+    /// 内调用（任何线程）因重入抛 InvalidOperationException——
+    /// 窗口内 Stop 一律按重入处理，不区分归属线程；窗口外跨
+    /// 线程 Stop 正常执行（状态转换在临界区内完成）。停止后
+    /// 清除归属线程记录。</summary>
     public void Stop()
     {
         CancellationTokenSource? cts;
@@ -326,20 +339,27 @@ public sealed class OasLogStream : IAsyncDisposable
         return [.. result];
     }
 
+    /// <summary>释放流：回调窗口期等待窗口关闭（上限 1s）后
+    /// 正常停止，跨线程调用同样等待、不因归属线程抛错；等待
+    /// 超时后 Stop 抛错暴露病理回调。窗口外等价于 Stop。</summary>
     public ValueTask DisposeAsync()
     {
         // 回调窗口期 Dispose 不得被重入守卫抛错打断：以事件等待窗口
         // 结束（上限 1s）后正常停止，替代 Thread.Yield 忙等。
         // 冻结评估：onStarted 在 Start 调用方线程同步执行且契约
-        // 只做代次字段 CAS 写入、不投递/等待 UI 线程，故 UI 线程
-        // Wait(1000) 不构成死锁环——回调完成不依赖 UI 线程放行；
-        // 串行契约下同线程的回调与 Dispose 不可能并发（回调在
-        // Start 内同步跑完才返回）。等待必在回调返回后解除，
-        // 超时只发生在回调异常阻塞路径，此时 Stop 抛错暴露。
-        // 窗口开闭与标志转换在同一临界区（见 Start），Wait 返回
-        // 时标志必已复位。1s 上限依据：契约回调只做 CAS 字段写、
-        // 正常微秒级返回，1s 为异常阻塞回调的暴露上限——超时后
-        // Stop 抛错使病理回调可观察，而非让 Dispose 无限挂起。
+        // 只做代次字段单调写入（订阅方以 Interlocked.CompareExchange
+        // 实现，如 LogPage.WriteStreamConnectionId）、不投递/等待
+        // UI 线程，故 UI 线程 Wait(1000) 不构成死锁环——回调完成
+        // 不依赖 UI 线程放行；串行契约下同线程的回调与 Dispose
+        // 不可能并发（回调在 Start 内同步跑完才返回）。同步等待
+        // 风险前提：回调不通过同步上下文回投调用线程（契约禁止
+        // 回调投递/等待 UI 线程）；若订阅方回调违反契约阻塞等待
+        // 调用线程，1s 超时后 Stop 抛错暴露。等待必在回调返回后
+        // 解除，超时只发生在回调异常阻塞路径。窗口开闭与标志
+        // 转换在同一临界区（见 Start），Wait 返回时标志必已复位。
+        // 1s 上限依据：契约回调只做代次字段单调写、不阻塞，正常
+        // 微秒级返回，1s 为异常阻塞回调的暴露上限——超时后 Stop
+        // 抛错使病理回调可观察，而非让 Dispose 无限挂起。
         // 跨线程 Dispose 在回调窗口期同样走此等待：等待解除后
         // Stop 在临界区内完成，不依赖归属线程放行。
         _callbackDone.Wait(1000);
