@@ -8,6 +8,7 @@ HttpStatusException.code；任何绕过 fail() 手写抛 HTTP 状态的路径
 3. 不存在手写 "HTTP 401" 类子串判定（401 判定走 e.code 类型比较）。
 
 判定窗口从判定点开始，依据剥离注释与字符串后的文本定位条件结束位置。
+剥离为等长替换（注释/字符串填空格、保留换行），判定点前注释/字符串不影响偏移，合成用例覆盖。
 条件后是块时窗口覆盖配平后的整个块；否则覆盖受辖语句，包括跨行语句
 及 lambda 等括号内换行。窗口内检查 fail( 调用形式，避免注释或字符串假通过。
 """
@@ -153,8 +154,11 @@ def _find_statement_end(stripped, start):
             # else 分支不属于 if 的受辖语句：深度 0 的 else 处截止，
             # 防 else 内的 fail( 假通过（如 if (...) log() else fail()）。
             if stripped.startswith("else", pos) and (
-                pos + 4 >= len(stripped)
-                or not (stripped[pos + 4].isalnum() or stripped[pos + 4] == "_")
+                (pos == 0 or not (stripped[pos - 1].isalnum() or stripped[pos - 1] == "_"))
+                and (
+                    pos + 4 >= len(stripped)
+                    or not (stripped[pos + 4].isalnum() or stripped[pos + 4] == "_")
+                )
             ):
                 return pos
 
@@ -232,6 +236,31 @@ def _run_synthetic_tests():
             "else 分支 fail 不得假通过",
             "if (!resp.isSuccessful) log() else fail(resp)\n",
             False,
+        ),
+        (
+            "判定点前行注释含假 fail 真 fail 通过",
+            "// fail(resp) 假文本\nif (!resp.isSuccessful) fail(resp)\n",
+            True,
+        ),
+        (
+            "判定点前块注释含假 fail 且真语句 throw 必须失败",
+            "/* fail(resp) */\nif (!resp.isSuccessful) throw Error()\n",
+            False,
+        ),
+        (
+            "判定点前字符串含假 fail 真 fail 通过",
+            'val s = "fail(resp)"\nif (!resp.isSuccessful) fail(resp)\n',
+            True,
+        ),
+        (
+            "判定点前字符串含假 fail 且真语句 throw 必须失败",
+            'val s = "fail(resp)"\nif (!resp.isSuccessful) throw Error()\n',
+            False,
+        ),
+        (
+            "xelse 标识符不误判 else 截止",
+            "if (!resp.isSuccessful) xelse(fail(resp))\n",
+            True,
         ),
     ]
 

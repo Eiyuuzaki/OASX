@@ -149,7 +149,8 @@ fun OasxApp(
     }
     // 启动期警告（如已保存后端应用失败）直接走 snackbar 状态展示，
     // 不经 OasSnackbar 流（流的收集器此时可能尚未挂载）。
-    androidx.compose.runtime.LaunchedEffect(Unit) {
+    // 以警告值为 key，值不变时重组不重复弹出。
+    androidx.compose.runtime.LaunchedEffect(startupWarning) {
         startupWarning?.let { snackbar.showSnackbar(it, withDismissAction = true) }
     }
 
