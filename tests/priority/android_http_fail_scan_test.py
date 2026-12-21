@@ -520,14 +520,21 @@ def _run_synthetic_tests():
             _foreign_status_sites(_sample) != [],
             f"兜底谓词应命中空白变体: {_sample!r}",
         )
-    _check(
-        _foreign_status_sites('msg.contains("HTT 401")') == [],
-        "词形不足的 HTT 不得被兜底谓词误报",
+    _ws_negative_samples = (
+        (
+            'msg.contains("HTT 401")',
+            "词形不足的 HTT 不得被兜底谓词误报",
+        ),
+        (
+            'msg.contains("http 401")',
+            "小写 http 不得被兜底谓词误报",
+        ),
     )
-    _check(
-        _foreign_status_sites('msg.contains("http 401")') == [],
-        "小写 http 不得被兜底谓词误报",
-    )
+    for _sample, _message in _ws_negative_samples:
+        _check(
+            _foreign_status_sites(_sample) == [],
+            _message,
+        )
 
     # 构造点唯一性定位断言：fail() 体内恰一处、体外零构造
     # （声明除外）；注释/字符串内构造经剥离不计数；声明前缀
@@ -645,7 +652,8 @@ def _run_synthetic_tests():
     print(
         f"合成自测通过：判定窗口 {len(cases)} 个用例、"
         f"构造定位 {len(_construction_cases)} 个用例、"
-        f"空白变体 {len(_ws_samples)} 个用例、词形负例 2 个用例，"
+        f"空白变体 {len(_ws_samples)} 个用例、"
+        f"词形负例 {len(_ws_negative_samples)} 个用例，"
         "及兜底谓词/嵌套语义/读失败自检"
     )
 
