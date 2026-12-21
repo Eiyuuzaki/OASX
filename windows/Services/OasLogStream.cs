@@ -24,6 +24,8 @@ public sealed class OasLogStream : IAsyncDisposable
     private CancellationTokenSource? _cts;
     private long _generation;
     // onStarted/测试 seam 回调执行期间置 1，重入 Start/Stop 时硬拦截。
+    // 写入与 _callbackDone 的 Reset/Set 在 _lifecycleGate 同一临界
+    // 区内完成（见 Start），入口以 Volatile.Read 快检。
     private int _inStartCallback;
     // 回调窗口完成事件：DisposeAsync 以事件等待替代忙等。事件与流
     // 实例同生命周期（Dispose 后仍可能 Start），不 Dispose；未访问
@@ -48,10 +50,17 @@ public sealed class OasLogStream : IAsyncDisposable
     /// onStarted：订阅方在回调中就绪代次字段，任何事件派发前
     /// 字段已设置，不丢首批事件。返回本次连接代次，订阅方据此
     /// 过滤旧连接迟到事件。
-    /// Start/Stop 由 UI 线程调用，以与订阅方代次字段的写入线程一致；
-    /// onStarted/测试 seam 回调执行期间重入 Start/Stop 会被标志硬拦截，
-    /// 抛出 InvalidOperationException 并触发本次 Start 回滚。
-    /// onStarted 抛出异常时 Start 回滚并重新抛出，流保持未运行。</summary>
+    /// 线程模型契约：Start/Stop/DisposeAsync 由 UI 线程串行调用；
+    /// onStarted 在 Start 调用方线程同步执行，回调只应做代次
+    /// 字段 CAS 写入（如 LogPage.WriteStreamConnectionId），
+    /// 不得投递或等待 UI 线程、不得阻塞——DisposeAsync 的事件
+    /// 等待不构成死锁环的前提即在于此。onStarted/测试 seam
+    /// 回调执行期间重入 Start/Stop 会被标志硬拦截，抛出
+    /// InvalidOperationException 并触发本次 Start 回滚；回调
+    /// 窗口外的并发调用不在契约内，_lifecycleGate 仅保证
+    /// cts/代次状态一致，回调标志与完成事件的转换在同一临界
+    /// 区内原子完成。onStarted 抛出异常时 Start 回滚并重新
+    /// 抛出，流保持未运行。</summary>
     public long Start(string script, Action<long>? onStarted = null)
     {
         if (Volatile.Read(ref _inStartCallback) != 0) throw new InvalidOperationException("onStarted 回调内不得重入 Start/Stop");
@@ -66,13 +75,21 @@ public sealed class OasLogStream : IAsyncDisposable
             IsRunning = true;
         }
         // 锁外同步回调：后台任务尚未启动，无事件可派发；
-        // 回调只应就绪订阅方字段。回调期间 _inStartCallback 置 1，
-        // 重入 Start/Stop 被硬拦截抛 InvalidOperationException，
-        // 传播至此触发回滚（Start 自身首行 Stop 发生在置位前，不受影响）。
-        // seam 同样在后台任务启动前同步执行；任一回调抛出异常均回滚，
+        // 回调只应就绪订阅方字段。回调窗口的开启（Reset+置位）
+        // 在同一临界区内完成：Reset 必先于置 1，DisposeAsync 的
+        // Wait 返回必在 finally 的 Set 之后，不会读到「标志已置
+        // 位但事件仍为完成态」的中间状态。入口 Volatile 快检只
+        // 负责拦截窗口内重入，状态一致性由临界区保证。回调期间
+        // _inStartCallback 置 1，重入 Start/Stop 被硬拦截抛
+        // InvalidOperationException，传播至此触发回滚（Start
+        // 自身首行 Stop 发生在置位前，不受影响）。seam 同样在
+        // 后台任务启动前同步执行；任一回调抛出异常均回滚，
         // 避免留下 IsRunning=true 但没有后台任务的僵尸流。
-        _callbackDone.Reset();
-        Interlocked.Exchange(ref _inStartCallback, 1);
+        lock (_lifecycleGate)
+        {
+            _callbackDone.Reset();
+            _inStartCallback = 1;
+        }
         try
         {
             onStarted?.Invoke(generation);
@@ -97,8 +114,13 @@ public sealed class OasLogStream : IAsyncDisposable
         }
         finally
         {
-            Interlocked.Exchange(ref _inStartCallback, 0);
-            _callbackDone.Set();
+            // 窗口关闭与开启同临界区：清 0 与 Set 原子完成，
+            // DisposeAsync 的 Wait 不会在标志仍置位时提前返回。
+            lock (_lifecycleGate)
+            {
+                _inStartCallback = 0;
+                _callbackDone.Set();
+            }
         }
         _ = Task.Run(async () =>
         {
@@ -292,11 +314,15 @@ public sealed class OasLogStream : IAsyncDisposable
     public ValueTask DisposeAsync()
     {
         // 回调窗口期 Dispose 不得被重入守卫抛错打断：以事件等待窗口
-        // 结束（上限 1s）后正常停止，替代 Thread.Yield 忙等。线程
-        // 模型：onStarted 在 Start 调用方线程同步执行（契约 UI 线程
-        // 调用 Start/Stop），回调只做代次字段 CAS 写入、不等待 UI
-        // 线程，事件等待不会与 UI 线程死锁；超时仍未完成属回调
-        // 死锁，Stop 将抛错暴露。
+        // 结束（上限 1s）后正常停止，替代 Thread.Yield 忙等。
+        // 冻结评估：onStarted 在 Start 调用方线程同步执行且契约
+        // 只做代次字段 CAS 写入、不投递/等待 UI 线程，故 UI 线程
+        // Wait(1000) 不构成死锁环——回调完成不依赖 UI 线程放行；
+        // 串行契约下同线程的回调与 Dispose 不可能并发（回调在
+        // Start 内同步跑完才返回）。等待必在回调返回后解除，
+        // 超时只发生在回调异常阻塞路径，此时 Stop 抛错暴露。
+        // 窗口开闭与标志转换在同一临界区（见 Start），Wait 返回
+        // 时标志必已复位。
         _callbackDone.Wait(1000);
         Stop();
         return ValueTask.CompletedTask;
