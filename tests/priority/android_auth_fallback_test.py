@@ -84,6 +84,21 @@ def main():
     assert 'catch (e: Api.RepairGuardException)' in settings
     assert 'if (!AuthStore.needsRepair(base)) throw e' not in settings
 
+    # 修复标志只置 true：写 false 入口已删除（markNeedsRepair），
+    # 防「先写 false 再读」吞遗留终态的回归靠源级断言守门。
+    assert 'fun markNeedsRepair(baseUrl: String)' in store
+    assert 'fun setNeedsRepair' not in store
+    assert 'setNeedsRepair(' not in api
+    assert 'markRepairFlag' in api
+    assert 'AuthStore.markNeedsRepair(base)' in api
+    # migrated 惰性补标记走 commit 同步落盘：apply 异步写盘时进程
+    # 被杀会丢标记，留下新键损坏+其他拼写旧键的复活窗口。
+    assert 'putBoolean(migratedMarker, true).commit()' in body
+    assert 'putBoolean(migratedMarker, true).apply()' not in body
+    # needsRepair 新键命中补标记：saveToken/markNeedsRepair/needsRepair
+    # 三处写 RepairPrefix migrated 标记。
+    assert store.count('putBoolean(migratedKey(RepairPrefix, canonical), true)') >= 3
+
     print('PASS: undecryptable token removed/unpaired; legacy-key migration with old-key deletion; migrated marker permanently closes legacy fallback; repair guard exact-exempts pair/revoke with typed rejection')
 
 

@@ -28,8 +28,9 @@ object AuthStore {
     // 也不能复活其他拼写的旧密文。
     // migrated 为永久标记、无回收路径（设计取舍：旧键回退关闭后标记本身
     // 即是状态，删除标记会重新打开复活通道）；标记写入用 commit 与凭据
-    // 同事务，读取路径惰性补标记用 apply（崩溃丢失仅推迟关闭、不影响
-    // 正确性，因旧键回退仍受 tombstone 与新键存在性约束）。
+    // 同事务，读取路径惰性补标记也用 commit 同步落盘：apply 异步写盘时
+    // 进程被杀会丢标记，留下「新键损坏+其他拼写旧键」的复活窗口；
+    // commit 返回后崩溃则没有待落盘标记可丢。
     private val lock = Any()
 
     /// 测试注入点：JVM 单元测试无 Android Context，经此注入假
@@ -78,7 +79,7 @@ object AuthStore {
             try {
                 val plaintext = AuthCrypto.decrypt(masterKey(), encoded, canonical)
                 if (!prefs.contains(migratedMarker)) {
-                    prefs.edit().putBoolean(migratedMarker, true).apply()
+                    prefs.edit().putBoolean(migratedMarker, true).commit()
                 }
                 return plaintext
             } catch (e: java.security.GeneralSecurityException) {
@@ -156,7 +157,15 @@ object AuthStore {
         val prefs = prefs()
         val canonical = canonicalBase(baseUrl)
         val newKey = repairKey(baseUrl)
-        if (prefs.contains(newKey)) return@synchronized prefs.getBoolean(newKey, false)
+        if (prefs.contains(newKey)) {
+            // 新键命中即确认新格式在用；同步补 migrated 标记（与
+            // readEncrypted 同口径），避免进程被杀丢标记后其他拼写
+            // 旧 repair 键复活。标记缺失时才 commit，常规读不写盘。
+            if (!prefs.contains(migratedKey(RepairPrefix, canonical))) {
+                prefs.edit().putBoolean(migratedKey(RepairPrefix, canonical), true).commit()
+            }
+            return@synchronized prefs.getBoolean(newKey, false)
+        }
         val oldKey = legacyRepairKey(baseUrl)
         // migrated 置位后旧 repair 键永不再读：新键缺失也直接判 false，
         // 顺带清扫本拼写旧键。
@@ -178,18 +187,19 @@ object AuthStore {
         value
     }
 
-    // 生产路径只写 true（Api 轮换身份不一致）；false 无调用点——
-    // 解除终态走 saveToken（重配对成功删 repair 键并置 migrated）与
-    // clearToken（删键+tombstone），不存在「先写 false 再读」吞遗留
-    // true 的顺序；needsRepair() 读取迁移时原样搬运旧值。
-    fun setNeedsRepair(baseUrl: String, value: Boolean) = synchronized(lock) {
+    // 不提供写 false 入口：写 false 会覆盖遗留 true 并置 migrated 使
+    // 旧键永久失效，调用顺序不当（先写 false 再读）即吞掉身份不一致
+    // 终态。解除终态统一走 saveToken（重配对成功删 repair 键并置
+    // migrated）与 clearToken（删键+tombstone）；needsRepair() 读取
+    // 迁移时原样搬运旧值。
+    fun markNeedsRepair(baseUrl: String) = synchronized(lock) {
         val canonical = canonicalBase(baseUrl)
         // 删除先于写入：规范化前后同键时 put 须后于 remove，防自删（见 saveToken）。
         check(
             prefs().edit()
                 .remove(legacyRepairKey(baseUrl))
                 .remove(tombstoneKey(RepairPrefix, canonical))
-                .putBoolean(repairKey(canonical), value)
+                .putBoolean(repairKey(canonical), true)
                 .putBoolean(migratedKey(RepairPrefix, canonical), true).commit()
         ) {
             "重新配对标志保存失败"

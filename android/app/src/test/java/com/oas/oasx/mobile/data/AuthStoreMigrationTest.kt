@@ -85,7 +85,7 @@ class AuthStoreMigrationTest {
         assertTrue(fake.getBoolean(migratedKey, false))
         assertFalse(fake.contains(oldKey))
 
-        AuthStore.setNeedsRepair(baseUrl, false)
+        AuthStore.clearToken(baseUrl)
         assertFalse(AuthStore.needsRepair(baseUrl))
     }
 
@@ -217,7 +217,7 @@ class AuthStoreMigrationTest {
         val upper = "HTTP://MyHost:1"
         val upperKey = legacyKey("auth.repair.", upper)
 
-        AuthStore.setNeedsRepair(lower, false)
+        AuthStore.markNeedsRepair(lower)
         fake.edit().remove(newKey("auth.repair.", lower)).commit()
         fake.edit().putBoolean(upperKey, true).commit()
 
@@ -240,11 +240,41 @@ class AuthStoreMigrationTest {
         assertEquals("cand", AuthStore.tokenFor(baseUrl))
         assertNull(AuthStore.pendingToken(baseUrl))
 
-        AuthStore.setNeedsRepair(baseUrl, true)
+        AuthStore.markNeedsRepair(baseUrl)
         assertTrue(AuthStore.needsRepair(baseUrl))
 
-        AuthStore.setNeedsRepair(baseUrl, false)
+        AuthStore.clearToken(baseUrl)
         assertFalse(AuthStore.needsRepair(baseUrl))
+        assertNull(AuthStore.tokenFor(baseUrl))
+    }
+
+    // 惰性补标记用 commit 同步落盘：崩溃无待落盘标记可丢，
+    // 新键随后损坏也不能借其他拼写的旧键复活。
+    @Test
+    fun migratedBackfillCommitSurvivesCrashAndBlocksOtherSpellingLegacy() {
+        val lower = "http://myhost:1"
+        val upper = "HTTP://MyHost:1"
+        val migratedMarker = "auth.migrated.token." + sha256(AuthStore.canonicalBase(lower))
+        val upperKey = legacyKey("auth.token.", upper)
+        fake.edit()
+            .putString(upperKey, AuthCrypto.encrypt(key, "upper-token", legacyCanonical(upper)))
+            .putString(
+                newKey("auth.token.", lower),
+                AuthCrypto.encrypt(key, "lower-token", legacyCanonical(lower)),
+            )
+            .commit()
+
+        // 首次新版读取：同键槽位解密成功，补标记 commit 落盘后即在。
+        assertEquals("lower-token", AuthStore.tokenFor(lower))
+        assertTrue(fake.contains(migratedMarker))
+
+        // 模拟崩溃后新键损坏：标记已落盘，旧键回退永久关闭。
+        fake.edit()
+            .putString(newKey("auth.token.", lower), "not-valid-base64%%%")
+            .commit()
+
+        assertNull(AuthStore.tokenFor(upper))
+        assertFalse(fake.contains(upperKey))
     }
 
     private fun legacyCanonical(baseUrl: String): String =

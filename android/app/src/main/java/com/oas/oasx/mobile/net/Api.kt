@@ -18,7 +18,8 @@ import okhttp3.Response
 /// 后端 HTTP 客户端：baseUrl 来自设置页（SharedPreferences 持久化）。
 /// 后端监听 0.0.0.0:22288，手机与 PC 需在同一局域网。
 object Api {
-    private data class BackendConfig(
+    /// internal 仅供 JVM 单测直调拦截器验证接线；生产仍经 newClient 装配。
+    internal data class BackendConfig(
         val baseUrl: String,
         val allowInsecureBackend: Boolean,
     )
@@ -117,7 +118,9 @@ object Api {
         chain.proceed(chain.request())
     }
 
-    private fun authInterceptor(config: () -> BackendConfig) = Interceptor { chain ->
+    /// internal 仅供 JVM 单测直调验证守卫接线（参数顺序、显式头放行、
+    /// pair 不带凭据）；生产仍经 newClient 装配。
+    internal fun authInterceptor(config: () -> BackendConfig) = Interceptor { chain ->
         val request = chain.request()
         // 请求已自带 Authorization（如显式凭据核验）时原样放行，
         // 不用当前凭据覆盖——核验候选时覆盖会把候选核验变成旧凭据核验。
@@ -382,11 +385,12 @@ object Api {
         override fun commit(candidate: String) = rotateCommit(candidate)
     }
 
-    /// 「需重新配对」标志的写入接缝：默认落 AuthStore 持久化，
+    /// 「需重新配对」终态的写入接缝：只置 true（不提供写 false 入口，
+    /// 理由见 AuthStore.markNeedsRepair）；默认落 AuthStore 持久化，
     /// JVM 测试注入内存实现（AuthStore 依赖 AndroidKeyStore）。
     @Volatile
-    var repairFlagStore: (String, Boolean) -> Unit =
-        { base, value -> AuthStore.setNeedsRepair(base, value) }
+    var markRepairFlag: (String) -> Unit =
+        { base -> AuthStore.markNeedsRepair(base) }
 
     /// 「需重新配对」标志的读取接缝：默认读取 AuthStore 持久化标志，
     /// JVM 测试注入内存实现。
@@ -577,7 +581,7 @@ object Api {
     /// 顺序不可换：先置标志再清候选，进程被杀也不会出现
     /// 「pending 已清而标志未置」的无出口状态。
     private fun identityMismatch(baseUrl: String, store: RotationStore): Nothing {
-        repairFlagStore(baseUrl, true)
+        markRepairFlag(baseUrl)
         store.clearPending(baseUrl)
         throw RotationIdentityMismatchException()
     }

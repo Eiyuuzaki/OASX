@@ -21,7 +21,7 @@ class RotationTest {
     private lateinit var originalBaseUrl: String
     private lateinit var originalRotationStore: Api.RotationStore
     private lateinit var originalRotationHttp: Api.RotationHttp
-    private lateinit var originalRepairFlagStore: (String, Boolean) -> Unit
+    private lateinit var originalMarkRepairFlag: (String) -> Unit
     private lateinit var originalRepairFlagReader: (String) -> Boolean
     private var originalAllowInsecure: Boolean = false
 
@@ -36,7 +36,7 @@ class RotationTest {
         originalAllowInsecure = Api.allowInsecureBackend
         originalRotationStore = Api.rotationStore
         originalRotationHttp = Api.rotationHttp
-        originalRepairFlagStore = Api.repairFlagStore
+        originalMarkRepairFlag = Api.markRepairFlag
         originalRepairFlagReader = Api.repairFlagReader
 
         store = FakeRotationStore()
@@ -45,9 +45,9 @@ class RotationTest {
         events.clear()
         Api.rotationStore = store
         Api.rotationHttp = http
-        Api.repairFlagStore = { _, value ->
-            needsRepair = value
-            if (value) events += "flag"
+        Api.markRepairFlag = {
+            needsRepair = true
+            events += "flag"
         }
         Api.repairFlagReader = { needsRepair }
         Api.updateBackend("http://127.0.0.1:22288", true)
@@ -58,7 +58,7 @@ class RotationTest {
         Api.updateBackend(originalBaseUrl, originalAllowInsecure)
         Api.rotationStore = originalRotationStore
         Api.rotationHttp = originalRotationHttp
-        Api.repairFlagStore = originalRepairFlagStore
+        Api.markRepairFlag = originalMarkRepairFlag
         Api.repairFlagReader = originalRepairFlagReader
     }
 
