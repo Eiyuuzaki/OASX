@@ -119,10 +119,21 @@ def main():
     # 复位时两用例结果均翻转，不会偶然通过。
     # 嵌套块注释按扩展名分语义：Kotlin 块注释可嵌套（depth
     # 计数），Java 不可嵌套（首个 */ 即结束）。nested_block
-    # 由调用点按文件后缀传入（.kt 嵌套、.java 非嵌套）；自检
-    # 与跨实现一致性样例按语义标注。按 Kotlin 语义扫 Java 文件
-    # 会把首个 */ 后的真实代码当注释吞掉而漏检，反之按 Java
-    # 语义扫 Kotlin 文件会把内层注释文本当代码而多报。
+    # 由调用点按文件后缀传入（.kt/.kts 嵌套、.java 非嵌套）；
+    # 自检与跨实现一致性样例按语义标注。按 Kotlin 语义扫 Java
+    # 文件会把首个 */ 后的真实代码当注释吞掉而漏检，反之按
+    # Java 语义扫 Kotlin 文件会把内层注释文本当代码而多报。
+    # 扫描源文件后缀仅 .kt/.kts/.java 三类（iter_source_files
+    # 同口径）；分派对未知后缀显式报错，不静默落入非嵌套分支。
+    _SOURCE_SUFFIXES = (".kt", ".kts", ".java")
+
+    def _nested_block_for_suffix(suffix):
+        if suffix in (".kt", ".kts"):
+            return True
+        if suffix == ".java":
+            return False
+        raise ValueError(f"未知源文件后缀，无块注释语义分派: {suffix!r}")
+
     def strip_comments(text, nested_block=True):
         out = []
         i, n = 0, len(text)
@@ -281,10 +292,25 @@ def main():
     # 翻转为 1），不会偶然通过。
     _check(strip_comments('val s = """a\n// if (!committed)\nb"""').count('if (!committed)') == 1, "strip_comments 多行原始字符串内 // 不剥离自检失败")
     _check(strip_comments('val s = """a\nb""" // if (!committed)').count('if (!committed)') == 0, "strip_comments 原始字符串闭合后 // 剥离自检失败")
+    # 首行原始字符串用例（与第二行用例互补）：raw 首行 // 是
+    # 字符串内容保留计数，闭合后真实代码仍计数。
+    _check(strip_comments('val s = """a // if (!committed)\nb"""\nif (!committed) {}').count('if (!committed)') == 2, "strip_comments 原始字符串首行 // 自检失败")
     # 嵌套块注释分语义自检：同一输入按 Kotlin 嵌套语义目标
     # 在注释内不计数，按 Java 非嵌套语义首个 */ 结束注释、
     # 目标为代码计数。
     _check(strip_comments('/* /* */ if (!committed) */', nested_block=False).count('if (!committed)') == 1, "strip_comments Java 非嵌套块注释自检失败")
+    # 后缀分派自检：.kts（Gradle Kotlin 脚本）与 .kt 同为嵌套
+    # 语义，.java 非嵌套；未知后缀显式报错不静默分派。
+    _check(_nested_block_for_suffix(".kt") is True, "后缀分派 .kt 应为嵌套语义")
+    _check(_nested_block_for_suffix(".kts") is True, "后缀分派 .kts 应为嵌套语义")
+    _check(_nested_block_for_suffix(".java") is False, "后缀分派 .java 应为非嵌套语义")
+    _check(strip_comments('/* /* */ if (!committed) */', nested_block=_nested_block_for_suffix(".kts")).count('if (!committed)') == 0, "strip_comments .kts 嵌套块注释自检失败")
+    try:
+        _nested_block_for_suffix(".scala")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("后缀分派未知后缀应显式报错")
 
     # 两扫描器跨实现一致性自检：本脚本 strip_comments（剥注释、
     # 保留字符串/字面量内容）与 android_http_fail_scan_test.py
@@ -327,7 +353,7 @@ def main():
     # 修复标志只置 true：写 false 入口已删除（markNeedsRepair），
     # 防「先写 false 再读」吞遗留终态的回归靠源级断言守门。
     # 守门扫描范围取 git ls-files -co --exclude-standard 下
-    # android/ 的 .kt/.java（含全部源集）：已跟踪文件与未跟踪
+    # android/ 的 .kt/.kts/.java（含全部源集）：已跟踪文件与未跟踪
     # 未忽略文件一律入扫——范围由版本库与忽略规则定义，不
     # 依赖「build/ 仅产物」的剪枝前提：被跟踪的手写源码（含
     # build/ 下的 .kt）入扫，本地新建未 git add 的 .kt 也入扫
@@ -389,7 +415,7 @@ def main():
 
     def iter_source_files(repo_root, android_root, use_git=True):
         # 主路径：git ls-files -co --exclude-standard 列已跟踪
-        # 与未跟踪未忽略文件，取 android/ 下 .kt/.java 且工作
+        # 与未跟踪未忽略文件，取 android/ 下 .kt/.kts/.java 且工作
         # 区仍存在者（已跟踪但已删除的文件跳过）。范围由版本
         # 库与忽略规则定义：手写源码无论落在哪个目录（含
         # build/）只要被跟踪即入扫，本地新建未 add 的 .kt 也
@@ -420,7 +446,7 @@ def main():
                     if not _p:
                         continue
                     _name = _p.decode("utf-8", errors="replace")
-                    if _name.endswith((".kt", ".java")):
+                    if _name.endswith(_SOURCE_SUFFIXES):
                         _path = repo_root / _name
                         if _path.is_file():
                             _found.append(_path)
@@ -440,7 +466,7 @@ def main():
                     d for d in dirnames if d not in ("build", ".gradle")
                 ]
             for name in sorted(filenames):
-                if name.endswith((".kt", ".java")):
+                if name.endswith(_SOURCE_SUFFIXES):
                     _found.append(current / name)
         return sorted(_found)
 
@@ -463,6 +489,7 @@ def main():
             "app/build.gradle.kts",
             "app/build/generated/X.kt",
             "app/src/main/java/com/oas/build/Foo.kt",
+            "app/src/main/java/com/oas/Script.kts",
             "libs/x/build.gradle",
             "libs/x/build/Y.kt",
             "libs/x/src/main/java/com/oas/Bar.kt",
@@ -477,7 +504,9 @@ def main():
         _check(
             _found_fallback
             == {
+                "app/build.gradle.kts",
                 "app/src/main/java/com/oas/build/Foo.kt",
+                "app/src/main/java/com/oas/Script.kts",
                 "libs/x/src/main/java/com/oas/Bar.kt",
             },
             f"守门回退遍历剪枝自检失败: {sorted(_found_fallback)}",
@@ -507,8 +536,10 @@ def main():
                 == {
                     "build/X.kt",
                     ".gradle/X.kt",
+                    "app/build.gradle.kts",
                     "app/build/generated/X.kt",
                     "app/src/main/java/com/oas/build/Foo.kt",
+                    "app/src/main/java/com/oas/Script.kts",
                     "app/src/main/java/com/oas/Untracked.kt",
                     "libs/x/build/Y.kt",
                     "libs/x/src/main/java/com/oas/Bar.kt",
@@ -524,8 +555,8 @@ def main():
         text = path.read_text(encoding="utf-8", errors="replace")
         # 扫描前剥离注释：注释文本里的 setNeeds( 不是写入口，
         # 不剥会假阳性（自检见上）。块注释语义按扩展名分：
-        # .kt 嵌套、.java 非嵌套。
-        if write_entry.search(strip_comments(text, nested_block=path.suffix == ".kt")):
+        # .kt/.kts 嵌套、.java 非嵌套（未知后缀分派显式报错）。
+        if write_entry.search(strip_comments(text, nested_block=_nested_block_for_suffix(path.suffix))):
             offenders.append(str(path.relative_to(root)))
     _check(not offenders, f"setNeeds 写 false 入口被重新引入: {offenders}")
     _check('markRepairFlag' in api, "Api 修复标志接缝缺失")

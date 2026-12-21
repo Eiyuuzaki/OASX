@@ -16,6 +16,13 @@ import pathlib
 import re
 
 
+def _check(condition, message):
+    # 显式 raise 而非 assert：assert 在 python -O 下会被跳过，
+    # 自检失效会让回归静默通过（与 auth 守门同口径）。
+    if not condition:
+        raise AssertionError(message)
+
+
 def _strip_comments_and_strings(text, nested_block=True):
     """剥离注释与字符串内容，保留换行和文本长度。
 
@@ -33,9 +40,9 @@ def _strip_comments_and_strings(text, nested_block=True):
     或块配平干扰；合成用例取敏感形态（raw 内 fail 文本不得
     假通过、raw 内 } 不得截断受辖块），未建模当普通字符串
     逐行复位时两用例结果均翻转。
-    嵌套块注释按扩展名分语义：Kotlin 可嵌套（nested_block
-    计数深度），Java 不可嵌套（首个 */ 结束）；调用点按文件
-    后缀传入（本脚本扫描对象为 Api.kt，取嵌套语义）。
+    嵌套块注释按扩展名分语义：Kotlin（.kt/.kts）可嵌套
+    （nested_block 计数深度），Java 不可嵌套（首个 */ 结束）；
+    调用点按文件后缀传入（本脚本扫描对象为 Api.kt，取嵌套语义）。
     """
     result = []
     i = 0
@@ -247,8 +254,9 @@ def _assert_site_calls_fail(text, match, label):
         end = _find_statement_end(stripped, pos)
 
     window = stripped[match.start():end]
-    assert re.search(r"(?<![A-Za-z0-9_.])fail\s*\(", window), (
-        f"{label}: 含无块下一行形态的受辖语句未调用 fail()"
+    _check(
+        re.search(r"(?<![A-Za-z0-9_.])fail\s*\(", window),
+        f"{label}: 含无块下一行形态的受辖语句未调用 fail()",
     )
 
 
@@ -380,7 +388,7 @@ def _run_synthetic_tests():
     for name, text, should_pass in cases:
         matches = list(pattern.finditer(text))
         try:
-            assert matches, f"{name}: 合成文本未找到判定点"
+            _check(matches, f"{name}: 合成文本未找到判定点")
             for match in matches:
                 _assert_site_calls_fail(text, match, name)
         except AssertionError as error:
@@ -393,12 +401,16 @@ def _run_synthetic_tests():
     # 嵌套块注释分语义：Kotlin 嵌套时目标在注释内被剥离，
     # Java 非嵌套时首个 */ 结束注释、目标为代码保留。
     _nested_sample = "/* /* */ fail(resp) */"
-    assert "fail(resp)" not in _strip_comments_and_strings(_nested_sample), (
-        "Kotlin 嵌套块注释内文本应被剥离"
+    _check(
+        "fail(resp)" not in _strip_comments_and_strings(_nested_sample),
+        "Kotlin 嵌套块注释内文本应被剥离",
     )
-    assert "fail(resp)" in _strip_comments_and_strings(
-        _nested_sample, nested_block=False
-    ), "Java 非嵌套块注释首个 */ 后文本应保留"
+    _check(
+        "fail(resp)" in _strip_comments_and_strings(
+            _nested_sample, nested_block=False
+        ),
+        "Java 非嵌套块注释首个 */ 后文本应保留",
+    )
 
     print(f"合成自测通过：{len(cases)} 个用例")
 
