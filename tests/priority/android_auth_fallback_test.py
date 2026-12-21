@@ -86,17 +86,21 @@ def main():
 
     # 修复标志只置 true：写 false 入口已删除（markNeedsRepair），
     # 防「先写 false 再读」吞遗留终态的回归靠源级断言守门。
-    # 守门扫全 android 源码树，不止 store/api 两文件：任何新文件
-    # 重新引入 setNeedsRepair 调用都会被拦下。
+    # 守门扫 android/ 整树（含 .kt/.java 与全部源集），不止
+    # store/api 两文件：任何新文件重新引入 setNeeds 前缀的写入口
+    # （含 setNeedsRepair 带空格写法与改名变体）都会被拦下。
     assert 'fun markNeedsRepair(baseUrl: String)' in store
-    android_src = root / "android/app/src/main/java"
-    offenders = [
-        str(path.relative_to(root))
-        for path in sorted(android_src.rglob("*.kt"))
-        if 'setNeedsRepair(' in path.read_text(encoding="utf-8")
-        or 'fun setNeedsRepair' in path.read_text(encoding="utf-8")
-    ]
-    assert not offenders, f"setNeedsRepair 写 false 入口被重新引入: {offenders}"
+    import re as _re
+
+    write_entry = _re.compile(r"\bsetNeeds\w*\s*\(")
+    offenders = []
+    for path in sorted((root / "android").rglob("*")):
+        if path.suffix not in (".kt", ".java") or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        if write_entry.search(text):
+            offenders.append(str(path.relative_to(root)))
+    assert not offenders, f"setNeeds 写 false 入口被重新引入: {offenders}"
     assert 'markRepairFlag' in api
     assert 'AuthStore.markNeedsRepair(base)' in api
     # migrated 惰性补标记走 commit 同步落盘且检查返回值：apply
@@ -110,6 +114,10 @@ def main():
     # 迁移写同样检查 commit 返回值并重试。
     assert 'val committed = prefs.edit().putString(newKey, reEncrypted)' in body
     assert 'val committed = prefs.edit().putBoolean(newKey, value)' in store
+    # 重试分支本身须存在（不只写法存在）：两处迁移写各有
+    # if (!committed) 重试，commitMarker 内两次 commit（首次+重试）。
+    assert store.count('if (!committed)') >= 2
+    assert store.count('putBoolean(key, true).commit()') >= 2
     # needsRepair 新键命中补标记：saveToken/markNeedsRepair/needsRepair
     # 三处写 RepairPrefix migrated 标记。
     assert store.count('putBoolean(migratedKey(RepairPrefix, canonical), true)') >= 3
