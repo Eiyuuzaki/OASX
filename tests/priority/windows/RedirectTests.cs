@@ -336,7 +336,8 @@ internal static class RedirectTests
 
         // ⑥ 订阅摘除代次守卫（SF-6）：DetachLinesHandlerIfCurrent 只
         // 摘实例同一的 handler，旧代次 Start 失败的 catch 不会把新
-        // 代次已挂上的订阅摘掉致日志静默丢失。
+        // 代次已挂上的订阅摘掉致日志静默丢失；含旧代次迟到摘除的
+        // 真实竞态路径与 SSE 投递验证。
         {
             var page = new LogPage();
             var handlerField = typeof(LogPage).GetField("_linesHandler", Private)!;
@@ -357,6 +358,52 @@ internal static class RedirectTests
 
             detachMethod.Invoke(page, [handlerA]);
             Check(handlerField.GetValue(page) is null, "摘除当前 handler 后字段置空");
+
+            // 真实竞态路径：旧代次 handlerA 已挂载，新代次按生产
+            // StartStreamForSelection 口径摘旧挂新（字段先指向
+            // handlerB），随后旧代次 Start 失败的 catch 迟到执行
+            // DetachLinesHandlerIfCurrent(handlerA)——新订阅不得被
+            // 误摘，且真实 SSE 投递只到 handlerB。
+            var idField = typeof(LogPage).GetField("_streamConnectionId", Private)!;
+            var writeMethod = typeof(LogPage).GetMethod("WriteStreamConnectionId", Private)!;
+            long ReadId() => (long)idField.GetValue(page)!;
+            var oldReceived = 0;
+            var newReceived = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Action<long, string[]> raceHandlerA = (id, lines) =>
+            {
+                if (id == ReadId()) System.Threading.Interlocked.Increment(ref oldReceived);
+            };
+            Action<long, string[]> raceHandlerB = (id, lines) =>
+            {
+                if (id == ReadId()) newReceived.TrySetResult(lines);
+            };
+
+            handlerField.SetValue(page, raceHandlerA);
+            stream.LinesReceived += raceHandlerA;
+
+            // 生产口径：先摘旧订阅，再字段指向新 handler 并挂载。
+            stream.LinesReceived -= raceHandlerA;
+            handlerField.SetValue(page, raceHandlerB);
+            stream.LinesReceived += raceHandlerB;
+
+            detachMethod.Invoke(page, [raceHandlerA]);
+            Check(ReferenceEquals(handlerField.GetValue(page), raceHandlerB),
+                "旧代次迟到摘除不误伤新代次 handler");
+
+            var raceGen = stream.Start("oas1", id => writeMethod.Invoke(page, [id]));
+            Check(raceGen > 0 && ReadId() == raceGen, "竞态用例流启动并写入代次字段");
+
+            using (var request = await server.NextAsync())
+            {
+                Check(request.Line.StartsWith("GET /logs/oas1/stream"), "竞态用例日志流请求已发出");
+                request.Json("event: lines\ndata: {\"lines\":[\"竞态日志\"]}\n\n");
+            }
+
+            var raceLines = await newReceived.Task.WaitAsync(Limit);
+            Check(raceLines.SequenceEqual(["竞态日志"]) &&
+                System.Threading.Volatile.Read(ref oldReceived) == 0,
+                "迟到摘除后新代次订阅仍投递、旧 handler 未收到");
+            stream.Stop();
         }
     }
 
