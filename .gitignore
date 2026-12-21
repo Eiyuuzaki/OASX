@@ -6,8 +6,15 @@ windows/obj/
 
 # ---- Android (android/) 预留 ----
 android/.gradle/
+android/*/.gradle/
+android/*/*/.gradle/
 android/.kotlin/
-android/**/build/
+# 模块根 build/（深度限定：android/**/build/ 会误伤源码包
+# 路径段 build，如 com/oas/build/ 的手写源码被忽略、本地
+# 新建未跟踪时漏扫；深度限定只覆盖模块根产物目录）
+android/build/
+android/*/build/
+android/*/*/build/
 android/local.properties
 android/.idea/
 

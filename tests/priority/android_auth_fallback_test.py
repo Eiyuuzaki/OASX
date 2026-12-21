@@ -104,7 +104,9 @@ def main():
     # 而漏检同行写入口。字符字面量与普通字符串均不能跨行
     # （Java/Kotlin 语法），char/string 状态遇换行立即复位
     # code：未闭合的 ' 或 " 只影响本行，不会把后续整文件吞成
-    # 字面量而静默漏检。局限：Kotlin 字符串模板 "${…}" 内嵌套
+    # 字面量而静默漏检。转义不跨换行：\ 后接换行时换行不
+    # 被当转义内容消费，仍触发复位（否则转义分支吞掉换行、
+    # 状态不复位，后续行仍被当字面量）。局限：Kotlin 字符串模板 "${…}" 内嵌套
     # 引号未建模（模板内出现引号会使字符串状态提前结束）；
     # android 树内当前无此类写法（已核）。出现时守门双向都
     # 可能出错：字符串提前结束后其后 // 可能被当注释剥离而
@@ -182,7 +184,8 @@ def main():
                 continue
             if state == "string":
                 # 普通字符串不能跨行：遇换行复位 code，未闭合的
-                # " 只影响本行（同 char 状态，见下）。
+                # " 只影响本行（同 char 状态，见下）。转义不跨
+                # 换行：\ 后接换行时不消费换行，下一轮仍复位。
                 if c == "\n":
                     state = "code"
                     out.append(c)
@@ -190,7 +193,7 @@ def main():
                     i += 1
                     continue
                 out.append(c)
-                if c == "\\" and i + 1 < n:
+                if c == "\\" and i + 1 < n and text[i + 1] != "\n":
                     out.append(text[i + 1])
                     i += 2
                     continue
@@ -202,7 +205,8 @@ def main():
                 # 字符字面量：转义（\'、\\、\" 等）整段保留，
                 # 未转义的 ' 结束字面量；字面量内的 " 不开字符串
                 # 状态、// 不开注释状态。字面量不能跨行：遇换行
-                # 复位 code，未闭合的 ' 不吞后续行。
+                # 复位 code，未闭合的 ' 不吞后续行。转义不跨
+                # 换行：\ 后接换行时不消费换行，下一轮仍复位。
                 if c == "\n":
                     state = "code"
                     out.append(c)
@@ -210,7 +214,7 @@ def main():
                     i += 1
                     continue
                 out.append(c)
-                if c == "\\" and i + 1 < n:
+                if c == "\\" and i + 1 < n and text[i + 1] != "\n":
                     out.append(text[i + 1])
                     i += 2
                     continue
@@ -250,6 +254,45 @@ def main():
     _check(strip_comments("val q = 'x\n// if (!committed)").count('if (!committed)') == 0, "strip_comments 未闭合字符字面量换行复位自检失败")
     _check(strip_comments('val s = "abc\n// if (!committed)').count('if (!committed)') == 0, "strip_comments 未闭合字符串换行复位自检失败")
     _check(strip_comments('val q = \'"""\'; // if (!committed)').count('if (!committed)') == 0, "strip_comments 字面量内三引号优先级自检失败")
+    # 转义后接换行自检：\ 紧接换行时换行不得被转义分支消费，
+    # 状态仍须复位、下一行行注释仍须剥离（转义吞换行时状态
+    # 不复位，注释内计数目标会被当字面量内容误计）。
+    _check(strip_comments("val q = '\\\n// if (!committed)").count('if (!committed)') == 0, "strip_comments 字符字面量转义后接换行复位自检失败")
+    _check(strip_comments('val s = "abc\\\n// if (!committed)').count('if (!committed)') == 0, "strip_comments 字符串转义后接换行复位自检失败")
+    # 多行原始字符串自检：合法多行 """ 不得被截断——内部 //
+    # 是字符串内容不剥离（目标在原始字符串内仍计数），结束
+    # 三引号在后续行仍被识别、其后真实代码仍计数。
+    _check(strip_comments('val s = """a // if (!committed)\nb"""\nif (!committed) {}').count('if (!committed)') == 2, "strip_comments 多行原始字符串内 // 自检失败")
+    _check(strip_comments('val s = """a\nb // c\nd"""\nif (!committed) {}').count('if (!committed)') == 1, "strip_comments 多行原始字符串不截断自检失败")
+
+    # 两扫描器跨实现一致性自检：本脚本 strip_comments（剥注释、
+    # 保留字符串/字面量内容）与 android_http_fail_scan_test.py
+    # 的 _strip_comments_and_strings（等长剥注释与字符串/字面量）
+    # 是两份独立实现，注释剥离判定须一致：同一输入下注释内
+    # 计数目标在两者输出中均不得出现、真实代码中均须出现。
+    # 字符串内容方向两实现语义不同（保留 vs 剥离），不在一致性
+    # 断言内。等长剥离另断言输出长度不变。
+    import importlib.util as _ilu
+
+    _spec = _ilu.spec_from_file_location(
+        "android_http_fail_scan_test",
+        Path(__file__).resolve().parent / "android_http_fail_scan_test.py",
+    )
+    _http_scan = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_http_scan)
+    _strip_b = _http_scan._strip_comments_and_strings
+    for _sample, _expected in (
+        ('val a = "https://x" // if (!committed)\nif (!committed) {}', 1),
+        ("char q = '\"'; // if (!committed)", 0),
+        ("char q = '\"';\nif (!committed) {}", 1),
+        ("val q = 'x\n// if (!committed)", 0),
+        ("val q = '\\\n// if (!committed)", 0),
+        ("val q = '\\\nif (!committed) {}", 1),
+        ("/* /* */ if (!committed) */", 0),
+    ):
+        _check(strip_comments(_sample).count('if (!committed)') == _expected, f"跨实现一致性自检（strip_comments）失败: {_sample!r}")
+        _check(_strip_b(_sample).count('if (!committed)') == _expected, f"跨实现一致性自检（_strip_comments_and_strings）失败: {_sample!r}")
+        _check(len(_strip_b(_sample)) == len(_sample), "等长剥离长度自检失败")
 
     # 修复标志只置 true：写 false 入口已删除（markNeedsRepair），
     # 防「先写 false 再读」吞遗留终态的回归靠源级断言守门。
@@ -286,6 +329,10 @@ def main():
     # 下一行真实调用仍须触发（漏检方向）。
     _check(not write_entry.search(strip_comments("val q = 'x\n// setNeedsRepair(false)")), "未闭合字符字面量后注释内 setNeeds 不得触发写入口守门")
     _check(write_entry.search(strip_comments("val q = 'x\nsetNeedsRepair(false)")), "未闭合字符字面量后真实 setNeeds 调用须触发写入口守门")
+    # 转义后接换行（写入口方向）：\ 吞换行会使状态不复位，
+    # 下一行注释内写入口误触发、真实调用被当字面量漏检。
+    _check(not write_entry.search(strip_comments("val q = '\\\n// setNeedsRepair(false)")), "转义后接换行注释内 setNeeds 不得触发写入口守门")
+    _check(write_entry.search(strip_comments("val q = '\\\nsetNeedsRepair(false)")), "转义后接换行真实 setNeeds 调用须触发写入口守门")
     offenders = []
     android_root = root / "android"
 
@@ -316,7 +363,10 @@ def main():
         # 直接剪掉（回退路径保留此前「build/ 仅产物」前提，见
         # _is_module_root）。回退不静默：打印警告到 stderr；
         # CI 环境（CI=true）git 失败直接抛错——CI 守门范围
-        # 不得悄悄变化。
+        # 不得悄悄变化。CI 两处分支语义统一：此处 git 失败在
+        # CI 直接抛错，下方扫描范围自检 git 不可用在 CI 直接
+        # 断言失败——CI 环境守门范围与自检覆盖均不得静默降级；
+        # 本地回退/SKIP 均打印提示，不静默。
         if use_git:
             try:
                 import subprocess as _subprocess
@@ -360,7 +410,10 @@ def main():
     # 扫描范围自检（临时目录树实测）：
     # 主路径（临时 git 仓库）：已跟踪文件入扫（含 build/ 下
     # 被跟踪的 .kt 与源码包 build 段），未跟踪未忽略文件入扫，
-    # 被 .gitignore 忽略的文件不入扫。
+    # 被 .gitignore 忽略的文件不入扫。临时仓库确实执行
+    # git init（下方 _args 首条），.gitignore 排除用例
+    # （Ignored.kt）依赖之生效；git init 失败时 _git_ok=False
+    # 走 SKIP/CI 失败分支，不假通过。
     # 回退路径（use_git=False）：模块根与嵌套模块 build
     # 排除、源码包 build 段不排除、.gradle 排除。
     import tempfile as _tempfile
