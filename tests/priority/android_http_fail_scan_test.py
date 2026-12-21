@@ -424,7 +424,7 @@ def main():
     errors = (mobile / "data/ErrorsApi.kt").read_text(encoding="utf-8")
 
     status_sites = list(re.finditer(r"!\s*resp\.isSuccessful", api))
-    assert status_sites, "Api.kt 未找到 !resp.isSuccessful 判定点"
+    _check(bool(status_sites), "Api.kt 未找到 !resp.isSuccessful 判定点")
     for match in status_sites:
         line_no = api.count("\n", 0, match.start()) + 1
         line_start = api.rfind("\n", 0, match.start()) + 1
@@ -435,19 +435,19 @@ def main():
         _assert_site_calls_fail(api, match, f"非 2xx 判定点，第 {line_no} 行: {line_text}")
 
     throw_sites = re.findall(r"throw HttpStatusException\(", api)
-    assert len(throw_sites) == 1, f"HttpStatusException 构造点应仅 fail() 一处，实际 {len(throw_sites)} 处"
-    assert "private fun fail(" in api, "fail() 定义缺失"
+    _check(len(throw_sites) == 1, f"HttpStatusException 构造点应仅 fail() 一处，实际 {len(throw_sites)} 处")
+    _check("private fun fail(" in api, "fail() 定义缺失")
 
     # 手写 HTTP 状态子串判定（如 message.contains("HTTP 401")）不得存在；
     # fail() 的消息模板 "$method $path -> HTTP $code" 是唯一合法来源。
     for ln in api.splitlines():
         if "HTTP $" in ln:
-            assert "HttpStatusException(code" in ln, f"HTTP 状态字符串出现在 fail() 之外: {ln.strip()}"
-    assert 'contains("HTTP' not in api, "存在 HTTP 状态子串判定"
-    assert 'contains("401")' not in api, "存在 401 子串判定"
+            _check("HttpStatusException(code" in ln, f"HTTP 状态字符串出现在 fail() 之外: {ln.strip()}")
+    _check('contains("HTTP' not in api, "存在 HTTP 状态子串判定")
+    _check('contains("401")' not in api, "存在 401 子串判定")
 
-    assert "HttpStatusException" in errors, "ErrorsApi 未按 HttpStatusException 类型判定"
-    assert 'contains("HTTP' not in errors, "ErrorsApi 存在 HTTP 状态子串判定"
+    _check("HttpStatusException" in errors, "ErrorsApi 未按 HttpStatusException 类型判定")
+    _check('contains("HTTP' not in errors, "ErrorsApi 存在 HTTP 状态子串判定")
 
     print(f"PASS: {len(status_sites)} 个非 2xx 判定点全部经 fail() 调用形式检查，HttpStatusException 构造点唯一")
 
