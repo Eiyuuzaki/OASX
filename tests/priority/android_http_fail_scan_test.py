@@ -645,7 +645,7 @@ def _run_synthetic_tests():
     print(
         f"合成自测通过：判定窗口 {len(cases)} 个用例、"
         f"构造定位 {len(_construction_cases)} 个用例、"
-        f"空白变体 {len(_ws_samples) + 2} 个用例，"
+        f"空白变体 {len(_ws_samples)} 个用例、词形负例 2 个用例，"
         "及兜底谓词/嵌套语义/读失败自检"
     )
 
