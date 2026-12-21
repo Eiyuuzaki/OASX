@@ -4,7 +4,7 @@ describeImageError 与轮换的 401/明确拒绝判定都依赖类型化
 HttpStatusException.code；任何绕过 fail() 手写抛 HTTP 状态的路径
 都会让 401 识别失效、明确拒绝分支成死代码。本扫描锁定：
 1. Api.kt 中每个 `!resp.isSuccessful` 判定点都调用 fail(；
-2. HttpStatusException 只在 fail() 内构造（throw HttpStatusException 仅一处）；
+2. HttpStatusException 只在 fail() 内构造（类声明外构造仅一处，构造即计数）；
 3. 不存在手写 "HTTP 401" 类子串判定（401 判定走 e.code 类型比较）。
 
 判定窗口从判定点开始，依据剥离注释与字符串后的文本定位条件结束位置。
@@ -13,11 +13,21 @@ HttpStatusException.code；任何绕过 fail() 手写抛 HTTP 状态的路径
 及 lambda 等括号内换行。窗口内检查 fail( 调用形式，避免注释或字符串假通过。
 
 扫描范围依据（2026-12-21 全树 grep 实测）：HTTP 状态判定点
-（isSuccessful 判定、throw HttpStatusException 构造、HTTP 状态子串判定）
-在 android 源码树中仅存在于 Api.kt；ErrorsApi.kt 与 SettingsPage.kt
+（isSuccessful 判定、HttpStatusException 构造、HTTP 状态子串判定）
+在 android 生产源码中仅存在于 Api.kt；ErrorsApi.kt 与 SettingsPage.kt
 仅以类型化 e.code 比较消费 HttpStatusException，不构造状态。
-main() 末尾的全树兜底扫描锁定该口径：Api.kt 之外任何 .kt/.java
-出现上述判定形态即失败，范围不再依赖人工清单。
+main() 末尾的 Kotlin/Java 源码兜底扫描锁定该口径：扫描根为
+android/app/src/main（生产源码集；src/test 测试源码合法构造
+HttpStatusException 造测试夹具，不在守门范围），Api.kt 之外任何
+.kt/.java 出现已知判定形态即失败，范围不再依赖人工清单。
+已知形态（正则，构造即命中，不要求 throw）：
+\\bisSuccessful\\b、\\bHttpStatusException\\s*\\(、
+\\bcontains\\s*\\(\\s*"HTTP、\\bstartsWith\\s*\\(\\s*"HTTP。
+数值 code 比较不入谓词：resp.code 仅在 Api.kt 内传给 fail()，
+e.code 为类型化消费，Char.code 与 HTTP 无关。
+兜底谓词为字符串级保守匹配（不剥离注释与字符串）：注释或字符串
+中出现已知形态同样失败，宁可误报由人工改写注释，不漏检判定点。
+扫描跳过浅层 build/.gradle 生成目录（源码包名段 build 不受影响）。
 本脚本无后缀分派：扫描对象只有 .kt 文件，nested_block 默认 True
 即生产路径；.kts 不在本脚本扫描范围（.kts 分派由
 android_auth_fallback_test.py 负责）。变异验证的对象是默认嵌套
@@ -423,15 +433,31 @@ def _run_synthetic_tests():
         "Java 非嵌套块注释首个 */ 后文本应保留",
     )
 
-    # 全树兜底谓词：三种判定形态须命中，类型化消费不得误报。
+    # Kotlin/Java 源码兜底谓词：已知形态须命中（含限定名/空白/
+    # 无 throw 构造变体），类型化消费与词边界外标识符不得误报。
     _check(
         _foreign_status_sites("if (!resp.isSuccessful) x()") == ["isSuccessful"],
         "兜底谓词应命中 isSuccessful",
     )
     _check(
         _foreign_status_sites("throw HttpStatusException(500, m)")
-        == ["throw HttpStatusException("],
-        "兜底谓词应命中 throw HttpStatusException(",
+        == ["HttpStatusException 构造"],
+        "兜底谓词应命中 HttpStatusException 构造",
+    )
+    _check(
+        _foreign_status_sites("throw Api.HttpStatusException(500, m)")
+        == ["HttpStatusException 构造"],
+        "兜底谓词应命中限定名构造 Api.HttpStatusException(",
+    )
+    _check(
+        _foreign_status_sites("HttpStatusException (500, m)")
+        == ["HttpStatusException 构造"],
+        "兜底谓词应命中括号前空白的构造",
+    )
+    _check(
+        _foreign_status_sites("val e = HttpStatusException(500, m)")
+        == ["HttpStatusException 构造"],
+        "兜底谓词应命中无 throw 的构造（构造即命中）",
     )
     _check(
         _foreign_status_sites('if (msg.contains("HTTP 401")) x()')
@@ -439,29 +465,62 @@ def _run_synthetic_tests():
         "兜底谓词应命中 HTTP 子串判定",
     )
     _check(
+        _foreign_status_sites('if (msg.contains( "HTTP 401")) x()')
+        == ['contains("HTTP'],
+        "兜底谓词应命中括号后空白的 contains 子串判定",
+    )
+    _check(
+        _foreign_status_sites('if (msg.startsWith("HTTP")) x()')
+        == ['startsWith("HTTP'],
+        "兜底谓词应命中 startsWith 子串判定",
+    )
+    _check(
         _foreign_status_sites("catch (e: Api.HttpStatusException) { if (e.code != 401) throw e }")
         == [],
         "类型化 e.code 消费不得被兜底谓词误报",
+    )
+    _check(
+        _foreign_status_sites("assertThrows<Api.HttpStatusException> { }")
+        == [],
+        "无构造括号的类型引用不得被兜底谓词误报",
+    )
+    _check(
+        _foreign_status_sites("val ok = isSuccessfulExtra")
+        == [],
+        "词边界外的 isSuccessfulExtra 不得被兜底谓词误报",
     )
 
     print(f"合成自测通过：{len(cases)} 个用例")
 
 
-def _foreign_status_sites(text):
-    """Api.kt 之外不得出现的 HTTP 状态判定形态（全树兜底扫描谓词）。
+# Kotlin/Java 源码兜底的已知判定形态（正则）：构造即命中，
+# 限定名（Api.HttpStatusException()）、括号前空白、无 throw 的
+# 先构造后抛均在覆盖内。类型化消费（catch 后比较 e.code、
+# assertThrows<T> 类型引用）不命中。
+_FOREIGN_PATTERNS = [
+    ("isSuccessful", re.compile(r"\bisSuccessful\b")),
+    ("HttpStatusException 构造", re.compile(r"\bHttpStatusException\s*\(")),
+    ('contains("HTTP', re.compile(r'\bcontains\s*\(\s*"HTTP')),
+    ('startsWith("HTTP', re.compile(r'\bstartsWith\s*\(\s*"HTTP')),
+]
 
-    命中任一即视为绕过 fail() 的判定点：isSuccessful 判定、
-    throw HttpStatusException 构造、HTTP 状态子串判定。
-    类型化消费（catch HttpStatusException 后比较 e.code）不命中。
+
+def _foreign_status_sites(text):
+    """Api.kt 之外不得出现的 HTTP 状态判定形态（源码兜底扫描谓词）。
+
+    命中任一已知形态即视为绕过 fail() 的判定点。字符串级保守
+    匹配：不剥离注释与字符串，注释中出现已知形态同样命中
+    （口径见模块头）。
     """
-    hits = []
-    if "isSuccessful" in text:
-        hits.append("isSuccessful")
-    if "throw HttpStatusException(" in text:
-        hits.append("throw HttpStatusException(")
-    if 'contains("HTTP' in text:
-        hits.append('contains("HTTP')
-    return hits
+    return [label for label, pattern in _FOREIGN_PATTERNS if pattern.search(text)]
+
+
+def _read_source(path):
+    """读源文件；非 UTF-8 时报路径失败，不让扫描静默崩溃无定位。"""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise AssertionError(f"非 UTF-8 源文件无法扫描: {path}") from error
 
 
 def main():
@@ -469,8 +528,8 @@ def main():
 
     root = pathlib.Path(__file__).resolve().parents[2]
     mobile = root / "android/app/src/main/java/com/oas/oasx/mobile"
-    api = (mobile / "net/Api.kt").read_text(encoding="utf-8")
-    errors = (mobile / "data/ErrorsApi.kt").read_text(encoding="utf-8")
+    api = _read_source(mobile / "net/Api.kt")
+    errors = _read_source(mobile / "data/ErrorsApi.kt")
 
     status_sites = list(re.finditer(r"!\s*resp\.isSuccessful", api))
     _check(bool(status_sites), "Api.kt 未找到 !resp.isSuccessful 判定点")
@@ -483,8 +542,14 @@ def main():
         line_text = api[line_start:line_end].strip()
         _assert_site_calls_fail(api, match, f"非 2xx 判定点，第 {line_no} 行: {line_text}")
 
-    throw_sites = re.findall(r"throw HttpStatusException\(", api)
-    _check(len(throw_sites) == 1, f"HttpStatusException 构造点应仅 fail() 一处，实际 {len(throw_sites)} 处")
+    # 构造点唯一性与兜底谓词同口径（构造即命中）：类声明本身
+    # 形如 HttpStatusException(，计数时扣除声明，余下须仅 fail() 一处。
+    constructions = len(re.findall(r"\bHttpStatusException\s*\(", api))
+    declarations = len(re.findall(r"\bclass\s+HttpStatusException\s*\(", api))
+    _check(
+        constructions - declarations == 1,
+        f"HttpStatusException 构造点应仅 fail() 一处，实际 {constructions - declarations} 处",
+    )
     _check("private fun fail(" in api, "fail() 定义缺失")
 
     # 手写 HTTP 状态子串判定（如 message.contains("HTTP 401")）不得存在；
@@ -492,19 +557,36 @@ def main():
     for ln in api.splitlines():
         if "HTTP $" in ln:
             _check("HttpStatusException(code" in ln, f"HTTP 状态字符串出现在 fail() 之外: {ln.strip()}")
-    _check('contains("HTTP' not in api, "存在 HTTP 状态子串判定")
-    _check('contains("401")' not in api, "存在 401 子串判定")
+    _check(
+        not re.search(r'\bcontains\s*\(\s*"HTTP', api)
+        and not re.search(r'\bstartsWith\s*\(\s*"HTTP', api),
+        "存在 HTTP 状态子串判定",
+    )
+    _check(not re.search(r'\bcontains\s*\(\s*"401"', api), "存在 401 子串判定")
 
     _check("HttpStatusException" in errors, "ErrorsApi 未按 HttpStatusException 类型判定")
-    _check('contains("HTTP' not in errors, "ErrorsApi 存在 HTTP 状态子串判定")
+    _check(
+        not re.search(r'\bcontains\s*\(\s*"HTTP', errors)
+        and not re.search(r'\bstartsWith\s*\(\s*"HTTP', errors),
+        "ErrorsApi 存在 HTTP 状态子串判定",
+    )
 
-    # 全树兜底：Api.kt 之外不得出现 HTTP 状态判定形态（范围口径见模块头）。
+    # Kotlin/Java 源码兜底：生产源码集（android/app/src/main）内
+    # Api.kt 之外不得出现 HTTP 状态判定形态（范围口径见模块头）。
+    # 跳过浅层 build/.gradle 生成目录；深层源码包名段 build
+    # （如 com/oas/build）不跳过。
+    main_root = root / "android/app/src/main"
     api_path = (mobile / "net/Api.kt").resolve()
     foreign = []
-    for path in sorted(mobile.rglob("*")):
+    for path in sorted(main_root.rglob("*")):
         if path.suffix not in (".kt", ".java") or path.resolve() == api_path:
             continue
-        hits = _foreign_status_sites(path.read_text(encoding="utf-8"))
+        rel_parts = path.relative_to(main_root).parts
+        if rel_parts[0] in ("build", ".gradle") or (
+            len(rel_parts) > 1 and rel_parts[1] in ("build", ".gradle")
+        ):
+            continue
+        hits = _foreign_status_sites(_read_source(path))
         if hits:
             foreign.append(f"{path.relative_to(root)}: {hits}")
     _check(not foreign, f"Api.kt 之外出现 HTTP 状态判定点: {foreign}")
