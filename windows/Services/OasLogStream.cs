@@ -57,7 +57,9 @@ public sealed class OasLogStream : IAsyncDisposable
     /// onStarted：订阅方在回调中就绪代次字段，任何事件派发前
     /// 字段已设置，不丢首批事件。返回本次连接代次，订阅方据此
     /// 过滤旧连接迟到事件。
-    /// 线程模型契约：Start/Stop/DisposeAsync 由 UI 线程串行调用；
+    /// 线程模型契约：生产调用点（LogPage）在 UI 线程串行调用
+    /// Start/Stop；类语义上窗口外跨线程 Stop 合法、DisposeAsync
+    /// 跨线程等待窗口关闭，唯运行中跨线程 Start 为违约（见下）。
     /// onStarted 在 Start 调用方线程同步执行，回调只应做代次
     /// 字段单调写入（订阅方以 Interlocked.CompareExchange 实现，
     /// 如 LogPage.WriteStreamConnectionId），不得投递或等待 UI
@@ -71,11 +73,11 @@ public sealed class OasLogStream : IAsyncDisposable
     /// Stop 因重入抛 InvalidOperationException（不分线程，窗口
     /// 内任何 Stop 均为重入，见 Stop）；跨线程 DisposeAsync
     /// 等待窗口关闭后正常停止（见 DisposeAsync）。归属线程绑定
-    /// 为运行期严格语义：流运行中在另一线程再次 Start（含
-    /// await 后续行换线程）会抛，调用点须保证 Start/Stop 在
-    /// 同一归属线程串行调用；停止后归属清除，异步清理路径的
-    /// Stop 不受限。onStarted 抛出异常时 Start 回滚并重新抛出，
-    /// 流保持未运行。</summary>
+    /// 为运行期严格语义，仅约束 Start：流运行中在另一线程再次
+    /// Start（含 await 后续行换线程）会抛，调用点须保证 Start
+    /// 在归属线程串行调用；Stop 窗口外跨线程合法，停止后归属
+    /// 清除，异步清理路径的 Stop 不受限。onStarted 抛出异常时
+    /// Start 回滚并重新抛出，流保持未运行。</summary>
     public long Start(string script, Action<long>? onStarted = null)
     {
         lock (_lifecycleGate)
@@ -341,7 +343,11 @@ public sealed class OasLogStream : IAsyncDisposable
 
     /// <summary>释放流：回调窗口期等待窗口关闭（上限 1s）后
     /// 正常停止，跨线程调用同样等待、不因归属线程抛错；等待
-    /// 超时后 Stop 抛错暴露病理回调。窗口外等价于 Stop。</summary>
+    /// 超时后 Stop 抛错暴露病理回调。窗口外等价于 Stop。
+    /// 调用侧注意：本方法同步等待，UI 线程 await 调用时回调
+    /// 窗口期会阻塞 UI 最长 1s；UI 调用侧应优先 Stop（窗口外
+    /// 等价且不等待），或在后台线程调用 DisposeAsync。生产
+    /// LogPage 仅用 Stop、无 DisposeAsync 调用点。</summary>
     public ValueTask DisposeAsync()
     {
         // 回调窗口期 Dispose 不得被重入守卫抛错打断：以事件等待窗口

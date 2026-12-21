@@ -227,7 +227,11 @@ public partial class LogPage : UserControl
     }
 
     /// <summary>按当前选中脚本（重）启动日志流：停旧流、清列表、
-    /// 拉历史、订阅增量。SelectionChanged 与缓存页重 Loaded 共用。</summary>
+    /// 拉历史、订阅增量。SelectionChanged 与缓存页重 Loaded 共用。
+    /// 线程归属：入口均为 UI 线程事件；方法内 await 未用
+    /// ConfigureAwait(false)，续行回 UI 线程，故 Stop/Start 全部
+    /// 在 UI 线程串行执行，满足 OasLogStream 的归属线程契约
+    /// （运行中跨线程 Start 会抛）。新增 await 时须保持此口径。</summary>
     private async void StartStreamForSelection()
     {
         if (ScriptSelector.SelectedItem is not string script) return;

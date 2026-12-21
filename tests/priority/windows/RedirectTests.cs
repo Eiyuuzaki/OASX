@@ -366,7 +366,9 @@ internal static class RedirectTests
             // DetachLinesHandlerIfCurrent(handlerA)——新订阅不得被
             // 误摘，且真实 SSE 投递只到 handlerB。闸门保证的是
             // 确定性的「迟到摘除」时序，非并发交错竞态；摘除与
-            // 挂载的并发窗口由实例同一性守卫本身覆盖（上方两例）。
+            // 挂载的并发窗口未被测试覆盖（上方两例为顺序实例
+            // 同一性检查），守卫的并发安全性靠 ReferenceEquals
+            // 单读与字段赋值原子性论证，非本用例证明。
             var idField = typeof(LogPage).GetField("_streamConnectionId", Private)!;
             var writeMethod = typeof(LogPage).GetMethod("WriteStreamConnectionId", Private)!;
             long ReadId() => (long)idField.GetValue(page)!;
@@ -391,6 +393,7 @@ internal static class RedirectTests
                 detachMethod.Invoke(page, [raceHandlerA]);
             });
 
+            Exception? stepError = null;
             try
             {
                 // 生产口径：先摘旧订阅，再字段指向新 handler 并挂载。
@@ -398,13 +401,23 @@ internal static class RedirectTests
                 handlerField.SetValue(page, raceHandlerB);
                 stream.LinesReceived += raceHandlerB;
             }
+            catch (Exception ex)
+            {
+                stepError = ex;
+            }
             finally
             {
                 // 闸门释放入 finally：主线程步骤抛错时后台线程不
-                // 永久阻塞，异常经 await oldCatch 可观察。
+                // 永久阻塞。主线程异常先捕获暂存，随后统一 await
+                // oldCatch 使其异常也被观察（不被主线程异常掩盖
+                // 成未观察异常），最后优先抛主线程异常。
                 catchGate.Set();
             }
-            await oldCatch;
+            Exception? catchError = null;
+            try { await oldCatch; }
+            catch (Exception ex) { catchError = ex; }
+            if (stepError is not null) throw stepError;
+            if (catchError is not null) throw catchError;
             Check(ReferenceEquals(handlerField.GetValue(page), raceHandlerB),
                 "旧代次迟到摘除不误伤新代次 handler");
 
@@ -476,8 +489,9 @@ internal static class RedirectTests
             logs.Stop();
         }
 
-        // ⑧ 回调窗口期跨线程语义（契约统一）：窗口内 Stop 因
-        // 重入抛 InvalidOperationException（不分线程）；跨线程
+        // ⑧ 回调窗口期跨线程语义（契约统一）：Start 在后台线程
+        // 执行 onStarted 回调并阻塞于闸门；窗口内测试线程 Stop
+        // 因重入抛 InvalidOperationException（不分线程）；跨线程
         // DisposeAsync 等待窗口关闭后正常停止，不因归属抛错。
         await using (var logs = new OasLogStream())
         {
@@ -495,12 +509,23 @@ internal static class RedirectTests
                 var stopThrew = false;
                 try { logs.Stop(); }
                 catch (InvalidOperationException) { stopThrew = true; }
-                Check(stopThrew, "回调窗口期跨线程 Stop 因重入被拦截");
+                Check(stopThrew, "回调窗口期另一线程 Stop 因重入被拦截");
 
+                var disposeWatch = System.Diagnostics.Stopwatch.StartNew();
                 var disposeTask = Task.Run(async () => await logs.DisposeAsync());
-                // 窗口未关闭前 DisposeAsync 须在等待（上限 1s 内不完成）。
-                await Task.Delay(200);
-                Check(!disposeTask.IsCompleted, "跨线程 DisposeAsync 等待回调窗口关闭");
+                // 确定性同步点：自旋至 disposeTask 进入 Running
+                // （已在 Wait(1000) 内）再断言未完成。窗口未关闭
+                // 时 DisposeAsync 完成只有两条路径——闸门释放或
+                // Wait 满 1s 超时；观察点在 Wait 启动后远小于 1s
+                // 内且闸门未释放，未完成是必然而非时序巧合。
+                while (disposeTask.Status != TaskStatus.Running)
+                {
+                    if (disposeWatch.Elapsed > Limit)
+                        throw new TimeoutException("DisposeAsync 未进入等待");
+                    await Task.Yield();
+                }
+                Check(!disposeTask.IsCompleted && disposeWatch.ElapsedMilliseconds < 900,
+                    "跨线程 DisposeAsync 等待回调窗口关闭");
 
                 releaseCallback.Set();
                 await startTask.WaitAsync(Limit);
@@ -513,13 +538,13 @@ internal static class RedirectTests
             }
 
             // 排空本用例可能已建立的连接，避免污染后续用例的
-            // NextAsync：RunAsync 若在 Stop 取消前已连接，连接留在
-            // 监听队列；取消胜出则无连接。短暂轮询后有则消费。
-            for (var i = 0; i < 30 && !server.Pending; i++) await Task.Delay(10);
-            if (server.Pending)
-            {
-                using var drained = await server.NextAsync();
-            }
+            // NextAsync。判断在 disposeTask 完成之后：Stop 已
+            // 取消 cts，RunAsync 的 SendAsync 要么在取消前已完成
+            // 连接（连接已在监听队列），要么被取消中止（不会再
+            // 产生新连接）；以有界 accept 取走已排队连接（若
+            // 有），超时即证明无连接排队，不做轮询猜测。
+            using var drained = await server.TryNextAsync(TimeSpan.FromMilliseconds(500));
+            Check(!server.Pending, "窗口期用例排空后无残留连接");
         }
     }
 
@@ -680,6 +705,20 @@ internal static class RedirectTests
             var client = await _listener.AcceptTcpClientAsync(timeout.Token);
             try { return await LoopbackRequest.ReadAsync(client, timeout.Token); }
             catch { client.Dispose(); throw; }
+        }
+
+        // 有界 accept：超时内无连接排队返回 null（连接已被取消
+        // 中止的排空判定用，不做轮询猜测）。已 accept 但读取
+        // 失败（客户端取消后中止连接、未发请求）同样视为已排空
+        // 返回 null；真实协议断言仍走严格的 NextAsync。
+        internal async Task<LoopbackRequest?> TryNextAsync(TimeSpan timeout)
+        {
+            using var cts = new CancellationTokenSource(timeout);
+            TcpClient client;
+            try { client = await _listener.AcceptTcpClientAsync(cts.Token); }
+            catch (OperationCanceledException) { return null; }
+            try { return await LoopbackRequest.ReadAsync(client, cts.Token); }
+            catch { client.Dispose(); return null; }
         }
 
         public void Dispose() => _listener.Stop();
