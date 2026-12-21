@@ -82,6 +82,14 @@ object Api {
         return encodedPath == "$prefix/auth/pair" || encodedPath == "$prefix/auth/revoke"
     }
 
+    /// 显式凭据核验路径：verifyToken 用自带 Authorization 请求
+    /// /auth/status 核验候选凭据，这是全仓唯一的显式头通道。
+    /// 修复态下显式头只在此路径放行（见 authInterceptor）：
+    /// 通用放行会让任意业务路径凭自带头绕过修复守卫。按后端
+    /// 路径精确匹配，后缀伪装（/x/auth/status）不放行。
+    internal fun isCredentialVerificationPath(encodedPath: String, basePath: String): Boolean =
+        encodedPath == "${basePath.trimEnd('/')}/auth/status"
+
     /// 修复态守卫判定：身份不一致终态下普通请求被拦截；pair/revoke
     /// 恢复路径与 WS（SchedulerSocket 自行守卫）豁免。抽为独立判定
     /// 供 JVM 单测直接覆盖守卫行为（拦截器本身需 OkHttp 链难单测）。
@@ -122,30 +130,36 @@ object Api {
     /// pair 不带凭据）；生产仍经 newClient 装配。
     internal fun authInterceptor(config: () -> BackendConfig) = Interceptor { chain ->
         val request = chain.request()
-        // 请求已自带 Authorization（如显式凭据核验）时原样放行，
-        // 不用当前凭据覆盖——核验候选时覆盖会把候选核验变成旧凭据核验。
-        if (request.header("Authorization") != null) {
+        val backend = config()
+        val basePath = backend.baseUrl.toHttpUrlOrNull()?.encodedPath ?: ""
+        val isPairRequest = request.url.encodedPath == basePath.trimEnd('/') + "/auth/pair"
+        val isWebSocketRequest = isWebSocket(request)
+        val hasExplicitAuthorization = request.header("Authorization") != null
+        // 修复态守卫集中在拦截器：身份不一致终态下普通请求不带
+        // 死凭据出门（各页面直调 Api 的路径一并拦下），直接给出
+        // 重新配对提示。显式 Authorization 只在核验端点
+        // /auth/status 放行（候选核验须在修复态也能探活，见
+        // isCredentialVerificationPath）；pair/revoke 是恢复路径
+        // 本身，WS 由 SchedulerSocket 自行守卫，均不在此拦截。
+        // pair 判定同样按后端路径精确匹配，避免后缀伪装路径被
+        // 误判为配对请求而免带凭据。
+        val guardBlocks = repairGuardBlocks(
+            repairFlagReader(backend.baseUrl),
+            request.url.encodedPath,
+            basePath,
+            isWebSocketRequest,
+        )
+        val explicitVerification = hasExplicitAuthorization &&
+            isCredentialVerificationPath(request.url.encodedPath, basePath)
+        if (guardBlocks && !explicitVerification) {
+            throw RepairGuardException("凭据身份不一致，请在设置中重新配对")
+        }
+        if (hasExplicitAuthorization) {
+            // 请求已自带 Authorization（显式凭据核验）时原样放行，
+            // 不用当前凭据覆盖——核验候选时覆盖会把候选核验变成
+            // 旧凭据核验。
             chain.proceed(request)
         } else {
-            val backend = config()
-            val basePath = backend.baseUrl.toHttpUrlOrNull()?.encodedPath ?: ""
-            val isPairRequest = request.url.encodedPath == basePath.trimEnd('/') + "/auth/pair"
-            val isWebSocketRequest = isWebSocket(request)
-            // 修复态守卫集中在拦截器：身份不一致终态下普通请求不带
-            // 死凭据出门（各页面直调 Api 的路径一并拦下），直接给出
-            // 重新配对提示。显式 Authorization（候选核验）已在上方
-            // 分支放行；pair/revoke 是恢复路径本身，WS 由
-            // SchedulerSocket 自行守卫，均不在此拦截。pair 判定同样按
-            // 后端路径精确匹配，避免后缀伪装路径被误判为配对请求而免带凭据。
-            if (repairGuardBlocks(
-                    repairFlagReader(backend.baseUrl),
-                    request.url.encodedPath,
-                    basePath,
-                    isWebSocketRequest,
-                )
-            ) {
-                throw RepairGuardException("凭据身份不一致，请在设置中重新配对")
-            }
             val token = tokenProvider(backend.baseUrl)?.takeIf { it.isNotBlank() }
             if (token == null || isWebSocketRequest || isPairRequest) {
                 // WS 凭据走 Sec-WebSocket-Protocol（SchedulerSocket 负责），

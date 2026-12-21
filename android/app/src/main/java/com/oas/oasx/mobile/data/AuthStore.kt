@@ -79,7 +79,7 @@ object AuthStore {
             try {
                 val plaintext = AuthCrypto.decrypt(masterKey(), encoded, canonical)
                 if (!prefs.contains(migratedMarker)) {
-                    prefs.edit().putBoolean(migratedMarker, true).commit()
+                    commitMarker(prefs, migratedMarker)
                 }
                 return plaintext
             } catch (e: java.security.GeneralSecurityException) {
@@ -116,8 +116,16 @@ object AuthStore {
         }
         try {
             val reEncrypted = AuthCrypto.encrypt(masterKey(), plaintext, canonical)
-            prefs.edit().putString(newKey, reEncrypted)
+            // 迁移写检查返回值：commit 失败重试一次新编辑器；仍失败
+            // 则降级为「本次返回明文、迁移未落盘」——真实
+            // SharedPreferences 失败时内存已应用、重启后旧键仍在，
+            // 下次读取重试迁移；不得静默当作已迁移。
+            val committed = prefs.edit().putString(newKey, reEncrypted)
                 .putBoolean(migratedMarker, true).remove(oldKey).commit()
+            if (!committed) {
+                prefs.edit().putString(newKey, reEncrypted)
+                    .putBoolean(migratedMarker, true).remove(oldKey).commit()
+            }
         } catch (e: java.security.GeneralSecurityException) {
             // 重加密失败保留旧键与明文返回，下次读取再试迁移。
         } catch (e: java.security.ProviderException) {
@@ -162,7 +170,7 @@ object AuthStore {
             // readEncrypted 同口径），避免进程被杀丢标记后其他拼写
             // 旧 repair 键复活。标记缺失时才 commit，常规读不写盘。
             if (!prefs.contains(migratedKey(RepairPrefix, canonical))) {
-                prefs.edit().putBoolean(migratedKey(RepairPrefix, canonical), true).commit()
+                commitMarker(prefs, migratedKey(RepairPrefix, canonical))
             }
             return@synchronized prefs.getBoolean(newKey, false)
         }
@@ -181,9 +189,17 @@ object AuthStore {
         }
         if (oldKey == newKey || !prefs.contains(oldKey)) return@synchronized false
         val value = prefs.getBoolean(oldKey, false)
-        prefs.edit().putBoolean(newKey, value)
+        // 迁移写检查返回值：失败重试一次；仍失败降级为本次返回旧
+        // 值、迁移未落盘，下次读取重试（真实实现失败时内存已应
+        // 用、重启后旧键仍在，不静默当作已迁移）。
+        val committed = prefs.edit().putBoolean(newKey, value)
             .putBoolean(migratedKey(RepairPrefix, canonical), true)
             .remove(oldKey).commit()
+        if (!committed) {
+            prefs.edit().putBoolean(newKey, value)
+                .putBoolean(migratedKey(RepairPrefix, canonical), true)
+                .remove(oldKey).commit()
+        }
         value
     }
 
@@ -278,6 +294,15 @@ object AuthStore {
         ) {
             "配对凭据清除失败"
         }
+    }
+
+    /// migrated 标记同步落盘：commit 失败重试一次新编辑器；仍失败
+    /// 则放弃本次补标记（标记保持缺失，下次读取重试），不静默当作
+    /// 已落盘——标记缺失时旧键回退仍受 tombstone 与新键存在性约束，
+    /// 且下次成功读取会再次补标记。调用方均在 synchronized(lock) 内。
+    private fun commitMarker(prefs: SharedPreferences, key: String): Boolean {
+        if (prefs.edit().putBoolean(key, true).commit()) return true
+        return prefs.edit().putBoolean(key, true).commit()
     }
 
     private fun tombstoneKey(prefix: String, canonical: String): String =
