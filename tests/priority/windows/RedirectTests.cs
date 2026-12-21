@@ -69,10 +69,10 @@ internal static class RedirectTests
 
     // 排空中止形态白名单：仅客户端 EOF（EndOfStreamException）
     // 与令牌取消（OperationCanceledException，含子类）放行。
-    // AbortType=null 表示成功读取（或 accept 超时），不在白名单
+    // Abort=null 表示成功读取（或 accept 超时），不在白名单
     // 内：IsClientAbort(null)=false，成功读取不会被误判为中止
     // 通过；调用方只在中止路径（drained=null）断言形态，成功
-    // 路径另断言 AbortType 为 null，两形态不混同。裸
+    // 路径另断言 Abort 为 null，两形态不混同。裸
     // IOException（连接重置等形态可能以此出现）同样不放行：
     // 真出现时断言失败暴露实际类型，CI 观察 10054 类重置形态
     // 后再决定是否按 HResult 等证据扩白名单，不预先声称其为
@@ -82,14 +82,30 @@ internal static class RedirectTests
         && (typeof(EndOfStreamException).IsAssignableFrom(abortType)
             || typeof(OperationCanceledException).IsAssignableFrom(abortType));
 
-    // 中止形态诊断串：类型全名 + HResult（十六进制）。裸
-    // IOException（如 10054 类连接重置）不在白名单内，断言
-    // 失败时凭此串区分是客户端重置还是服务端 IO 故障，再
-    // 决定是否扩白名单——预期红灯而非生产故障误判。
-    private static string DescribeAbort(Type? abortType, int? abortHResult) =>
-        abortType is null
-            ? "null（无中止异常）"
-            : $"{abortType.FullName}（HResult=0x{abortHResult ?? 0:X8}）";
+    // 中止形态诊断串：异常类型全名 + HResult（十六进制）。
+    // 直接接收被吞异常本体而非拆开的类型/HResult 两值：连接
+    // 重置被 IOException 包装时，顶层 HResult 通常是通用的
+    // COR_E_IO（0x80131620），套接字错误码（如 10054）在内层
+    // SocketException 里——只打印顶层值会误导判定。故沿
+    // InnerException 链逐层打印类型全名与 HResult，首个
+    // SocketException 另附 SocketErrorCode 数值（如 10054）。
+    // 裸 IOException 不在白名单内，断言失败时凭此串区分是
+    // 客户端重置还是服务端 IO 故障，再决定是否扩白名单——
+    // 预期红灯而非生产故障误判。abort 为 null（成功读取或
+    // accept 超时，无被吞异常）时返回固定串，不打印
+    // HResult=0x00000000 误导读数。
+    private static string DescribeAbort(Exception? abort)
+    {
+        if (abort is null) return "null（无中止异常）";
+        var parts = new List<string>();
+        for (var ex = abort; ex is not null; ex = ex.InnerException)
+        {
+            parts.Add(ex is SocketException socket
+                ? $"{ex.GetType().FullName}（HResult=0x{ex.HResult:X8}，SocketErrorCode={(int)socket.SocketErrorCode}）"
+                : $"{ex.GetType().FullName}（HResult=0x{ex.HResult:X8}）");
+        }
+        return string.Join(" ← ", parts);
+    }
 
     private static Task<WebSocket> Connect(LoopbackServer server, CancellationToken ct) =>
         (Task<WebSocket>)typeof(OasScriptSocket).Assembly.GetType("OASX.Services.OriginLockedWebSocket")!
@@ -611,21 +627,21 @@ internal static class RedirectTests
             var drainedCount = 0;
             while (true)
             {
-                var (drained, accepted, abortType, abortHResult) = await server.TryNextAsync(TimeSpan.FromMilliseconds(500));
+                var (drained, accepted, abort) = await server.TryNextAsync(TimeSpan.FromMilliseconds(500));
                 if (!accepted) break;
                 drained?.Dispose();
                 // 形态断言只在中止路径执行：成功读取（drained
-                // 非空）无被吞异常，AbortType 须为 null 且不计
-                // 入中止形态——IsClientAbort(null)=false，成功
-                // 读取不会被误判为中止通过；中止路径
-                // （drained=null）AbortType 须为白名单类型。
-                // 失败消息打印类型全名与 HResult，裸
+                // 非空）无被吞异常，Abort 须为 null 且不计入
+                // 中止形态——IsClientAbort(null)=false，成功读取
+                // 不会被误判为中止通过；中止路径（drained=null）
+                // Abort 须为白名单类型。失败消息打印异常链
+                // （类型全名+HResult+内层 SocketErrorCode），裸
                 // IOException（如 10054 重置）凭此区分预期红灯
                 // 与服务端 IO 故障。
                 if (drained is null)
-                    Check(IsClientAbort(abortType), $"窗口期排空中止形态须为客户端 EOF 或令牌取消，实际 {DescribeAbort(abortType, abortHResult)}");
+                    Check(IsClientAbort(abort?.GetType()), $"窗口期排空中止形态须为客户端 EOF 或令牌取消，实际 {DescribeAbort(abort)}");
                 else
-                    Check(abortType is null, "窗口期排空成功读取连接无中止类型");
+                    Check(abort is null, "窗口期排空成功读取连接无中止异常");
                 Check(++drainedCount <= 10, "窗口期用例排空连接数有界");
             }
             Check(!server.Pending, "窗口期用例排空后无残留连接");
@@ -689,18 +705,19 @@ internal static class RedirectTests
             abortedA.Close();
             var abortedCount = 0;
             var eofCount = 0;
-            // 每条连接的中止形态（类型全名+HResult）逐条记录，
-            // eofCount 失败时整表打印，定位是慢 CI 令牌取消
-            // （时机耦合）还是裸 IOException 重置（10054）。
+            // 每条连接的中止形态（异常链：类型全名+HResult+内层
+            // SocketErrorCode）逐条记录，eofCount 失败时整表
+            // 打印，定位是慢 CI 令牌取消（时机耦合）还是裸
+            // IOException 重置（10054）。
             var abortForms = new List<string>();
             while (true)
             {
-                var (drained, accepted, abortType, abortHResult) = await server.TryNextAsync(TimeSpan.FromMilliseconds(500));
+                var (drained, accepted, abort) = await server.TryNextAsync(TimeSpan.FromMilliseconds(500));
                 if (!accepted) break;
-                abortForms.Add(DescribeAbort(abortType, abortHResult));
+                abortForms.Add(DescribeAbort(abort));
                 Check(drained is null, "多连接排空：三条连接均已被客户端中止（请求行 EOF / 请求体 EOF / 头部段 EOF），故 Request 必为 null");
-                Check(IsClientAbort(abortType), $"多连接排空中止形态须为客户端 EOF 或令牌取消，实际 {DescribeAbort(abortType, abortHResult)}");
-                if (abortType is not null && typeof(EndOfStreamException).IsAssignableFrom(abortType)) eofCount++;
+                Check(IsClientAbort(abort?.GetType()), $"多连接排空中止形态须为客户端 EOF 或令牌取消，实际 {DescribeAbort(abort)}");
+                if (abort is not null && typeof(EndOfStreamException).IsAssignableFrom(abort.GetType())) eofCount++;
                 Check(++abortedCount <= 10, "多连接排空连接数有界");
             }
             Check(abortedCount == 3, "三条被中止连接后仍排空至 accept 超时");
@@ -868,10 +885,9 @@ internal static class RedirectTests
             catch { client.Dispose(); throw; }
         }
 
-        // 有界 accept：返回 (Request, Accepted, AbortType,
-        // AbortHResult) 区分两种「无请求」并记录中止形态：
-        // Accepted=false 表示超时内无连接排队（排空终止条件，
-        // AbortType/AbortHResult=null）；
+        // 有界 accept：返回 (Request, Accepted, Abort) 区分两种
+        // 「无请求」并记录中止形态：Accepted=false 表示超时内
+        // 无连接排队（排空终止条件，Abort=null）；
         // Accepted=true 且 Request=null 表示已 accept 但读取失败
         // ——只在「客户端取消后中止连接」两类异常下归入此形态：
         // OperationCanceledException（本方法超时令牌触发）与
@@ -881,8 +897,10 @@ internal static class RedirectTests
         // 但不进 IsClientAbort 白名单，见下），连接已 Dispose，排空须
         // 继续（把两种 null 混同会在第一条被中止连接处提前
         // 终止排空循环，队列中后续连接漏排、残留连接污染后续
-        // 用例）。被吞异常的类型与 HResult 经
-        // AbortType/AbortHResult 返回，排空调用方断言中止形态为客户端 EOF（EndOfStreamException）或
+        // 用例）。被吞异常本体经 Abort 返回（不拆类型/HResult
+        // 两值：连接重置被 IOException 包装时套接字错误码在内层
+        // SocketException 里，DescribeAbort 沿内层链取），排空
+        // 调用方断言中止形态为客户端 EOF（EndOfStreamException）或
         // 令牌取消（OperationCanceledException）：服务端自身
         // IO 故障以其他 IOException 类型出现时断言失败暴露，
         // 不被宽 filter 静默掩盖——覆盖声明由断言守住，不靠
@@ -902,23 +920,23 @@ internal static class RedirectTests
         // IOException 形态出现）不声称为客户端中止：filter 为
         // 排空完整性仍吞之，但 IsClientAbort 白名单不含裸
         // IOException，断言失败暴露实际类型与 HResult；CI 若
-        // 出现 10054 类重置形态，凭失败输出的 HResult 决定
-        // 是否扩白名单，不预先放行。accept 与读取共用同一超时令牌：已接入
+        // 出现 10054 类重置形态，凭失败输出的内层 SocketErrorCode
+        // 决定是否扩白名单，不预先放行。accept 与读取共用同一超时令牌：已接入
         // 但始终无数据的连接，读取会在令牌触发时以
         // OperationCanceledException 中止并归入
         // (null, true)——排空场景的两种中止形态（客户端 IO
         // 中断 / 令牌触发的读取消中止）都走此路径。
-        internal async Task<(LoopbackRequest? Request, bool Accepted, Type? AbortType, int? AbortHResult)> TryNextAsync(TimeSpan timeout)
+        internal async Task<(LoopbackRequest? Request, bool Accepted, Exception? Abort)> TryNextAsync(TimeSpan timeout)
         {
             using var cts = new CancellationTokenSource(timeout);
             TcpClient client;
             try { client = await _listener.AcceptTcpClientAsync(cts.Token); }
-            catch (OperationCanceledException) { return (null, false, null, null); }
-            try { return (await LoopbackRequest.ReadAsync(client, cts.Token), true, null, null); }
+            catch (OperationCanceledException) { return (null, false, null); }
+            try { return (await LoopbackRequest.ReadAsync(client, cts.Token), true, null); }
             catch (Exception ex) when (ex is OperationCanceledException or IOException)
             {
                 client.Dispose();
-                return (null, true, ex.GetType(), ex.HResult);
+                return (null, true, ex);
             }
             catch { client.Dispose(); throw; }
         }
