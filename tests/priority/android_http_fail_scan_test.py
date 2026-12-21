@@ -17,7 +17,12 @@ import re
 
 
 def _strip_comments_and_strings(text):
-    """剥离注释与字符串内容，保留换行和文本长度。"""
+    """剥离注释与字符串内容，保留换行和文本长度。
+
+    字符字面量 '…' 一并剥离（含 '"'、'\\'' 与转义）：未建模时
+    '"' 会误开字符串状态，吞掉其后真实代码的剥离定位
+    （android 树内 NotifyApi/TransferApi 等文件确有 '"' 字面量）。
+    """
     result = []
     i = 0
     state = "normal"
@@ -41,6 +46,10 @@ def _strip_comments_and_strings(text):
                 result.append(" ")
                 i += 1
                 state = "string"
+            elif text[i] == "'":
+                result.append(" ")
+                i += 1
+                state = "char"
             else:
                 result.append(text[i])
                 i += 1
@@ -73,6 +82,19 @@ def _strip_comments_and_strings(text):
                 )
                 i += 2
             elif text[i] == '"':
+                result.append(" ")
+                i += 1
+                state = "normal"
+            else:
+                result.append("\n" if text[i] == "\n" else " ")
+                i += 1
+        elif state == "char":
+            if text[i] == "\\" and i + 1 < len(text):
+                result.extend(
+                    "\n" if char == "\n" else " " for char in text[i:i + 2]
+                )
+                i += 2
+            elif text[i] == "'":
                 result.append(" ")
                 i += 1
                 state = "normal"
@@ -272,6 +294,21 @@ def _run_synthetic_tests():
         (
             "_else 标识符不误判 else 截止",
             "if (!resp.isSuccessful) _else(fail(resp))\n",
+            True,
+        ),
+        (
+            "判定点前字符字面量双引号真 fail 通过",
+            "val q = '\"'\nif (!resp.isSuccessful) fail(resp)\n",
+            True,
+        ),
+        (
+            "判定点前字符字面量双引号且真语句 throw 必须失败",
+            "val q = '\"'\nif (!resp.isSuccessful) throw Error()\n",
+            False,
+        ),
+        (
+            "判定点前字符字面量转义真 fail 通过",
+            "val q = '\\''\nif (!resp.isSuccessful) fail(resp)\n",
             True,
         ),
     ]

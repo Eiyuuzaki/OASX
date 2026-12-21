@@ -38,12 +38,21 @@ jobs:
       # android_auth_fallback_test.py 的自检已全改 _check 显式
       # raise（裸 assert 在 python -O 下会被跳过）；此步守住该
       # 约定：脚本出现裸 assert 即失败，并以 -O 实跑一遍证明
-      # 自检在优化模式下仍生效。其余 priority 脚本仍用 assert，
-      # CI 不以 -O 运行它们，故不在此步范围。
+      # 自检在优化模式下仍生效。assert 检查走 tokenize 精确
+      # 匹配 NAME token（任意位置的 assert 关键字，含一行式
+      # `if x: assert ...`；字符串与注释内的 assert 文本不误
+      # 报，AssertionError 等标识符不误报）。其余 priority
+      # 脚本仍用 assert，CI 不以 -O 运行它们，故不在此步范围。
       - name: Gate script assert-free and -O check
         run: |
-          if grep -nE '^\s*assert\b' tests/priority/android_auth_fallback_test.py; then
-            echo "裸 assert 残留：-O 下会被跳过，须改 _check" >&2
-            exit 1
-          fi
+          python3 - <<'PY'
+          import io, sys, tokenize
+          src = open("tests/priority/android_auth_fallback_test.py", "rb").read()
+          bad = [t for t in tokenize.tokenize(io.BytesIO(src).readline)
+                 if t.type == tokenize.NAME and t.string == "assert"]
+          if bad:
+              for t in bad:
+                  print(f"裸 assert 残留 line {t.start[0]}：-O 下会被跳过，须改 _check", file=sys.stderr)
+              sys.exit(1)
+          PY
           python3 -O tests/priority/android_auth_fallback_test.py
