@@ -593,8 +593,14 @@ internal static class RedirectTests
             // 排空循环不得在第一条被中止连接处终止。A 连接后
             // 立即关闭不发数据（请求行读 EOF 中止）；B 发请求头
             // 声明 Content-Length: 10 后只发 3 字节请求体即关闭
-            // （请求体读 EOF 中止）。A 与 B 读取阶段不同（请求行
-            // vs 请求体），机制同为客户端 EOF 主动断开，不依赖
+            // （请求体读 EOF 中止）。B 的请求头带 Host 使请求头
+            // 完整合法，中止确定发生在请求体读取阶段：当前
+            // ReadAsync 只取 Content-Length、不校验 Host，补头
+            // 为稳健性——解析器若日后加 Host 等头部校验，B 仍
+            // 走请求体 EOF 排空路径，不会误走协议错误抛出分支。
+            // A 与 B 读取阶段不同（请求行 vs 请求体），机制同为
+            // 客户端 IO 中断（本用例为 EOF；filter 实际接受任何
+            // IOException，见 TryNextAsync 注释），不依赖
             // 500ms 令牌触发读取消（B 若保持打开不发数据，中止
             // 将由共用令牌在 500ms 时触发
             // OperationCanceledException，虽同归 (null,true) 但
@@ -794,16 +800,19 @@ internal static class RedirectTests
         // Accepted=true 且 Request=null 表示已 accept 但读取失败
         // ——只在「客户端取消后中止连接」两类异常下归入此形态：
         // OperationCanceledException（本方法超时令牌触发）与
-        // IOException（含 EndOfStreamException——连接被中止/未发
-        // 请求即断开），连接已 Dispose，排空须继续（把两种 null
-        // 混同会在第一条被中止连接处提前终止排空循环，队列中
-        // 后续连接漏排、残留连接污染后续用例）。其余异常（如
-        // 响应头解析的协议错误）继续抛出，不被排空判定吞掉。
+        // 任何客户端 IO 中断的 IOException（含
+        // EndOfStreamException——连接被中止/未发请求即断开，
+        // 以及连接重置等其他 IO 错误；filter 语义为排空，
+        // 不区分具体 IO 中断形态），连接已 Dispose，排空须
+        // 继续（把两种 null 混同会在第一条被中止连接处提前
+        // 终止排空循环，队列中后续连接漏排、残留连接污染后续
+        // 用例）。其余异常（如响应头解析的协议错误）继续
+        // 抛出，不被排空判定吞掉。
         // 真实协议断言仍走严格的 NextAsync。accept 与读取共用
         // 同一超时令牌：已接入但始终无数据的连接，读取会在令牌
         // 触发时以 OperationCanceledException 中止并归入
-        // (null, true)——排空场景的两种中止形态（客户端断开的
-        // EOF 中止 / 令牌触发的读取消中止）都走此路径。
+        // (null, true)——排空场景的两种中止形态（客户端 IO
+        // 中断 / 令牌触发的读取消中止）都走此路径。
         internal async Task<(LoopbackRequest? Request, bool Accepted)> TryNextAsync(TimeSpan timeout)
         {
             using var cts = new CancellationTokenSource(timeout);
