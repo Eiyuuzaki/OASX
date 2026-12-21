@@ -154,6 +154,10 @@ class AuthStoreMigrationTest {
         assertFalse(fake.contains(oldKey))
     }
 
+    // token 槽位迁移写失败路径：迁移 commit 失败时本次读返回
+    // 明文（不抛错）；落盘状态未变，重启后下次读取重试迁移成功。
+    // 真实 SP 失败时内存可能已应用、同进程不重试，故断言经
+    // simulateCrash 钉重启后语义（见 FakeSharedPreferences 注释）。
     @Test
     fun migrationCommitFailureRetainsLegacyAndRetries() {
         val baseUrl = "HTTP://MyHost:1"
@@ -165,6 +169,8 @@ class AuthStoreMigrationTest {
 
         fake.failCommits = true
         assertEquals("legacy-token", AuthStore.tokenFor(baseUrl))
+        // 模拟重启：内存回滚到落盘快照后，旧键仍在、新键未落盘。
+        fake.simulateCrash()
         assertTrue(fake.contains(oldKey))
         assertFalse(fake.contains(migratedKey))
 
@@ -175,8 +181,10 @@ class AuthStoreMigrationTest {
     }
 
     // commitMarker 写失败路径：新键命中但标记缺失时补标记 commit
-    // 失败（重试一次仍失败）——明文照常返回、标记保持缺失（不静默
-    // 当作已落盘），下次读取重试补标记成功。
+    // 失败（重试一次仍失败）——本次读明文照常返回、标记未落盘
+    // （不静默当作已落盘），重启后下次读取重试补标记成功。
+    // 真实 SP 失败时内存可能已应用、同进程不重试，故断言经
+    // simulateCrash 钉重启后语义（见 FakeSharedPreferences 注释）。
     @Test
     fun markerBackfillCommitFailureReturnsPlaintextAndRetries() {
         val baseUrl = "http://myhost:1"
@@ -191,6 +199,8 @@ class AuthStoreMigrationTest {
 
         fake.failCommits = true
         assertEquals("tok-1", AuthStore.tokenFor(baseUrl))
+        // 模拟重启：内存回滚到落盘快照后，标记仍缺失（未落盘）。
+        fake.simulateCrash()
         assertFalse(fake.contains(marker))
 
         fake.failCommits = false
@@ -199,8 +209,10 @@ class AuthStoreMigrationTest {
     }
 
     // repair 槽位迁移写失败路径：旧 repair 键迁移 commit 失败时
-    // 返回旧值 true、旧键保留、新键与标记不落盘；下次读取重试
-    // 迁移成功（旧键删除、新键与标记落盘）。
+    // 本次读返回旧值 true、新键与标记未落盘；重启后下次读取
+    // 重试迁移成功（旧键删除、新键与标记落盘）。真实 SP 失败
+    // 时内存可能已应用、同进程不重试，故断言经 simulateCrash
+    // 钉重启后语义（见 FakeSharedPreferences 注释）。
     @Test
     fun repairMigrationCommitFailureReturnsLegacyValueAndRetries() {
         val baseUrl = "HTTP://MyHost:1"
@@ -210,6 +222,8 @@ class AuthStoreMigrationTest {
 
         fake.failCommits = true
         assertTrue(AuthStore.needsRepair(baseUrl))
+        // 模拟重启：内存回滚到落盘快照后，旧键仍在、新键与标记未落盘。
+        fake.simulateCrash()
         assertTrue(fake.contains(oldKey))
         assertFalse(fake.contains(newKey("auth.repair.", baseUrl)))
         assertFalse(fake.contains(marker))
@@ -388,12 +402,14 @@ class AuthStoreMigrationTest {
     /// （待落盘）；simulateCrash 把内存视图回滚到落盘快照，模拟
     /// 进程被杀时待落盘 apply 丢失——由此能区分生产写标记用
     /// commit 还是 apply。failCommits 时 commit 返回 false 且两处
-    /// 都不应用（迁移失败保留旧键的既有语义）。与真实
-    /// SharedPreferences 的差异：真实 commit 失败时内存视图可能
-    /// 已应用、仅落盘失败（重启后旧值重现）；本 Fake 保守地两处
-    /// 都不应用——两种模型下生产降级语义相同（本次返回明文/旧值、
-    /// 迁移未落盘、下次读取重试），差异只影响失败当次的内存可见性，
-    /// 不影响本套件断言的落盘后状态。全量迁移/拦截测试的最终回归
+    /// 都不应用。与真实 SharedPreferences 的差异须注意：真实
+    /// commit 失败时内存视图通常已应用、仅落盘失败——同进程
+    /// 后续读看到的是新状态、不会重试迁移，只有进程重启后
+    /// 内存回滚到落盘状态才会重试。本 Fake 保守地两处都不应用，
+    /// 故写失败用例的断言只钉两种模型共有的语义：本次读返回
+    /// 明文/旧值（不抛错），且落盘状态未变、重启后下次读取
+    /// 重试成功；同进程内存可见性差异不在本套件覆盖内（需真实
+    /// SP 或 Robolectric 才能验）。全量迁移/拦截测试的最终回归
     /// 在 CI 跑（本地无 JDK）。
     private class FakeSharedPreferences : SharedPreferences {
         private val values = mutableMapOf<String, Any?>()

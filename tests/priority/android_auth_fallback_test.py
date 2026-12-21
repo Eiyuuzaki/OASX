@@ -86,18 +86,23 @@ def main():
 
     # 修复标志只置 true：写 false 入口已删除（markNeedsRepair），
     # 防「先写 false 再读」吞遗留终态的回归靠源级断言守门。
-    # 守门扫 android/ 整树（含 .kt/.java 与全部源集），不止
-    # store/api 两文件：任何新文件重新引入 setNeeds 前缀的写入口
-    # （含 setNeedsRepair 带空格写法与改名变体）都会被拦下。
+    # 守门扫 android/ 整树（含 .kt/.java 与全部源集，排除 build
+    # 等构建产物目录），不止 store/api 两文件：setNeeds 前缀的
+    # 调用与引用形态（setNeedsRepair(、带空格写法、::setNeedsRepair
+    # 方法引用、setNeeds 前缀改名如 setNeedsRepairFlag() 都会被
+    # 拦下。局限：不以 setNeeds 命名的写入口（如直接对 repair 键
+    # 写 false）不在此守门覆盖内，靠代码审查与行为测试兜底。
     assert 'fun markNeedsRepair(baseUrl: String)' in store
     import re as _re
 
-    write_entry = _re.compile(r"\bsetNeeds\w*\s*\(")
+    write_entry = _re.compile(r"(?:\bsetNeeds\w*\s*\(|::\s*setNeeds\w*)")
     offenders = []
     for path in sorted((root / "android").rglob("*")):
         if path.suffix not in (".kt", ".java") or not path.is_file():
             continue
-        text = path.read_text(encoding="utf-8")
+        if "build" in path.parts or ".gradle" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
         if write_entry.search(text):
             offenders.append(str(path.relative_to(root)))
     assert not offenders, f"setNeeds 写 false 入口被重新引入: {offenders}"
@@ -116,6 +121,9 @@ def main():
     assert 'val committed = prefs.edit().putBoolean(newKey, value)' in store
     # 重试分支本身须存在（不只写法存在）：两处迁移写各有
     # if (!committed) 重试，commitMarker 内两次 commit（首次+重试）。
+    # 局限：文本计数可被注释/死代码满足，只作源级辅助守门；重试
+    # 行为本身由 AuthStoreMigrationTest 三处写失败用例覆盖
+    # （失败返回明文/旧值、重启后重试成功）。
     assert store.count('if (!committed)') >= 2
     assert store.count('putBoolean(key, true).commit()') >= 2
     # needsRepair 新键命中补标记：saveToken/markNeedsRepair/needsRepair

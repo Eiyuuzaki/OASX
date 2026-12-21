@@ -165,7 +165,11 @@ class BackendGateTest {
         // tombstone+migrated 在读路径上阻断复活并顺带清扫。故先断言
         // tombstone 在场且其他拼写旧键物理仍在（证明防复活不靠物理
         // 删除），再断言读路径返回 null 并清扫该旧键。
+        // 拼写假设显式化：base 本身即 canonical 拼写（小写
+        // scheme/authority、无尾斜杠），传入拼写的旧键与 canonical
+        // 新键同哈希，「传入拼写键已删」断言才成立；换拼写须同步改。
         val canonical = AuthStore.canonicalBase(base)
+        assertEquals(base, canonical)
         assertTrue(fake.contains("auth.tombstone.token." + sha256(canonical)))
         assertFalse(fake.contains("auth.token." + sha256(canonical)))
         assertTrue(fake.contains(upperKey))
