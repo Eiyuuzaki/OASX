@@ -572,19 +572,29 @@ internal static class RedirectTests
             // 漏排）：终止条件只认 accept 超时（Accepted=false）；
             // 已接入但被中止的连接（Accepted=true、Request=null）
             // Dispose 后继续循环——两种 null 混同会在第一条被
-            // 中止连接处提前终止、漏排队列后续连接。500ms 是
+            // 中止连接处提前终止、漏排队列后续连接。中止形态
+            // 断言：被吞异常类型须为客户端 EOF
+            // （EndOfStreamException）或令牌取消
+            // （OperationCanceledException，含子类）；服务端
+            // 自身 IO 故障以其他 IOException 类型出现时断言
+            // 失败暴露，不被宽 filter 静默掩盖。500ms 是
             // 「取消前已在途的连接抵达 accept 队列」的上界假设
             // ——loopback 上连接建立为亚毫秒级，500ms 对慢 CI
             // 仍留有数量级余量；若 CI 出现排空后残留连接的偶发
             // 失败，应先怀疑此上界而非生产代码。排空计数上限
             // 10 的依据：本用例只 Start 一次、至多 1 条在途连接，
             // 上限留十倍余量只防排空循环失控，不作精确预期。
+            static bool IsClientAbort(Type? abortType) =>
+                abortType is null
+                || typeof(EndOfStreamException).IsAssignableFrom(abortType)
+                || typeof(OperationCanceledException).IsAssignableFrom(abortType);
             var drainedCount = 0;
             while (true)
             {
-                var (drained, accepted) = await server.TryNextAsync(TimeSpan.FromMilliseconds(500));
+                var (drained, accepted, abortType) = await server.TryNextAsync(TimeSpan.FromMilliseconds(500));
                 if (!accepted) break;
                 drained?.Dispose();
+                Check(IsClientAbort(abortType), $"窗口期排空中止形态须为客户端 EOF 或令牌取消，实际 {abortType}");
                 Check(++drainedCount <= 10, "窗口期用例排空连接数有界");
             }
             Check(!server.Pending, "窗口期用例排空后无残留连接");
@@ -619,19 +629,29 @@ internal static class RedirectTests
             await abortedA.ConnectAsync(IPAddress.Loopback, server.Http.Port);
             using var abortedB = new TcpClient();
             await abortedB.ConnectAsync(IPAddress.Loopback, server.Http.Port);
-            var partialBody = Encoding.ASCII.GetBytes("GET /partial HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\nabc");
+            // 请求头段与请求体段分行赋值：声明 Content-Length
+            // 10、请求体仅 "abc" 3 字节，短读 EOF 中止形态
+            // 逐行可核。
+            var partialHead = "GET /partial HTTP/1.1\r\n"
+                + "Host: 127.0.0.1\r\n"
+                + "Content-Length: 10\r\n\r\n";
+            var partialBody = Encoding.ASCII.GetBytes(partialHead + "abc");
             await abortedB.GetStream().WriteAsync(partialBody, 0, partialBody.Length);
             abortedB.Close();
             abortedA.Close();
             var abortedCount = 0;
+            var eofCount = 0;
             while (true)
             {
-                var (drained, accepted) = await server.TryNextAsync(TimeSpan.FromMilliseconds(500));
+                var (drained, accepted, abortType) = await server.TryNextAsync(TimeSpan.FromMilliseconds(500));
                 if (!accepted) break;
                 Check(drained is null, "多连接排空：两条连接均已被客户端中止（请求行 EOF / 请求体 EOF），故 Request 必为 null");
+                Check(IsClientAbort(abortType), $"多连接排空中止形态须为客户端 EOF 或令牌取消，实际 {abortType}");
+                if (abortType is not null && typeof(EndOfStreamException).IsAssignableFrom(abortType)) eofCount++;
                 Check(++abortedCount <= 10, "多连接排空连接数有界");
             }
             Check(abortedCount == 2, "两条被中止连接后仍排空至 accept 超时");
+            Check(eofCount == 2, "两条连接均以客户端 EOF 形态中止（主动断开，不依赖令牌取消）");
             Check(!server.Pending, "多连接排空后无残留连接");
         }
     }
@@ -795,8 +815,9 @@ internal static class RedirectTests
             catch { client.Dispose(); throw; }
         }
 
-        // 有界 accept：返回 (Request, Accepted) 区分两种「无请求」：
-        // Accepted=false 表示超时内无连接排队（排空终止条件）；
+        // 有界 accept：返回 (Request, Accepted, AbortType) 区分
+        // 两种「无请求」并记录中止形态：Accepted=false 表示超时
+        // 内无连接排队（排空终止条件，AbortType=null）；
         // Accepted=true 且 Request=null 表示已 accept 但读取失败
         // ——只在「客户端取消后中止连接」两类异常下归入此形态：
         // OperationCanceledException（本方法超时令牌触发）与
@@ -806,31 +827,39 @@ internal static class RedirectTests
         // 不区分具体 IO 中断形态），连接已 Dispose，排空须
         // 继续（把两种 null 混同会在第一条被中止连接处提前
         // 终止排空循环，队列中后续连接漏排、残留连接污染后续
-        // 用例）。filter 取宽范围（任何 IOException）的理由：
+        // 用例）。被吞异常的类型经 AbortType 返回，排空调用方
+        // 断言中止形态为客户端 EOF（EndOfStreamException）或
+        // 令牌取消（OperationCanceledException）：服务端自身
+        // IO 故障以其他 IOException 类型出现时断言失败暴露，
+        // 不被宽 filter 静默掩盖——覆盖声明由断言守住，不靠
+        // 注释承诺。filter 取宽范围（任何 IOException）的理由：
         // 排空只发生在用例收尾清理阶段，目的是取走 accept
-        // 队列中的残留连接；此阶段区分具体 IO 中断形态没有
-        // 断言价值，收窄反而可能漏排未知形态的残留连接。
-        // 服务端自身的 IO 故障不靠此 filter 直接暴露，而是
-        // 间接守住：排空阶段吞掉的 IOException 本身不作断言
-        // 对象，真实协议断言走严格的 NextAsync（任何异常都
-        // 抛出并使断言失败），排空后另有
-        // Check(!server.Pending) 与计数断言间接守住残留连接。其余异常（如响应头解析的协议
-        // 错误）继续抛出，不被排空判定吞掉。accept 与读取共用
-        // 同一超时令牌：已接入但始终无数据的连接，读取会在令牌
-        // 触发时以 OperationCanceledException 中止并归入
+        // 队列中的残留连接；收窄 filter 可能漏排未知形态的
+        // 残留连接，故 filter 宽、形态由调用方断言收口。
+        // ReadAsync 异常类型（回源核实）：请求行 EOF 与请求体
+        // 短读抛 EndOfStreamException（IOException 子类）；
+        // 连接重置由 NetworkStream 包装为 IOException；取消
+        // 抛 OperationCanceledException；协议错误均非
+        // IOException——头部无冒号抛 ArgumentOutOfRangeException、
+        // Content-Length 解析失败抛 FormatException/
+        // OverflowException、长度越界抛 InvalidDataException
+        // （非 IOException 子类）——走 catch-all 继续抛出，不被
+        // 排空判定吞掉。accept 与读取共用同一超时令牌：已接入
+        // 但始终无数据的连接，读取会在令牌触发时以
+        // OperationCanceledException 中止并归入
         // (null, true)——排空场景的两种中止形态（客户端 IO
         // 中断 / 令牌触发的读取消中止）都走此路径。
-        internal async Task<(LoopbackRequest? Request, bool Accepted)> TryNextAsync(TimeSpan timeout)
+        internal async Task<(LoopbackRequest? Request, bool Accepted, Type? AbortType)> TryNextAsync(TimeSpan timeout)
         {
             using var cts = new CancellationTokenSource(timeout);
             TcpClient client;
             try { client = await _listener.AcceptTcpClientAsync(cts.Token); }
-            catch (OperationCanceledException) { return (null, false); }
-            try { return (await LoopbackRequest.ReadAsync(client, cts.Token), true); }
+            catch (OperationCanceledException) { return (null, false, null); }
+            try { return (await LoopbackRequest.ReadAsync(client, cts.Token), true, null); }
             catch (Exception ex) when (ex is OperationCanceledException or IOException)
             {
                 client.Dispose();
-                return (null, true);
+                return (null, true, ex.GetType());
             }
             catch { client.Dispose(); throw; }
         }
