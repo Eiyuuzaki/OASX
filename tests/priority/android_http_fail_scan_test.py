@@ -16,9 +16,11 @@ HttpStatusException.code；任何绕过 fail() 手写抛 HTTP 状态的路径
 （isSuccessful 判定、HttpStatusException 构造、HTTP 状态子串判定）
 在生产源码集（android/app/src/main）中仅存在于 Api.kt；
 ErrorsApi.kt 与 SettingsPage.kt 仅以类型化 e.code 比较消费
-HttpStatusException，不构造状态。android/app/src 下仅 main 与
-test 两个源集（ls 实测，无 flavor 生产源集），生产源码集即
-src/main，无遗漏源集。
+HttpStatusException，不构造状态。android 仅 :app 一个模块
+（settings.gradle.kts include 实测），构建脚本无自定义
+srcDir/sourceSets（grep 实测无命中）；android/app/src 下仅
+main 与 test 两个源集（ls 实测，无 flavor 生产源集），
+生产源码集即 android/app/src/main，无遗漏源集。
 main() 末尾的 Kotlin/Java 源码兜底扫描锁定该口径：扫描根为
 android/app/src/main（src/test 测试源码合法构造
 HttpStatusException 造测试夹具，不在守门范围），Api.kt 之外任何
@@ -30,11 +32,11 @@ HttpStatusException 造测试夹具，不在守门范围），Api.kt 之外任�
 e.code 为类型化消费，Char.code 与 HTTP 无关。
 兜底谓词为字符串级保守匹配（不剥离注释与字符串）：注释或字符串
 中出现已知形态同样失败，宁可误报由人工改写注释，不漏检判定点。
-扫描跳过相对扫描根（src/main）前两层路径段为 build/.gradle 的
-生成目录（src/main/build、src/main/java/build 一类）；更深层的
-源码包名段 build（如 java/com/oas/build）不跳过。跳过判定只看
-路径段位置，与 .gitignore 的忽略规则无关（check-ignore 探针验证
-的是忽略规则视角，不构成跳过判定的证据）。
+扫描不跳过任何目录：扫描根 src/main 之下没有 Gradle 构建产物
+（产物位于 android/app/build，在扫描根之外），根内全部
+.kt/.java 一律入扫，含名为 build 的源码包名段。旧版按相对
+扫描根前两层路径段跳过 build/.gradle 的规则已删除：src/main
+下无产物可跳，跳过只会让顶层包名恰为 build 的源码绕过扫描。
 本脚本无后缀分派：扫描对象只有 .kt 文件，nested_block 默认 True
 即生产路径；.kts 不在本脚本扫描范围（.kts 分派由
 android_auth_fallback_test.py 负责）。变异验证的对象是默认嵌套
@@ -42,6 +44,7 @@ android_auth_fallback_test.py 负责）。变异验证的对象是默认嵌套
 """
 import pathlib
 import re
+import tempfile
 
 
 def _check(condition, message):
@@ -497,9 +500,10 @@ def _run_synthetic_tests():
         "词边界外的 isSuccessfulExtra 不得被兜底谓词误报",
     )
 
-    # 正则空白穷举：contains/startsWith 各空白形态须命中，
-    # 词形不足（HTT/小写 http）不得误报。
-    for _sample in (
+    # 正则代表性空白变体：contains/startsWith 各空白形态须命中，
+    # 词形不足（HTT/小写 http）不得误报。空白专用变异（去掉
+    # 括号后 \s*）须由本组用例捕获，见变异证据。
+    _ws_samples = (
         'msg.contains("HTTP 401")',
         'msg.contains( "HTTP 401")',
         'msg.contains  ("HTTP 401")',
@@ -510,7 +514,8 @@ def _run_synthetic_tests():
         'msg.startsWith  ("HTTP")',
         'msg.startsWith(\n    "HTTP")',
         'msg.startsWith(\t"HTTP")',
-    ):
+    )
+    for _sample in _ws_samples:
         _check(
             _foreign_status_sites(_sample) != [],
             f"兜底谓词应命中空白变体: {_sample!r}",
@@ -591,6 +596,19 @@ def _run_synthetic_tests():
             "class HttpStatusException(val code: Int, message: String)\n",
             False,
         ),
+        (
+            "fail 两处定义必须失败",
+            _api_ok
+            + "private fun fail(code: Int): Nothing = throw RuntimeException(\"m\")\n",
+            False,
+        ),
+        (
+            "非 private fail 必须失败",
+            "class HttpStatusException(val code: Int, message: String)\n"
+            "fun fail(code: Int): Nothing =\n"
+            "    throw HttpStatusException(code, \"m\")\n",
+            False,
+        ),
     ]
     for _name, _text, _should_pass in _construction_cases:
         try:
@@ -603,8 +621,6 @@ def _run_synthetic_tests():
                 raise AssertionError(f"构造定位用例「{_name}」应抛出 AssertionError")
 
     # _read_source 失败定位：不存在与非 UTF-8 均报路径。
-    import tempfile as _tempfile
-
     try:
         _read_source(pathlib.Path("definitely_missing_probe_28.kt"))
     except AssertionError as _error:
@@ -614,7 +630,7 @@ def _run_synthetic_tests():
         )
     else:
         raise AssertionError("_read_source 不存在文件应抛出 AssertionError")
-    with _tempfile.NamedTemporaryFile("wb", suffix=".kt", delete=False) as _tmp:
+    with tempfile.NamedTemporaryFile("wb", suffix=".kt", delete=False) as _tmp:
         _tmp.write(b"\xff\xfe invalid")
         _tmp_path = pathlib.Path(_tmp.name)
     try:
@@ -626,7 +642,12 @@ def _run_synthetic_tests():
     finally:
         _tmp_path.unlink(missing_ok=True)
 
-    print(f"合成自测通过：{len(cases)} 个用例")
+    print(
+        f"合成自测通过：判定窗口 {len(cases)} 个用例、"
+        f"构造定位 {len(_construction_cases)} 个用例、"
+        f"空白变体 {len(_ws_samples) + 2} 个用例，"
+        "及兜底谓词/嵌套语义/读失败自检"
+    )
 
 
 # Kotlin/Java 源码兜底的已知判定形态（正则）：构造即命中，
@@ -695,13 +716,22 @@ def _check_construction_unique(api_text):
     """HttpStatusException 构造点唯一性：仅 fail() 体内一处。
 
     在剥离文本上定位：fail() 体内构造须恰一处；体外构造（类声明
-    除外）须为零。类声明正则对 data/private 等前缀不敏感
-    （\\bclass 前缀词以空格分隔，前缀不影响匹配）；注释/字符串内的
-    HttpStatusException( 经剥离不计数。替代旧的「构造总数 − 声明数」
-    全局减法：减法在注释/字符串命中或声明写法变化时错位，定位
-    断言直接钉死唯一合法构造位置。
+    除外）须为零。fail 定义本身须恰一处且为 private（正向约束：
+    构造点唯一性以 fail 为唯一出口，fail 对外可见会让调用方绕过
+    判定点直接构造状态，旧版 "private fun fail(" 检查恢复为显式
+    断言，不再只靠定位正则隐式保证）。类声明正则对 data/private
+    等前缀不敏感（\\bclass 前缀词以空格分隔，前缀不影响匹配）；
+    注释/字符串内的 HttpStatusException( 经剥离不计数。替代旧的
+    「构造总数 − 声明数」全局减法：减法在注释/字符串命中或声明
+    写法变化时错位，定位断言直接钉死唯一合法构造位置。
     """
     stripped = _strip_comments_and_strings(api_text)
+    fail_defs = len(re.findall(r"\bfun\s+fail\s*\(", stripped))
+    _check(fail_defs == 1, f"fail() 定义应恰一处，实际 {fail_defs} 处")
+    _check(
+        re.search(r"\bprivate\s+fun\s+fail\s*\(", stripped),
+        "fail() 须为 private（唯一构造出口不得对外可见）",
+    )
     body = _find_fail_body(stripped)
     _check(body is not None, "fail() 定义缺失或函数体无法定位")
     start, end = body
@@ -773,20 +803,13 @@ def main():
 
     # Kotlin/Java 源码兜底：生产源码集（android/app/src/main）内
     # Api.kt 之外不得出现 HTTP 状态判定形态（范围口径见模块头）。
-    # 跳过相对扫描根前两层路径段为 build/.gradle 的生成目录
-    # （src/main/build、src/main/java/build）；更深层源码包名段
-    # build（如 java/com/oas/build）不跳过。跳过判定只看路径段
-    # 位置，与 .gitignore 忽略规则无关。
+    # 不跳过任何目录：扫描根下无 Gradle 产物，根内全部 .kt/.java
+    # 入扫，含名为 build 的源码包名段。
     main_root = root / "android/app/src/main"
     api_path = (mobile / "net/Api.kt").resolve()
     foreign = []
     for path in sorted(main_root.rglob("*")):
         if path.suffix not in (".kt", ".java") or path.resolve() == api_path:
-            continue
-        rel_parts = path.relative_to(main_root).parts
-        if rel_parts[0] in ("build", ".gradle") or (
-            len(rel_parts) > 1 and rel_parts[1] in ("build", ".gradle")
-        ):
             continue
         hits = _foreign_status_sites(_read_source(path))
         if hits:
