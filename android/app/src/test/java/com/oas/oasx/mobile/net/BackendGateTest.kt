@@ -160,9 +160,18 @@ class BackendGateTest {
 
         assertFalse(AuthStore.hasToken(base))
         assertFalse(AuthStore.needsRepair(base))
-        // 清除后当前凭据为 null，其他拼写旧键不复活且被清扫。
+        // 清除语义（回源 AuthStore.clearToken）：传入拼写的键被物理
+        // 删除并置三前缀 tombstone；其他拼写的旧键不物理删除，靠
+        // tombstone+migrated 在读路径上阻断复活并顺带清扫。故先断言
+        // tombstone 在场且其他拼写旧键物理仍在（证明防复活不靠物理
+        // 删除），再断言读路径返回 null 并清扫该旧键。
+        val canonical = AuthStore.canonicalBase(base)
+        assertTrue(fake.contains("auth.tombstone.token." + sha256(canonical)))
+        assertFalse(fake.contains("auth.token." + sha256(canonical)))
+        assertTrue(fake.contains(upperKey))
         assertNull(AuthStore.tokenFor(base))
         assertNull(AuthStore.tokenFor(upper))
+        // tokenFor(upper) 命中 tombstone/migrated 分支顺带清扫本拼写旧键。
         assertFalse(fake.contains(upperKey))
     }
 

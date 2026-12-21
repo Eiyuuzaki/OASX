@@ -174,6 +174,53 @@ class AuthStoreMigrationTest {
         assertTrue(fake.contains(migratedKey))
     }
 
+    // commitMarker 写失败路径：新键命中但标记缺失时补标记 commit
+    // 失败（重试一次仍失败）——明文照常返回、标记保持缺失（不静默
+    // 当作已落盘），下次读取重试补标记成功。
+    @Test
+    fun markerBackfillCommitFailureReturnsPlaintextAndRetries() {
+        val baseUrl = "http://myhost:1"
+        val marker = "auth.migrated.token." + sha256(AuthStore.canonicalBase(baseUrl))
+        fake.edit()
+            .putString(
+                newKey("auth.token.", baseUrl),
+                AuthCrypto.encrypt(key, "tok-1", AuthStore.canonicalBase(baseUrl)),
+            )
+            .commit()
+        assertFalse(fake.contains(marker))
+
+        fake.failCommits = true
+        assertEquals("tok-1", AuthStore.tokenFor(baseUrl))
+        assertFalse(fake.contains(marker))
+
+        fake.failCommits = false
+        assertEquals("tok-1", AuthStore.tokenFor(baseUrl))
+        assertTrue(fake.contains(marker))
+    }
+
+    // repair 槽位迁移写失败路径：旧 repair 键迁移 commit 失败时
+    // 返回旧值 true、旧键保留、新键与标记不落盘；下次读取重试
+    // 迁移成功（旧键删除、新键与标记落盘）。
+    @Test
+    fun repairMigrationCommitFailureReturnsLegacyValueAndRetries() {
+        val baseUrl = "HTTP://MyHost:1"
+        val oldKey = legacyKey("auth.repair.", baseUrl)
+        val marker = "auth.migrated.repair." + sha256(AuthStore.canonicalBase(baseUrl))
+        fake.edit().putBoolean(oldKey, true).commit()
+
+        fake.failCommits = true
+        assertTrue(AuthStore.needsRepair(baseUrl))
+        assertTrue(fake.contains(oldKey))
+        assertFalse(fake.contains(newKey("auth.repair.", baseUrl)))
+        assertFalse(fake.contains(marker))
+
+        fake.failCommits = false
+        assertTrue(AuthStore.needsRepair(baseUrl))
+        assertFalse(fake.contains(oldKey))
+        assertTrue(fake.contains(newKey("auth.repair.", baseUrl)))
+        assertTrue(fake.contains(marker))
+    }
+
     @Test
     fun commitPendingMigratesLegacyPending() {
         val baseUrl = "http://MyHost:1"
@@ -341,7 +388,13 @@ class AuthStoreMigrationTest {
     /// （待落盘）；simulateCrash 把内存视图回滚到落盘快照，模拟
     /// 进程被杀时待落盘 apply 丢失——由此能区分生产写标记用
     /// commit 还是 apply。failCommits 时 commit 返回 false 且两处
-    /// 都不应用（迁移失败保留旧键的既有语义）。
+    /// 都不应用（迁移失败保留旧键的既有语义）。与真实
+    /// SharedPreferences 的差异：真实 commit 失败时内存视图可能
+    /// 已应用、仅落盘失败（重启后旧值重现）；本 Fake 保守地两处
+    /// 都不应用——两种模型下生产降级语义相同（本次返回明文/旧值、
+    /// 迁移未落盘、下次读取重试），差异只影响失败当次的内存可见性，
+    /// 不影响本套件断言的落盘后状态。全量迁移/拦截测试的最终回归
+    /// 在 CI 跑（本地无 JDK）。
     private class FakeSharedPreferences : SharedPreferences {
         private val values = mutableMapOf<String, Any?>()
         private val persisted = mutableMapOf<String, Any?>()

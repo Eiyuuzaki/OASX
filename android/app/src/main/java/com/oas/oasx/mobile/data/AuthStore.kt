@@ -300,6 +300,8 @@ object AuthStore {
     /// 则放弃本次补标记（标记保持缺失，下次读取重试），不静默当作
     /// 已落盘——标记缺失时旧键回退仍受 tombstone 与新键存在性约束，
     /// 且下次成功读取会再次补标记。调用方均在 synchronized(lock) 内。
+    /// 返回值供测试与未来调用方观察；现有两调用方有意忽略——失败
+    /// 降级语义即上文「放弃本次、下次重试」，忽略不改变行为。
     private fun commitMarker(prefs: SharedPreferences, key: String): Boolean {
         if (prefs.edit().putBoolean(key, true).commit()) return true
         return prefs.edit().putBoolean(key, true).commit()
