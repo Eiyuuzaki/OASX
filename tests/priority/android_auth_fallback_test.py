@@ -94,109 +94,11 @@ def main():
     _check('catch (e: Api.RepairGuardException)' in settings, "设置页须按类型捕获守卫拒绝")
     _check('if (!AuthStore.needsRepair(base)) throw e' not in settings, "设置页不得以 needsRepair 二次判定守卫拒绝")
 
-    # 修复标志只置 true：写 false 入口已删除（markNeedsRepair），
-    # 防「先写 false 再读」吞遗留终态的回归靠源级断言守门。
-    # 守门扫 android/ 整树（含 .kt/.java 与全部源集，排除 build
-    # 等构建产物目录），不止 store/api 两文件：setNeeds 前缀的
-    # 调用与引用形态（setNeedsRepair(、带空格写法、::setNeedsRepair
-    # 方法引用、setNeeds 前缀改名如 setNeedsRepairFlag() 都会被
-    # 拦下。局限：不以 setNeeds 命名的写入口（如直接对 repair 键
-    # 写 false）不在此守门覆盖内，靠代码审查与行为测试兜底。
-    _check('fun markNeedsRepair(baseUrl: String)' in store, "单向置位入口 markNeedsRepair 缺失")
-    import re as _re
-
-    write_entry = _re.compile(r"(?:\bsetNeeds\w*\s*\(|::\s*setNeeds\w*)")
-    offenders = []
-    android_root = root / "android"
-
-    def _is_module_root(dirpath):
-        # Gradle 模块根以 build.gradle(.kts) 标记：只有模块根
-        # 下的 build/.gradle 才是构建产物目录；源码包路径段
-        # （如 com/oas/build/）的父目录无此标记，不误剪。
-        # 约定：仅支持 build.gradle(.kts) 标记的模块；其他构建
-        # 布局（如自定义脚本名、无构建脚本的子项目）的产物目录
-        # 不会被剪枝而被当作源码扫描——方向是误报（多扫产物内
-        # .kt 生成代码可能假阳性），不会漏检 setNeeds 写入口。
-        return any(
-            (dirpath / name).is_file()
-            for name in ("build.gradle", "build.gradle.kts")
-        )
-
-    def iter_source_files(android_root):
-        # os.walk 遍历剪枝：android 根与模块根（含嵌套模块如
-        # libs/x）下的 build/.gradle 子目录直接剪掉，不再进入
-        # ——既排除嵌套模块构建产物（只查相对段前两层会漏
-        # 嵌套模块），也省去遍历构建产物树的开销。剪枝按目录
-        # 结构判断而非绝对路径段：仓库位于名为 build 的目录
-        # 下时相对结构不变，守门不整体失效。
-        for dirpath, dirnames, filenames in os.walk(android_root):
-            current = Path(dirpath)
-            if current == android_root or _is_module_root(current):
-                dirnames[:] = [
-                    d for d in dirnames if d not in ("build", ".gradle")
-                ]
-            for name in sorted(filenames):
-                if name.endswith((".kt", ".java")):
-                    yield current / name
-
-    # 剪枝自检（临时目录树实测遍历行为）：模块根与嵌套模块
-    # build 排除、源码包 build 段不排除、.gradle 排除。
-    import tempfile as _tempfile
-
-    with _tempfile.TemporaryDirectory() as _tmp:
-        _root = Path(_tmp)
-        for _rel in (
-            "build/X.kt",
-            ".gradle/X.kt",
-            "app/build.gradle.kts",
-            "app/build/generated/X.kt",
-            "app/src/main/java/com/oas/build/Foo.kt",
-            "libs/x/build.gradle",
-            "libs/x/build/Y.kt",
-            "libs/x/src/main/java/com/oas/Bar.kt",
-        ):
-            _p = _root / _rel
-            _p.parent.mkdir(parents=True, exist_ok=True)
-            _p.write_text("", encoding="utf-8")
-        _found = {
-            str(p.relative_to(_root)).replace(os.sep, "/")
-            for p in iter_source_files(_root)
-        }
-        _check(
-            _found
-            == {
-                "app/src/main/java/com/oas/build/Foo.kt",
-                "libs/x/src/main/java/com/oas/Bar.kt",
-            },
-            f"守门遍历剪枝自检失败: {sorted(_found)}",
-        )
-
-    for path in iter_source_files(android_root):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if write_entry.search(text):
-            offenders.append(str(path.relative_to(root)))
-    _check(not offenders, f"setNeeds 写 false 入口被重新引入: {offenders}")
-    _check('markRepairFlag' in api, "Api 修复标志接缝缺失")
-    _check('AuthStore.markNeedsRepair(base)' in api, "Api 须经单向入口置修复标志")
-    # migrated 惰性补标记走 commit 同步落盘且检查返回值：apply
-    # 异步写盘时进程被杀会丢标记，留下新键损坏+其他拼写旧键的
-    # 复活窗口；commit 失败须重试/降级，不静默当作已落盘。
-    _check('private fun commitMarker(prefs: SharedPreferences, key: String): Boolean' in store, "commitMarker 缺失")
-    _check('commitMarker(prefs, migratedMarker)' in body, "readEncrypted 补标记须走 commitMarker")
-    _check('commitMarker(prefs, migratedKey(RepairPrefix, canonical))' in store, "repair 补标记须走 commitMarker")
-    _check('putBoolean(migratedMarker, true).apply()' not in body, "补标记不得用 apply 异步写盘")
-    _check('putBoolean(migratedMarker, true).commit()' not in body, "补标记不得绕过 commitMarker 直接 commit")
-    # 迁移写同样检查 commit 返回值并重试。
-    _check('val committed = prefs.edit().putString(newKey, reEncrypted)' in body, "token 迁移写须检查 commit 返回值")
-    _check('val committed = prefs.edit().putBoolean(newKey, value)' in store, "repair 迁移写须检查 commit 返回值")
-    # 重试分支本身须存在（不只写法存在）：两处迁移写各有
-    # if (!committed) 重试，commitMarker 内两次 commit（首次+重试）。
-    # 计数前词法感知剥离注释（行注释、嵌套块注释、行首 #），
-    # 字符串内的 // /* 不误切，防注释文本凑数；局限：字符字面量
-    # （如 '"'）未建模（AuthStore.kt 无此类字面量，已核），剥离后
-    # 文本计数仍可被死代码满足，只作源级辅助守门；重试行为本身
-    # 由 AuthStoreMigrationTest 三处写失败用例覆盖（「内存已
-    # 应用」模型假设：同进程内存已应用、重启后重试成功）。
+    # 词法感知剥离注释（行注释、嵌套块注释、行首 #），字符串
+    # 内的 // /* 不误切。两处共用：下方 setNeeds 写入口扫描
+    # （防注释文本假阳性）与后文重试计数（防注释文本凑数）。
+    # 局限：字符字面量（如 '"'）未建模（AuthStore.kt 无此类
+    # 字面量，已核）。
     def strip_comments(text):
         out = []
         i, n = 0, len(text)
@@ -288,6 +190,117 @@ def main():
     _check(strip_comments('/* /* */ if (!committed) */').count('if (!committed)') == 0, "strip_comments 嵌套块注释自检失败")
     _check(strip_comments('val s = "/*"\nif (!committed) {}').count('if (!committed)') == 1, "strip_comments 字符串自检失败")
 
+    # 修复标志只置 true：写 false 入口已删除（markNeedsRepair），
+    # 防「先写 false 再读」吞遗留终态的回归靠源级断言守门。
+    # 守门扫 android/ 整树（含 .kt/.java 与全部源集，排除 build
+    # 等构建产物目录），不止 store/api 两文件：setNeeds 前缀的
+    # 调用与引用形态（setNeedsRepair(、带空格写法、::setNeedsRepair
+    # 方法引用、setNeeds 前缀改名如 setNeedsRepairFlag() 都会被
+    # 拦下；扫描前用 strip_comments 剥离注释，注释文本里的
+    # setNeeds( 不触发（防假阳性，自检见下）。局限：不以 setNeeds 命名的写入口（如直接对 repair 键
+    # 写 false）不在此守门覆盖内，靠代码审查与行为测试兜底。
+    _check('fun markNeedsRepair(baseUrl: String)' in store, "单向置位入口 markNeedsRepair 缺失")
+    import re as _re
+
+    write_entry = _re.compile(r"(?:\bsetNeeds\w*\s*\(|::\s*setNeeds\w*)")
+    # 扫描前剥注释自检：注释内的 setNeeds( 不得触发守门（假阳
+    # 性），真实代码中的仍须触发。
+    _check(not write_entry.search(strip_comments('// setNeedsRepair(false)\n/* setNeedsRepair(false) */')), "注释内 setNeeds 不得触发写入口守门")
+    _check(write_entry.search(strip_comments('setNeedsRepair(false)')), "真实 setNeeds 调用须触发写入口守门")
+    offenders = []
+    android_root = root / "android"
+
+    def _is_module_root(dirpath):
+        # Gradle 模块根以 build.gradle(.kts) 标记：只有模块根
+        # 下的 build/.gradle 才是构建产物目录；源码包路径段
+        # （如 com/oas/build/）的父目录无此标记，不误剪。
+        # 约定：仅支持 build.gradle(.kts) 标记的模块；其他构建
+        # 布局（如自定义脚本名、无构建脚本的子项目）的产物目录
+        # 不会被剪枝而被当作源码扫描——方向是误报（多扫产物内
+        # .kt 生成代码可能假阳性）。前提：模块根下的 build/ 仅
+        # 为产物目录、不含手写源码（与 Gradle 生成目录约定一致）；
+        # 若某模块在 build/ 下放手写源码，该部分会被剪掉而漏检，
+        # 故「不漏检」只在此前提下成立。
+        return any(
+            (dirpath / name).is_file()
+            for name in ("build.gradle", "build.gradle.kts")
+        )
+
+    def iter_source_files(android_root):
+        # os.walk 遍历剪枝：android 根与模块根（含嵌套模块如
+        # libs/x）下的 build/.gradle 子目录直接剪掉，不再进入
+        # ——既排除嵌套模块构建产物（只查相对段前两层会漏
+        # 嵌套模块），也省去遍历构建产物树的开销。剪枝按目录
+        # 结构判断而非绝对路径段：仓库位于名为 build 的目录
+        # 下时相对结构不变，守门不整体失效。
+        for dirpath, dirnames, filenames in os.walk(android_root):
+            current = Path(dirpath)
+            if current == android_root or _is_module_root(current):
+                dirnames[:] = [
+                    d for d in dirnames if d not in ("build", ".gradle")
+                ]
+            for name in sorted(filenames):
+                if name.endswith((".kt", ".java")):
+                    yield current / name
+
+    # 剪枝自检（临时目录树实测遍历行为）：模块根与嵌套模块
+    # build 排除、源码包 build 段不排除、.gradle 排除。
+    import tempfile as _tempfile
+
+    with _tempfile.TemporaryDirectory() as _tmp:
+        _root = Path(_tmp)
+        for _rel in (
+            "build/X.kt",
+            ".gradle/X.kt",
+            "app/build.gradle.kts",
+            "app/build/generated/X.kt",
+            "app/src/main/java/com/oas/build/Foo.kt",
+            "libs/x/build.gradle",
+            "libs/x/build/Y.kt",
+            "libs/x/src/main/java/com/oas/Bar.kt",
+        ):
+            _p = _root / _rel
+            _p.parent.mkdir(parents=True, exist_ok=True)
+            _p.write_text("", encoding="utf-8")
+        _found = {
+            str(p.relative_to(_root)).replace(os.sep, "/")
+            for p in iter_source_files(_root)
+        }
+        _check(
+            _found
+            == {
+                "app/src/main/java/com/oas/build/Foo.kt",
+                "libs/x/src/main/java/com/oas/Bar.kt",
+            },
+            f"守门遍历剪枝自检失败: {sorted(_found)}",
+        )
+
+    for path in iter_source_files(android_root):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        # 扫描前剥离注释：注释文本里的 setNeeds( 不是写入口，
+        # 不剥会假阳性（自检见上）。
+        if write_entry.search(strip_comments(text)):
+            offenders.append(str(path.relative_to(root)))
+    _check(not offenders, f"setNeeds 写 false 入口被重新引入: {offenders}")
+    _check('markRepairFlag' in api, "Api 修复标志接缝缺失")
+    _check('AuthStore.markNeedsRepair(base)' in api, "Api 须经单向入口置修复标志")
+    # migrated 惰性补标记走 commit 同步落盘且检查返回值：apply
+    # 异步写盘时进程被杀会丢标记，留下新键损坏+其他拼写旧键的
+    # 复活窗口；commit 失败须重试/降级，不静默当作已落盘。
+    _check('private fun commitMarker(prefs: SharedPreferences, key: String): Boolean' in store, "commitMarker 缺失")
+    _check('commitMarker(prefs, migratedMarker)' in body, "readEncrypted 补标记须走 commitMarker")
+    _check('commitMarker(prefs, migratedKey(RepairPrefix, canonical))' in store, "repair 补标记须走 commitMarker")
+    _check('putBoolean(migratedMarker, true).apply()' not in body, "补标记不得用 apply 异步写盘")
+    _check('putBoolean(migratedMarker, true).commit()' not in body, "补标记不得绕过 commitMarker 直接 commit")
+    # 迁移写同样检查 commit 返回值并重试。
+    _check('val committed = prefs.edit().putString(newKey, reEncrypted)' in body, "token 迁移写须检查 commit 返回值")
+    _check('val committed = prefs.edit().putBoolean(newKey, value)' in store, "repair 迁移写须检查 commit 返回值")
+    # 重试分支本身须存在（不只写法存在）：两处迁移写各有
+    # if (!committed) 重试，commitMarker 内两次 commit（首次+重试）。
+    # 计数前用上方 strip_comments 剥离注释防注释文本凑数；剥离后
+    # 文本计数仍可被死代码满足，只作源级辅助守门；重试行为本身
+    # 由 AuthStoreMigrationTest 三处写失败用例覆盖（「内存已
+    # 应用」模型假设：同进程内存已应用、重启后重试成功）。
     store_code = strip_comments(store)
     _check(store_code.count('if (!committed)') >= 2, "两处迁移写各须有 if (!committed) 重试分支")
     _check(store_code.count('putBoolean(key, true).commit()') >= 2, "commitMarker 须两次 commit（首次+重试）")
