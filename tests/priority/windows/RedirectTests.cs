@@ -359,9 +359,10 @@ internal static class RedirectTests
             detachMethod.Invoke(page, [handlerA]);
             Check(handlerField.GetValue(page) is null, "摘除当前 handler 后字段置空");
 
-            // 真实竞态路径：旧代次 handlerA 已挂载，新代次按生产
-            // StartStreamForSelection 口径摘旧挂新（字段先指向
-            // handlerB），随后旧代次 Start 失败的 catch 迟到执行
+            // 真实竞态路径（多线程交错）：旧代次 handlerA 已挂载，
+            // 旧代次 Start 失败的 catch 在独立线程被闸门拦住；
+            // 主线程按生产 StartStreamForSelection 口径摘旧挂新
+            // （字段先指向 handlerB）后放闸，旧 catch 迟到执行
             // DetachLinesHandlerIfCurrent(handlerA)——新订阅不得被
             // 误摘，且真实 SSE 投递只到 handlerB。
             var idField = typeof(LogPage).GetField("_streamConnectionId", Private)!;
@@ -381,29 +382,76 @@ internal static class RedirectTests
             handlerField.SetValue(page, raceHandlerA);
             stream.LinesReceived += raceHandlerA;
 
+            using var catchGate = new ManualResetEventSlim(false);
+            var oldCatch = Task.Run(() =>
+            {
+                catchGate.Wait();
+                detachMethod.Invoke(page, [raceHandlerA]);
+            });
+
             // 生产口径：先摘旧订阅，再字段指向新 handler 并挂载。
             stream.LinesReceived -= raceHandlerA;
             handlerField.SetValue(page, raceHandlerB);
             stream.LinesReceived += raceHandlerB;
 
-            detachMethod.Invoke(page, [raceHandlerA]);
+            catchGate.Set();
+            await oldCatch;
             Check(ReferenceEquals(handlerField.GetValue(page), raceHandlerB),
                 "旧代次迟到摘除不误伤新代次 handler");
 
-            var raceGen = stream.Start("oas1", id => writeMethod.Invoke(page, [id]));
-            Check(raceGen > 0 && ReadId() == raceGen, "竞态用例流启动并写入代次字段");
-
-            using (var request = await server.NextAsync())
+            try
             {
-                Check(request.Line.StartsWith("GET /logs/oas1/stream"), "竞态用例日志流请求已发出");
-                request.Json("event: lines\ndata: {\"lines\":[\"竞态日志\"]}\n\n");
-            }
+                var raceGen = stream.Start("oas1", id => writeMethod.Invoke(page, [id]));
+                Check(raceGen > 0, "竞态用例流启动代次为正");
+                Check(ReadId() == raceGen, "竞态用例代次字段已写入");
 
-            var raceLines = await newReceived.Task.WaitAsync(Limit);
-            Check(raceLines.SequenceEqual(["竞态日志"]) &&
-                System.Threading.Volatile.Read(ref oldReceived) == 0,
-                "迟到摘除后新代次订阅仍投递、旧 handler 未收到");
-            stream.Stop();
+                using (var request = await server.NextAsync())
+                {
+                    Check(request.Line.StartsWith("GET /logs/oas1/stream"), "竞态用例日志流请求已发出");
+                    request.Json("event: lines\ndata: {\"lines\":[\"竞态日志\"]}\n\n");
+                }
+
+                var raceLines = await newReceived.Task.WaitAsync(Limit);
+                Check(raceLines.SequenceEqual(["竞态日志"]),
+                    "迟到摘除后新代次订阅仍投递");
+                Check(System.Threading.Volatile.Read(ref oldReceived) == 0,
+                    "迟到摘除后旧 handler 未收到投递");
+            }
+            finally
+            {
+                stream.Stop();
+            }
+        }
+
+        // ⑦ 线程契约违约可观察：运行中跨线程 Start 抛
+        // InvalidOperationException；停止后归属清除，可在其他
+        // 线程重新 Start。
+        await using (var logs = new OasLogStream())
+        {
+            logs.Start("oas1");
+            Check(logs.IsRunning, "违约用例流已启动");
+
+            var crossThreadThrew = false;
+            await Task.Run(() =>
+            {
+                try
+                {
+                    logs.Start("oas1");
+                }
+                catch (InvalidOperationException)
+                {
+                    crossThreadThrew = true;
+                }
+            });
+            Check(crossThreadThrew, "运行中跨线程 Start 被契约拦截");
+            Check(logs.IsRunning, "跨线程 Start 被拦截后原流仍运行");
+
+            logs.Stop();
+            await Task.Run(() => logs.Start("oas1"));
+            Check(logs.IsRunning, "停止后可在其他线程重新 Start");
+            using var request = await server.NextAsync();
+            Check(request.Line.StartsWith("GET /logs/oas1/stream"), "跨线程重启动流请求已发出");
+            logs.Stop();
         }
     }
 
