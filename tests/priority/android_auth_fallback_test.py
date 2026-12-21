@@ -98,15 +98,36 @@ def main():
     write_entry = _re.compile(r"(?:\bsetNeeds\w*\s*\(|::\s*setNeeds\w*)")
     offenders = []
     android_root = root / "android"
+
+    def is_build_output(rel_parts):
+        # 只排除模块根构建输出：build/.gradle 位于 android 根
+        # （rel_parts[0]）或模块根（rel_parts[1]，如 app/build）。
+        # 任意层级的 build 段都排除会误伤源码包路径段（如
+        # com/.../build/ 下的源文件被静默跳过、守门失效）。
+        return rel_parts[0] in ("build", ".gradle") or (
+            len(rel_parts) > 1 and rel_parts[1] in ("build", ".gradle")
+        )
+
+    # 排除谓词自检：模块根构建输出排除、源码包 build 段不排除。
+    assert is_build_output(("app", "build", "generated", "X.kt"))
+    assert is_build_output(("build", "X.kt"))
+    assert is_build_output((".gradle", "X.kt"))
+    assert not is_build_output(
+        ("app", "src", "main", "java", "com", "oas", "build", "Foo.kt")
+    )
+    assert not is_build_output(
+        ("app", "src", "test", "java", "com", "oas", "oasx", "mobile", "data", "AuthStoreMigrationTest.kt")
+    )
+
     for path in sorted(android_root.rglob("*")):
         if path.suffix not in (".kt", ".java") or not path.is_file():
             continue
         # 构建产物排除按 android 相对路径段判断：用绝对路径
         # parts 时仓库若位于名为 build/.gradle 的目录下整树会被
-        # 跳过、守门静默失效。相对段只排除 android 树内的
-        # Gradle 构建输出目录（*/build、.gradle）。
+        # 跳过、守门静默失效；相对段再收窄到模块根（见
+        # is_build_output），不误伤源码包路径段。
         rel_parts = path.relative_to(android_root).parts
-        if "build" in rel_parts or ".gradle" in rel_parts:
+        if is_build_output(rel_parts):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         if write_entry.search(text):
@@ -127,21 +148,102 @@ def main():
     assert 'val committed = prefs.edit().putBoolean(newKey, value)' in store
     # 重试分支本身须存在（不只写法存在）：两处迁移写各有
     # if (!committed) 重试，commitMarker 内两次 commit（首次+重试）。
-    # 计数前剥离注释（整行 //、# 与行尾 //），防注释文本凑数；
-    # 局限：剥离后文本计数仍可被死代码满足，只作源级辅助守门；
-    # 重试行为本身由 AuthStoreMigrationTest 三处写失败用例覆盖
-    # （真实 SP 失败模型：同进程内存已应用、重启后重试成功）。
+    # 计数前词法感知剥离注释（行注释、嵌套块注释、行首 #），
+    # 字符串内的 // /* 不误切，防注释文本凑数；局限：字符字面量
+    # （如 '"'）未建模（AuthStore.kt 无此类字面量，已核），剥离后
+    # 文本计数仍可被死代码满足，只作源级辅助守门；重试行为本身
+    # 由 AuthStoreMigrationTest 三处写失败用例覆盖（「内存已
+    # 应用」模型假设：同进程内存已应用、重启后重试成功）。
     def strip_comments(text):
-        kept = []
-        for line in text.splitlines():
-            stripped = line.lstrip()
-            if stripped.startswith("//") or stripped.startswith("#"):
+        out = []
+        i, n = 0, len(text)
+        state = "code"  # code | line | block | string | raw
+        depth = 0
+        at_line_start = True
+        while i < n:
+            c = text[i]
+            nxt = text[i + 1] if i + 1 < n else ""
+            if state == "code":
+                if c == "/" and nxt == "/":
+                    state = "line"
+                    i += 2
+                    continue
+                if c == "/" and nxt == "*":
+                    state = "block"
+                    depth = 1
+                    i += 2
+                    continue
+                if c == "#" and at_line_start:
+                    state = "line"
+                    i += 1
+                    continue
+                if text.startswith('"""', i):
+                    state = "raw"
+                    out.append('"""')
+                    i += 3
+                    at_line_start = False
+                    continue
+                if c == '"':
+                    state = "string"
+                    out.append(c)
+                    i += 1
+                    at_line_start = False
+                    continue
+                out.append(c)
+                if c == "\n":
+                    at_line_start = True
+                elif not c.isspace():
+                    at_line_start = False
+                i += 1
                 continue
-            idx = line.find("//")
-            if idx > 0 and line[idx - 1] != ":":
-                line = line[:idx]
-            kept.append(line)
-        return "\n".join(kept)
+            if state == "line":
+                if c == "\n":
+                    state = "code"
+                    out.append(c)
+                    at_line_start = True
+                i += 1
+                continue
+            if state == "block":
+                if c == "/" and nxt == "*":
+                    depth += 1
+                    i += 2
+                    continue
+                if c == "*" and nxt == "/":
+                    depth -= 1
+                    i += 2
+                    if depth == 0:
+                        state = "code"
+                    continue
+                if c == "\n":
+                    out.append(c)
+                i += 1
+                continue
+            if state == "string":
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                if c == '"':
+                    state = "code"
+                i += 1
+                continue
+            # raw 三引号字符串：原样保留至结束三引号
+            if text.startswith('"""', i):
+                out.append('"""')
+                i += 3
+                state = "code"
+                continue
+            out.append(c)
+            i += 1
+        return "".join(out)
+
+    # strip_comments 自检：行/块/嵌套块注释内的计数目标不计数，
+    # 字符串内的 // 不误切真实代码。
+    assert strip_comments('val a = "https://x" // if (!committed)\nif (!committed) {}').count('if (!committed)') == 1
+    assert strip_comments('/* if (!committed) */ if (!committed) {}').count('if (!committed)') == 1
+    assert strip_comments('/* /* */ if (!committed) */').count('if (!committed)') == 0
+    assert strip_comments('val s = "/*"\nif (!committed) {}').count('if (!committed)') == 1
 
     store_code = strip_comments(store)
     assert store_code.count('if (!committed)') >= 2

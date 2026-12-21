@@ -154,7 +154,7 @@ class AuthStoreMigrationTest {
         assertFalse(fake.contains(oldKey))
     }
 
-    // token 槽位迁移写失败路径（真实 SP 失败模型：commit 失败
+    // token 槽位迁移写失败路径（「内存已应用」模型假设：commit 失败
     // 时内存已应用、仅落盘失败）：本次读返回明文（不抛错），
     // 同进程内存已是迁移后状态（新键在、旧键已删，不再重试
     // 迁移）；落盘状态未变，模拟重启回滚内存后旧键仍在，
@@ -187,7 +187,7 @@ class AuthStoreMigrationTest {
         assertTrue(fake.contains(migratedKey))
     }
 
-    // commitMarker 写失败路径（真实 SP 失败模型）：新键命中但
+    // commitMarker 写失败路径（「内存已应用」模型假设）：新键命中但
     // 标记缺失时补标记 commit 失败（重试一次仍失败）——本次读
     // 明文照常返回；同进程内存已见标记（已应用、不再重试补
     // 标记），但标记未落盘（不静默当作已落盘），模拟重启后
@@ -219,7 +219,7 @@ class AuthStoreMigrationTest {
         assertTrue(fake.contains(marker))
     }
 
-    // repair 槽位迁移写失败路径（真实 SP 失败模型）：旧 repair
+    // repair 槽位迁移写失败路径（「内存已应用」模型假设）：旧 repair
     // 键迁移 commit 失败时本次读返回旧值 true；同进程内存已是
     // 迁移后状态（新键与标记在、旧键已删，不再重试迁移）；
     // 落盘未变，模拟重启后旧键仍在、新键与标记未落盘，下次
@@ -453,13 +453,15 @@ class AuthStoreMigrationTest {
     /// 进程被杀时待落盘 apply 丢失——由此能区分生产写标记用
     /// commit 还是 apply。failCommits 时 commit 返回 false；默认
     /// 保守模型两处都不应用。applyMemoryOnCommitFailure 置位时
-    /// 改真实 SharedPreferences 失败模型：commit 失败仍把更新
-    /// 应用到内存视图、仅落盘快照不变——同进程后续读看到新
-    /// 状态、不再重试迁移，simulateCrash 后内存回滚到落盘状态
-    /// 才重试。三处写失败用例在此模式下运行，真正区分两种
-    /// 模型（保守模型下 simulateCrash 对失败写无实际效果，
-    /// 钉不住重启语义）。全量迁移/拦截测试的最终回归在 CI 跑
-    /// （本地无 JDK）。
+    /// 改「内存已应用」模型假设（对真实 SharedPreferences 失败
+    /// 行为的模拟：commit 失败时内存视图通常已应用、仅落盘
+    /// 失败；此为模型假设，真机/Robolectric 未验证）：commit
+    /// 失败仍把更新应用到内存视图、仅落盘快照不变——同进程
+    /// 后续读看到新状态、不再重试迁移，simulateCrash 后内存
+    /// 回滚到落盘状态才重试。三处写失败用例在此模式下运行，
+    /// 真正区分两种模型（保守模型下 simulateCrash 对失败写无
+    /// 实际效果，钉不住重启语义）。全量迁移/拦截测试的最终
+    /// 回归在 CI 跑（本地无 JDK）。
     private class FakeSharedPreferences : SharedPreferences {
         private val values = mutableMapOf<String, Any?>()
         private val persisted = mutableMapOf<String, Any?>()
@@ -535,9 +537,9 @@ class AuthStoreMigrationTest {
             }
 
             override fun commit(): Boolean {
-                // 写失败：保守模型两处都不应用；真实 SP 模型
-                // （applyMemoryOnCommitFailure）内存已应用、仅
-                // 落盘失败，simulateCrash 后回滚。
+                // 写失败：保守模型两处都不应用；「内存已应用」
+                // 模型假设（applyMemoryOnCommitFailure）内存已
+                // 应用、仅落盘失败，simulateCrash 后回滚。
                 if (failCommits) {
                     if (applyMemoryOnCommitFailure) applyTo(values)
                     return false
