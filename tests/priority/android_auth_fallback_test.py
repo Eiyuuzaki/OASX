@@ -112,7 +112,18 @@ def main():
     # 可能出错：字符串提前结束后其后 // 可能被当注释剥离而
     # 漏检同行写入口，反之模板后代码也可能被当代码扫描而
     # 多报——引入模板内嵌套引号写法前须先为 ${…} 建模。
-    def strip_comments(text):
+    # 原始字符串 """ 真建模：raw 状态跨行保留至结束三引号，
+    # 内部 // 与换行均不触发注释剥离或状态复位（与普通字符串
+    # 换行复位不同）；自检取敏感用例（raw 内第二行 // 后目标
+    # 保留、闭合后同行 // 目标剥离），未建模当普通字符串逐行
+    # 复位时两用例结果均翻转，不会偶然通过。
+    # 嵌套块注释按扩展名分语义：Kotlin 块注释可嵌套（depth
+    # 计数），Java 不可嵌套（首个 */ 即结束）。nested_block
+    # 由调用点按文件后缀传入（.kt 嵌套、.java 非嵌套）；自检
+    # 与跨实现一致性样例按语义标注。按 Kotlin 语义扫 Java 文件
+    # 会把首个 */ 后的真实代码当注释吞掉而漏检，反之按 Java
+    # 语义扫 Kotlin 文件会把内层注释文本当代码而多报。
+    def strip_comments(text, nested_block=True):
         out = []
         i, n = 0, len(text)
         state = "code"  # code | line | block | string | raw | char
@@ -168,7 +179,9 @@ def main():
                 i += 1
                 continue
             if state == "block":
-                if c == "/" and nxt == "*":
+                # 嵌套语义（Kotlin）：内层 /* 加深；非嵌套语义
+                # （Java）：/* 按普通注释字符消费，首个 */ 结束。
+                if nested_block and c == "/" and nxt == "*":
                     depth += 1
                     i += 2
                     continue
@@ -259,11 +272,19 @@ def main():
     # 不复位，注释内计数目标会被当字面量内容误计）。
     _check(strip_comments("val q = '\\\n// if (!committed)").count('if (!committed)') == 0, "strip_comments 字符字面量转义后接换行复位自检失败")
     _check(strip_comments('val s = "abc\\\n// if (!committed)').count('if (!committed)') == 0, "strip_comments 字符串转义后接换行复位自检失败")
-    # 多行原始字符串自检：合法多行 """ 不得被截断——内部 //
-    # 是字符串内容不剥离（目标在原始字符串内仍计数），结束
-    # 三引号在后续行仍被识别、其后真实代码仍计数。
-    _check(strip_comments('val s = """a // if (!committed)\nb"""\nif (!committed) {}').count('if (!committed)') == 2, "strip_comments 多行原始字符串内 // 自检失败")
-    _check(strip_comments('val s = """a\nb // c\nd"""\nif (!committed) {}').count('if (!committed)') == 1, "strip_comments 多行原始字符串不截断自检失败")
+    # 多行原始字符串敏感自检：合法多行 """ 不得被截断——
+    # raw 内第二行 // 是字符串内容不剥离（目标保留计数），
+    # 结束三引号在后续行仍被识别、闭合后同行 // 须剥离
+    # （目标不计）。两用例对「未建模当普通字符串逐行复位」
+    # 敏感：未建模时第一例第二行 // 被当行注释剥离（计数
+    # 翻转为 0）、第二例闭合后 // 被当字符串内容保留（计数
+    # 翻转为 1），不会偶然通过。
+    _check(strip_comments('val s = """a\n// if (!committed)\nb"""').count('if (!committed)') == 1, "strip_comments 多行原始字符串内 // 不剥离自检失败")
+    _check(strip_comments('val s = """a\nb""" // if (!committed)').count('if (!committed)') == 0, "strip_comments 原始字符串闭合后 // 剥离自检失败")
+    # 嵌套块注释分语义自检：同一输入按 Kotlin 嵌套语义目标
+    # 在注释内不计数，按 Java 非嵌套语义首个 */ 结束注释、
+    # 目标为代码计数。
+    _check(strip_comments('/* /* */ if (!committed) */', nested_block=False).count('if (!committed)') == 1, "strip_comments Java 非嵌套块注释自检失败")
 
     # 两扫描器跨实现一致性自检：本脚本 strip_comments（剥注释、
     # 保留字符串/字面量内容）与 android_http_fail_scan_test.py
@@ -271,7 +292,9 @@ def main():
     # 是两份独立实现，注释剥离判定须一致：同一输入下注释内
     # 计数目标在两者输出中均不得出现、真实代码中均须出现。
     # 字符串内容方向两实现语义不同（保留 vs 剥离），不在一致性
-    # 断言内。等长剥离另断言输出长度不变。
+    # 断言内。等长剥离另断言输出长度不变。样例按块注释语义
+    # 标注：默认 Kotlin 嵌套语义，Java 非嵌套样例两实现同断言
+    # （首个 */ 结束注释，目标为代码）。
     import importlib.util as _ilu
 
     _spec = _ilu.spec_from_file_location(
@@ -288,11 +311,18 @@ def main():
         ("val q = 'x\n// if (!committed)", 0),
         ("val q = '\\\n// if (!committed)", 0),
         ("val q = '\\\nif (!committed) {}", 1),
+        # Kotlin 嵌套块注释语义：目标在注释内不计数。
         ("/* /* */ if (!committed) */", 0),
     ):
         _check(strip_comments(_sample).count('if (!committed)') == _expected, f"跨实现一致性自检（strip_comments）失败: {_sample!r}")
         _check(_strip_b(_sample).count('if (!committed)') == _expected, f"跨实现一致性自检（_strip_comments_and_strings）失败: {_sample!r}")
         _check(len(_strip_b(_sample)) == len(_sample), "等长剥离长度自检失败")
+    # Java 非嵌套块注释语义：首个 */ 结束注释，目标为代码，
+    # 两实现同断言。
+    _java_sample = "/* /* */ if (!committed) */"
+    _check(strip_comments(_java_sample, nested_block=False).count('if (!committed)') == 1, "跨实现一致性自检（Java 非嵌套，strip_comments）失败")
+    _check(_strip_b(_java_sample, nested_block=False).count('if (!committed)') == 1, "跨实现一致性自检（Java 非嵌套，_strip_comments_and_strings）失败")
+    _check(len(_strip_b(_java_sample, nested_block=False)) == len(_java_sample), "等长剥离长度自检失败（Java 非嵌套）")
 
     # 修复标志只置 true：写 false 入口已删除（markNeedsRepair），
     # 防「先写 false 再读」吞遗留终态的回归靠源级断言守门。
@@ -333,6 +363,13 @@ def main():
     # 下一行注释内写入口误触发、真实调用被当字面量漏检。
     _check(not write_entry.search(strip_comments("val q = '\\\n// setNeedsRepair(false)")), "转义后接换行注释内 setNeeds 不得触发写入口守门")
     _check(write_entry.search(strip_comments("val q = '\\\nsetNeedsRepair(false)")), "转义后接换行真实 setNeeds 调用须触发写入口守门")
+    # 原始字符串闭合后写入口方向：闭合后真实调用须触发（raw
+    # 未正确退出会把其后代码当字符串内容——strip_comments 保
+    # 留字符串内容故仍触发，此用例守闭合后同行注释剥离）；
+    # 闭合后同行 // 内的写入口不得触发（raw 未建模时 // 被
+    # 当字符串内容保留而误触发）。
+    _check(write_entry.search(strip_comments('val s = """a\nb"""\nsetNeedsRepair(false)')), "原始字符串闭合后真实 setNeeds 调用须触发写入口守门")
+    _check(not write_entry.search(strip_comments('val s = """a\nb""" // setNeedsRepair(false)')), "原始字符串闭合后注释内 setNeeds 不得触发写入口守门")
     offenders = []
     android_root = root / "android"
 
@@ -486,8 +523,9 @@ def main():
     for path in iter_source_files(root, android_root):
         text = path.read_text(encoding="utf-8", errors="replace")
         # 扫描前剥离注释：注释文本里的 setNeeds( 不是写入口，
-        # 不剥会假阳性（自检见上）。
-        if write_entry.search(strip_comments(text)):
+        # 不剥会假阳性（自检见上）。块注释语义按扩展名分：
+        # .kt 嵌套、.java 非嵌套。
+        if write_entry.search(strip_comments(text, nested_block=path.suffix == ".kt")):
             offenders.append(str(path.relative_to(root)))
     _check(not offenders, f"setNeeds 写 false 入口被重新引入: {offenders}")
     _check('markRepairFlag' in api, "Api 修复标志接缝缺失")

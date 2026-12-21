@@ -16,7 +16,7 @@ import pathlib
 import re
 
 
-def _strip_comments_and_strings(text):
+def _strip_comments_and_strings(text, nested_block=True):
     """剥离注释与字符串内容，保留换行和文本长度。
 
     字符字面量 '…' 一并剥离（含 '"'、'\\'' 与转义）：未建模时
@@ -28,6 +28,14 @@ def _strip_comments_and_strings(text):
     转义不跨换行：反斜杠后接换行时换行不被当转义内容消费，
     仍触发复位（与 android_auth_fallback_test.py 的
     strip_comments 同口径，跨实现一致性自检在该脚本内）。
+    原始字符串 \"\"\" 真建模：triple_string 状态跨行剥离至结束
+    三引号，内部 // 与 } 均按字符串内容剥离，不触发注释剥离
+    或块配平干扰；合成用例取敏感形态（raw 内 fail 文本不得
+    假通过、raw 内 } 不得截断受辖块），未建模当普通字符串
+    逐行复位时两用例结果均翻转。
+    嵌套块注释按扩展名分语义：Kotlin 可嵌套（nested_block
+    计数深度），Java 不可嵌套（首个 */ 结束）；调用点按文件
+    后缀传入（本脚本扫描对象为 Api.kt，取嵌套语义）。
     """
     result = []
     i = 0
@@ -67,8 +75,10 @@ def _strip_comments_and_strings(text):
                 result.append(" ")
             i += 1
         elif state == "block_comment":
-            # Kotlin 块注释可嵌套，须计深度，防内层 */ 提前结束剥离。
-            if text.startswith("/*", i):
+            # 嵌套语义（Kotlin）须计深度，防内层 */ 提前结束
+            # 剥离；非嵌套语义（Java）首个 */ 即结束，内层 /*
+            # 按普通注释字符消费。
+            if nested_block and text.startswith("/*", i):
                 result.extend("  ")
                 i += 2
                 block_depth += 1
@@ -355,6 +365,16 @@ def _run_synthetic_tests():
             'val s = "abc\\\nif (!resp.isSuccessful) fail(resp)\n',
             True,
         ),
+        (
+            "原始字符串内 fail 文本不得假通过",
+            'if (!resp.isSuccessful) { val s = """\nfail(resp)\n"""; throw Error() }\n',
+            False,
+        ),
+        (
+            "原始字符串内右花括号不截断受辖块真 fail 通过",
+            'if (!resp.isSuccessful) { val s = """\n}\n"""; fail(resp) }\n',
+            True,
+        ),
     ]
 
     for name, text, should_pass in cases:
@@ -369,6 +389,16 @@ def _run_synthetic_tests():
         else:
             if not should_pass:
                 raise AssertionError(f"合成用例「{name}」应抛出 AssertionError")
+
+    # 嵌套块注释分语义：Kotlin 嵌套时目标在注释内被剥离，
+    # Java 非嵌套时首个 */ 结束注释、目标为代码保留。
+    _nested_sample = "/* /* */ fail(resp) */"
+    assert "fail(resp)" not in _strip_comments_and_strings(_nested_sample), (
+        "Kotlin 嵌套块注释内文本应被剥离"
+    )
+    assert "fail(resp)" in _strip_comments_and_strings(
+        _nested_sample, nested_block=False
+    ), "Java 非嵌套块注释首个 */ 后文本应保留"
 
     print(f"合成自测通过：{len(cases)} 个用例")
 
