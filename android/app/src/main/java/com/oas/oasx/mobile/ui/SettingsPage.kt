@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -78,6 +79,7 @@ fun SettingsPage(
     var showNotify by remember { mutableStateOf(false) }
     var showDevice by remember { mutableStateOf(false) }
     var showTransfer by remember { mutableStateOf(false) }
+    var showClearLocalConfirm by remember { mutableStateOf(false) }
     var pairCode by remember { mutableStateOf("") }
     var paired by remember { mutableStateOf(false) }
     var needsRepair by remember { mutableStateOf(false) }
@@ -203,33 +205,54 @@ fun SettingsPage(
             if (!paired) {
                 if (needsRepair) {
                     OasCaption("凭据身份不一致：请输入新配对码重新配对。")
-                    OasCaption("服务端不可达时可仅清除本地配对：服务端凭据可能仍有效，恢复连接后请在服务端撤销或重新配对。")
+                    OasCaption("也可仅清除本地配对（不联系服务端）：服务端凭据可能仍有效，恢复连接后请在服务端撤销或重新配对。")
                     TextButton(
                         enabled = !backendTestRunning,
-                        onClick = {
-                            if (backendTestRunning) return@TextButton
-                            backendTestRunning = true
-                            backendTestScope.launch {
-                                try {
-                                    withContext(Dispatchers.IO) {
-                                        Api.withCredentialGate {
-                                            AuthStore.clearToken(Api.baseUrl)
-                                        }
-                                    }
-                                    needsRepair = false
-                                    paired = false
-                                    pairCode = ""
-                                    status = "已清除本地配对（服务端凭据可能仍有效），请重新配对"
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    status = "清除本地配对失败：${e.message?.take(80)}"
-                                } finally {
-                                    backendTestRunning = false
-                                }
-                            }
-                        },
+                        onClick = { showClearLocalConfirm = true },
                     ) { Text("仅清除本地配对", style = MaterialTheme.typography.labelLarge) }
+                    if (showClearLocalConfirm) {
+                        AlertDialog(
+                            onDismissRequest = { showClearLocalConfirm = false },
+                            title = { Text("仅清除本地配对？") },
+                            text = {
+                                Text(
+                                    "只删除本机保存的配对凭据，不联系服务端；服务端凭据可能仍有效，恢复连接后请在服务端撤销或重新配对。",
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    enabled = !backendTestRunning,
+                                    onClick = {
+                                        showClearLocalConfirm = false
+                                        if (backendTestRunning) return@TextButton
+                                        backendTestRunning = true
+                                        backendTestScope.launch {
+                                            try {
+                                                withContext(Dispatchers.IO) {
+                                                    Api.withCredentialGate {
+                                                        AuthStore.clearToken(Api.baseUrl)
+                                                    }
+                                                }
+                                                needsRepair = false
+                                                paired = false
+                                                pairCode = ""
+                                                status = "已清除本地配对（服务端凭据可能仍有效），请重新配对"
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (e: Exception) {
+                                                status = "清除本地配对失败：${e.message?.take(80)}"
+                                            } finally {
+                                                backendTestRunning = false
+                                            }
+                                        }
+                                    },
+                                ) { Text("仅清除本地") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showClearLocalConfirm = false }) { Text("取消") }
+                            },
+                        )
+                    }
                 }
                 OutlinedTextField(
                     value = pairCode,

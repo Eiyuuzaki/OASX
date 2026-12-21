@@ -81,6 +81,17 @@ object Api {
         return encodedPath == "$prefix/auth/pair" || encodedPath == "$prefix/auth/revoke"
     }
 
+    /// 修复态守卫判定：身份不一致终态下普通请求被拦截；pair/revoke
+    /// 恢复路径与 WS（SchedulerSocket 自行守卫）豁免。抽为独立判定
+    /// 供 JVM 单测直接覆盖守卫行为（拦截器本身需 OkHttp 链难单测）。
+    internal fun repairGuardBlocks(
+        repairNeeded: Boolean,
+        encodedPath: String,
+        basePath: String,
+        isWebSocketRequest: Boolean,
+    ): Boolean =
+        repairNeeded && !isAuthRecoveryPath(encodedPath, basePath) && !isWebSocketRequest
+
     private val AllowedSchemes = setOf("http", "https")
 
     private fun backendPolicy(config: () -> BackendConfig) = Interceptor { chain ->
@@ -123,9 +134,12 @@ object Api {
             // 分支放行；pair/revoke 是恢复路径本身，WS 由
             // SchedulerSocket 自行守卫，均不在此拦截。pair 判定同样按
             // 后端路径精确匹配，避免后缀伪装路径被误判为配对请求而免带凭据。
-            if (repairFlagReader(backend.baseUrl) &&
-                !isAuthRecoveryPath(request.url.encodedPath, basePath) &&
-                !isWebSocketRequest
+            if (repairGuardBlocks(
+                    repairFlagReader(backend.baseUrl),
+                    request.url.encodedPath,
+                    basePath,
+                    isWebSocketRequest,
+                )
             ) {
                 throw RepairGuardException("凭据身份不一致，请在设置中重新配对")
             }

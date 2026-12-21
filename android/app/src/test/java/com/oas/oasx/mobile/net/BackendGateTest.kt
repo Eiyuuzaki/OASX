@@ -87,4 +87,29 @@ class BackendGateTest {
         assertFalse(Api.isAuthRecoveryPath("/auth/status", ""))
         assertFalse(Api.isAuthRecoveryPath("/tasks/list", ""))
     }
+
+    /// 守卫行为（SF-2）：修复态下普通路径被拦截，pair/revoke 精确
+    /// 豁免，后缀伪装路径不豁免，WS 豁免，非修复态不拦截。
+    @Test
+    fun repairGuardBlocksOrdinaryPathsInRepairState() {
+        assertTrue(Api.repairGuardBlocks(true, "/tasks/list", "", false))
+        assertFalse(Api.repairGuardBlocks(true, "/auth/pair", "", false))
+        assertFalse(Api.repairGuardBlocks(true, "/auth/revoke", "", false))
+        assertTrue(Api.repairGuardBlocks(true, "/x/auth/revoke", "", false))
+        assertTrue(Api.repairGuardBlocks(true, "/api/auth/pair", "", false))
+        assertFalse(Api.repairGuardBlocks(true, "/api/auth/pair", "/api", false))
+        assertTrue(Api.repairGuardBlocks(true, "/auth/pair", "/api", false))
+        assertFalse(Api.repairGuardBlocks(true, "/tasks/list", "", true))
+        assertFalse(Api.repairGuardBlocks(false, "/tasks/list", "", false))
+    }
+
+    /// 逃生口前提：凭据门只做串行化、不查修复态守卫，修复态下
+    /// 本地清除（clearToken）可在门内执行，不被守卫阻断。
+    @Test
+    fun credentialGateRunsLocalClearWhileRepairNeeded() {
+        Api.repairFlagReader = { true }
+        var ran = false
+        Api.withCredentialGate { ran = true }
+        assertTrue(ran)
+    }
 }

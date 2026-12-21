@@ -72,7 +72,11 @@ def main():
     # 修复态守卫按后端路径精确豁免 pair/revoke 恢复路径，守卫拒绝走 RepairGuardException 类型判定。
     assert 'fun isAuthRecoveryPath(encodedPath: String, basePath: String): Boolean' in api
     assert 'encodedPath == "$prefix/auth/pair" || encodedPath == "$prefix/auth/revoke"' in api
-    assert '!isAuthRecoveryPath(request.url.encodedPath, basePath)' in api
+    # 守卫判定抽为 repairGuardBlocks 供 JVM 单测覆盖行为；拦截器经它
+    # 判定，判定体内仍以 !isAuthRecoveryPath 精确豁免恢复路径。
+    assert 'fun repairGuardBlocks(' in api
+    assert 'repairNeeded && !isAuthRecoveryPath(encodedPath, basePath) && !isWebSocketRequest' in api
+    assert 'repairGuardBlocks(' in api and 'repairFlagReader(backend.baseUrl)' in api
     assert 'endsWith("/auth/pair")' not in api
     assert 'class RepairGuardException(message: String) : java.io.IOException(message)' in api
     assert 'throw RepairGuardException("凭据身份不一致，请在设置中重新配对")' in api

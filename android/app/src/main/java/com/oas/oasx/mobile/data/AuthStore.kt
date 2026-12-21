@@ -26,6 +26,10 @@ object AuthStore {
     // migrated 表示新格式已确认在用：该槽位及 canonical 的旧键回退永久关闭。
     // migrated 不随 clearToken/clearPending 移除，因此 clear→重配对→新键损坏，
     // 也不能复活其他拼写的旧密文。
+    // migrated 为永久标记、无回收路径（设计取舍：旧键回退关闭后标记本身
+    // 即是状态，删除标记会重新打开复活通道）；标记写入用 commit 与凭据
+    // 同事务，读取路径惰性补标记用 apply（崩溃丢失仅推迟关闭、不影响
+    // 正确性，因旧键回退仍受 tombstone 与新键存在性约束）。
     private val lock = Any()
 
     /// 测试注入点：JVM 单元测试无 Android Context，经此注入假
@@ -174,6 +178,10 @@ object AuthStore {
         value
     }
 
+    // 生产路径只写 true（Api 轮换身份不一致）；false 无调用点——
+    // 解除终态走 saveToken（重配对成功删 repair 键并置 migrated）与
+    // clearToken（删键+tombstone），不存在「先写 false 再读」吞遗留
+    // true 的顺序；needsRepair() 读取迁移时原样搬运旧值。
     fun setNeedsRepair(baseUrl: String, value: Boolean) = synchronized(lock) {
         val canonical = canonicalBase(baseUrl)
         // 删除先于写入：规范化前后同键时 put 须后于 remove，防自删（见 saveToken）。
