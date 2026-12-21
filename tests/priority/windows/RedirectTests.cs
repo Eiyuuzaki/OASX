@@ -593,11 +593,12 @@ internal static class RedirectTests
             // 排空循环不得在第一条被中止连接处终止。A 连接后
             // 立即关闭不发数据（请求行读 EOF 中止）；B 发请求头
             // 声明 Content-Length: 10 后只发 3 字节请求体即关闭
-            // （请求体读 EOF 中止）。两种中止均为客户端主动断开
-            // 的可控形态，不依赖 500ms 令牌触发读取消（B 若保
-            // 持打开不发数据，中止将由共用令牌在 500ms 时触发
-            // OperationCanceledException，形态虽同归 (null,true)
-            // 但时机与令牌耦合，不作本用例的中止手段）。两条都
+            // （请求体读 EOF 中止）。A 与 B 读取阶段不同（请求行
+            // vs 请求体），机制同为客户端 EOF 主动断开，不依赖
+            // 500ms 令牌触发读取消（B 若保持打开不发数据，中止
+            // 将由共用令牌在 500ms 时触发
+            // OperationCanceledException，虽同归 (null,true) 但
+            // 时机与令牌耦合，不作本用例的中止手段）。两条都
             // 须以中止形态排空，随后 accept 超时终止循环；用例
             // 只断言计数与形态，不断言 accept 顺序。500ms 复用
             // 上一段的上界：两条连接在循环前已 ConnectAsync 完成
@@ -612,7 +613,7 @@ internal static class RedirectTests
             await abortedA.ConnectAsync(IPAddress.Loopback, server.Http.Port);
             using var abortedB = new TcpClient();
             await abortedB.ConnectAsync(IPAddress.Loopback, server.Http.Port);
-            var partialBody = Encoding.ASCII.GetBytes("GET /partial HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc");
+            var partialBody = Encoding.ASCII.GetBytes("GET /partial HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\nabc");
             await abortedB.GetStream().WriteAsync(partialBody, 0, partialBody.Length);
             abortedB.Close();
             abortedA.Close();
