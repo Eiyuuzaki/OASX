@@ -25,6 +25,10 @@ public sealed class OasLogStream : IAsyncDisposable
     private long _generation;
     // onStarted/测试 seam 回调执行期间置 1，重入 Start/Stop 时硬拦截。
     private int _inStartCallback;
+    // 回调窗口完成事件：DisposeAsync 以事件等待替代忙等。事件与流
+    // 实例同生命周期（Dispose 后仍可能 Start），不 Dispose；未访问
+    // WaitHandle 时不分配内核句柄。
+    private readonly ManualResetEventSlim _callbackDone = new(true);
     /// <summary>测试 seam：onStarted 成功后、Task.Run 前同步调用，传入本次代次，
     /// 供回归测试确定性证明代次字段就绪时序；生产路径恒为 null。
     /// 仅测试赋值，用完须置 null 防串扰；测试须以 try/finally 置 null。
@@ -67,6 +71,7 @@ public sealed class OasLogStream : IAsyncDisposable
         // 传播至此触发回滚（Start 自身首行 Stop 发生在置位前，不受影响）。
         // seam 同样在后台任务启动前同步执行；任一回调抛出异常均回滚，
         // 避免留下 IsRunning=true 但没有后台任务的僵尸流。
+        _callbackDone.Reset();
         Interlocked.Exchange(ref _inStartCallback, 1);
         try
         {
@@ -93,6 +98,7 @@ public sealed class OasLogStream : IAsyncDisposable
         finally
         {
             Interlocked.Exchange(ref _inStartCallback, 0);
+            _callbackDone.Set();
         }
         _ = Task.Run(async () =>
         {
@@ -285,12 +291,13 @@ public sealed class OasLogStream : IAsyncDisposable
 
     public ValueTask DisposeAsync()
     {
-        // 回调窗口期 Dispose 不得被重入守卫抛错打断：等待窗口结束
-        // （回调为同步短操作，上限 1s）后正常停止；超时仍置位属
-        // 回调死锁，Stop 将抛错暴露。
-        var deadline = Environment.TickCount64 + 1000;
-        while (Volatile.Read(ref _inStartCallback) != 0 && Environment.TickCount64 < deadline)
-            Thread.Yield();
+        // 回调窗口期 Dispose 不得被重入守卫抛错打断：以事件等待窗口
+        // 结束（上限 1s）后正常停止，替代 Thread.Yield 忙等。线程
+        // 模型：onStarted 在 Start 调用方线程同步执行（契约 UI 线程
+        // 调用 Start/Stop），回调只做代次字段 CAS 写入、不等待 UI
+        // 线程，事件等待不会与 UI 线程死锁；超时仍未完成属回调
+        // 死锁，Stop 将抛错暴露。
+        _callbackDone.Wait(1000);
         Stop();
         return ValueTask.CompletedTask;
     }

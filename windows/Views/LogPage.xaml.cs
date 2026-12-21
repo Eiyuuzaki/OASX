@@ -147,7 +147,7 @@ public partial class LogPage : UserControl
             _statusHandler = null;
         }
         _historyGen++;
-        Volatile.Write(ref _streamConnectionId, 0);
+        ResetStreamConnectionId();
         _stream.Stop();
     }
 
@@ -196,6 +196,11 @@ public partial class LogPage : UserControl
         StartStreamForSelection();
     }
 
+    /// <summary>重置流连接代次为 0（显式失效，非代次回退）：卸载与
+    /// 重启动前调用，旧连接迟到事件按 0 全丢。生产重置路径与回归
+    /// 测试共用此法，防测试镜像生产写法漂移。</summary>
+    private void ResetStreamConnectionId() => Volatile.Write(ref _streamConnectionId, 0);
+
     /// <summary>单调递增写入流连接代次，避免迟到的旧代次回调覆盖新代次。</summary>
     private void WriteStreamConnectionId(long id)
     {
@@ -210,6 +215,17 @@ public partial class LogPage : UserControl
         }
     }
 
+    /// <summary>摘除 LinesReceived 订阅（代次守卫）：仅当字段仍指向
+    /// 入参 handler 时才摘除。旧代次 Start 失败的 catch 若无条件
+    /// 摘除，会把新代次已挂上的 handler 一并摘掉致日志静默丢失；
+    /// 实例同一性比对保证只摘自己挂的那份。</summary>
+    private void DetachLinesHandlerIfCurrent(Action<long, string[]> handler)
+    {
+        if (!ReferenceEquals(_linesHandler, handler)) return;
+        _stream.LinesReceived -= handler;
+        _linesHandler = null;
+    }
+
     /// <summary>按当前选中脚本（重）启动日志流：停旧流、清列表、
     /// 拉历史、订阅增量。SelectionChanged 与缓存页重 Loaded 共用。</summary>
     private async void StartStreamForSelection()
@@ -217,7 +233,7 @@ public partial class LogPage : UserControl
         if (ScriptSelector.SelectedItem is not string script) return;
         var gen = ++_historyGen;
         _stream.Stop();
-        Volatile.Write(ref _streamConnectionId, 0);
+        ResetStreamConnectionId();
         if (_linesHandler is not null)
         {
             _stream.LinesReceived -= _linesHandler;
@@ -249,11 +265,14 @@ public partial class LogPage : UserControl
         }
 
         if (gen != _historyGen) return;
-        _linesHandler = (connectionId, lines) =>
+        // 本次订阅先存局部变量：Start 失败的 catch 只摘这一份，
+        // 不误摘新代次已挂上的 handler（见 DetachLinesHandlerIfCurrent）。
+        Action<long, string[]> linesHandler = (connectionId, lines) =>
         {
             if (connectionId == Volatile.Read(ref _streamConnectionId)) OnLinesReceived(lines, gen);
         };
-        _stream.LinesReceived += _linesHandler;
+        _linesHandler = linesHandler;
+        _stream.LinesReceived += linesHandler;
         // 代次经 onStarted 在后台任务启动前同步单调写入：首批事件
         // 派发时字段已就绪，且旧代次回调不会覆盖新代次。
         try
@@ -264,13 +283,10 @@ public partial class LogPage : UserControl
         {
             // async void 中 Start 重抛的异常若不捕获会成为未观察异常；
             // onStarted 回滚后流保持未运行，记录并提示即可。
-            // 启动失败即摘除订阅：失败后到下次启动之间 handler 不挂在
-            // 未运行流上，失败重试不会重复订阅/重复处理。
-            if (_linesHandler is not null)
-            {
-                _stream.LinesReceived -= _linesHandler;
-                _linesHandler = null;
-            }
+            // 启动失败即摘除本次订阅：失败后到下次启动之间 handler 不挂在
+            // 未运行流上，失败重试不会重复订阅/重复处理；代次守卫防误删
+            // 新代次 handler。
+            DetachLinesHandlerIfCurrent(linesHandler);
             if (gen == _historyGen)
             {
                 SetStatus($"日志流启动失败：{ex.Message}");
