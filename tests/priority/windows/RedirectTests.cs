@@ -576,7 +576,9 @@ internal static class RedirectTests
             // 「取消前已在途的连接抵达 accept 队列」的上界假设
             // ——loopback 上连接建立为亚毫秒级，500ms 对慢 CI
             // 仍留有数量级余量；若 CI 出现排空后残留连接的偶发
-            // 失败，应先怀疑此上界而非生产代码。
+            // 失败，应先怀疑此上界而非生产代码。排空计数上限
+            // 10 的依据：本用例只 Start 一次、至多 1 条在途连接，
+            // 上限留十倍余量只防排空循环失控，不作精确预期。
             var drainedCount = 0;
             while (true)
             {
@@ -589,20 +591,37 @@ internal static class RedirectTests
 
             // 多连接排队排空：两条已接入但被中止的连接排队时，
             // 排空循环不得在第一条被中止连接处终止。A 连接后
-            // 立即关闭不发数据（读 EOF 中止），B 保持打开不发
-            // 数据（读超时中止）；两条都须以中止形态排空，随后
-            // accept 超时终止循环。accept 队列 FIFO 保证顺序。
+            // 立即关闭不发数据（请求行读 EOF 中止）；B 发请求头
+            // 声明 Content-Length: 10 后只发 3 字节请求体即关闭
+            // （请求体读 EOF 中止）。两种中止均为客户端主动断开
+            // 的可控形态，不依赖 500ms 令牌触发读取消（B 若保
+            // 持打开不发数据，中止将由共用令牌在 500ms 时触发
+            // OperationCanceledException，形态虽同归 (null,true)
+            // 但时机与令牌耦合，不作本用例的中止手段）。两条都
+            // 须以中止形态排空，随后 accept 超时终止循环；用例
+            // 只断言计数与形态，不断言 accept 顺序。500ms 复用
+            // 上一段的上界：两条连接在循环前已 ConnectAsync 完成
+            // 并入队、accept 立即返回，中止由客户端断开的 EOF
+            // 立即返回、不消耗令牌等待，500ms 仅作末次「无更多
+            // 连接」的终止窗口，与上一段同源（loopback 连接建立
+            // 为亚毫秒级）。所有权：服务端连接由 TryNextAsync
+            // Dispose，本端 using 仅兜底释放 socket，重复
+            // Dispose 安全。计数上限 10 的依据：本段恰建立 2
+            // 条连接，上限留数倍余量只防循环失控。
             using var abortedA = new TcpClient();
             await abortedA.ConnectAsync(IPAddress.Loopback, server.Http.Port);
             using var abortedB = new TcpClient();
             await abortedB.ConnectAsync(IPAddress.Loopback, server.Http.Port);
+            var partialBody = Encoding.ASCII.GetBytes("GET /partial HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc");
+            await abortedB.GetStream().WriteAsync(partialBody, 0, partialBody.Length);
+            abortedB.Close();
             abortedA.Close();
             var abortedCount = 0;
             while (true)
             {
                 var (drained, accepted) = await server.TryNextAsync(TimeSpan.FromMilliseconds(500));
                 if (!accepted) break;
-                Check(drained is null, "多连接排空场景连接均以中止形态排空");
+                Check(drained is null, "多连接排空：两条连接均已被客户端中止（请求行 EOF / 请求体 EOF），故 Request 必为 null");
                 Check(++abortedCount <= 10, "多连接排空连接数有界");
             }
             Check(abortedCount == 2, "两条被中止连接后仍排空至 accept 超时");
@@ -779,7 +798,11 @@ internal static class RedirectTests
         // 混同会在第一条被中止连接处提前终止排空循环，队列中
         // 后续连接漏排、残留连接污染后续用例）。其余异常（如
         // 响应头解析的协议错误）继续抛出，不被排空判定吞掉。
-        // 真实协议断言仍走严格的 NextAsync。
+        // 真实协议断言仍走严格的 NextAsync。accept 与读取共用
+        // 同一超时令牌：已接入但始终无数据的连接，读取会在令牌
+        // 触发时以 OperationCanceledException 中止并归入
+        // (null, true)——排空场景的两种中止形态（客户端断开的
+        // EOF 中止 / 令牌触发的读取消中止）都走此路径。
         internal async Task<(LoopbackRequest? Request, bool Accepted)> TryNextAsync(TimeSpan timeout)
         {
             using var cts = new CancellationTokenSource(timeout);
