@@ -11,6 +11,17 @@ HttpStatusException.code；任何绕过 fail() 手写抛 HTTP 状态的路径
 剥离为等长替换（注释/字符串填空格、保留换行），判定点前注释/字符串不影响偏移，合成用例覆盖。
 条件后是块时窗口覆盖配平后的整个块；否则覆盖受辖语句，包括跨行语句
 及 lambda 等括号内换行。窗口内检查 fail( 调用形式，避免注释或字符串假通过。
+
+扫描范围依据（2026-12-21 全树 grep 实测）：HTTP 状态判定点
+（isSuccessful 判定、throw HttpStatusException 构造、HTTP 状态子串判定）
+在 android 源码树中仅存在于 Api.kt；ErrorsApi.kt 与 SettingsPage.kt
+仅以类型化 e.code 比较消费 HttpStatusException，不构造状态。
+main() 末尾的全树兜底扫描锁定该口径：Api.kt 之外任何 .kt/.java
+出现上述判定形态即失败，范围不再依赖人工清单。
+本脚本无后缀分派：扫描对象只有 .kt 文件，nested_block 默认 True
+即生产路径；.kts 不在本脚本扫描范围（.kts 分派由
+android_auth_fallback_test.py 负责）。变异验证的对象是默认嵌套
+语义本身，不是 .kts 分派。
 """
 import pathlib
 import re
@@ -40,9 +51,9 @@ def _strip_comments_and_strings(text, nested_block=True):
     或块配平干扰；合成用例取敏感形态（raw 内 fail 文本不得
     假通过、raw 内 } 不得截断受辖块），未建模当普通字符串
     逐行复位时两用例结果均翻转。
-    嵌套块注释按扩展名分语义：Kotlin（.kt/.kts）可嵌套
-    （nested_block 计数深度），Java 不可嵌套（首个 */ 结束）；
-    调用点按文件后缀传入（本脚本扫描对象为 Api.kt，取嵌套语义）。
+    嵌套块注释语义：Kotlin 可嵌套（nested_block 计数深度），
+    Java 不可嵌套（首个 */ 结束）。本脚本无后缀分派，扫描对象
+    只有 .kt 文件，默认 True 即生产路径；.kts 不在本脚本范围。
     """
     result = []
     i = 0
@@ -412,7 +423,45 @@ def _run_synthetic_tests():
         "Java 非嵌套块注释首个 */ 后文本应保留",
     )
 
+    # 全树兜底谓词：三种判定形态须命中，类型化消费不得误报。
+    _check(
+        _foreign_status_sites("if (!resp.isSuccessful) x()") == ["isSuccessful"],
+        "兜底谓词应命中 isSuccessful",
+    )
+    _check(
+        _foreign_status_sites("throw HttpStatusException(500, m)")
+        == ["throw HttpStatusException("],
+        "兜底谓词应命中 throw HttpStatusException(",
+    )
+    _check(
+        _foreign_status_sites('if (msg.contains("HTTP 401")) x()')
+        == ['contains("HTTP'],
+        "兜底谓词应命中 HTTP 子串判定",
+    )
+    _check(
+        _foreign_status_sites("catch (e: Api.HttpStatusException) { if (e.code != 401) throw e }")
+        == [],
+        "类型化 e.code 消费不得被兜底谓词误报",
+    )
+
     print(f"合成自测通过：{len(cases)} 个用例")
+
+
+def _foreign_status_sites(text):
+    """Api.kt 之外不得出现的 HTTP 状态判定形态（全树兜底扫描谓词）。
+
+    命中任一即视为绕过 fail() 的判定点：isSuccessful 判定、
+    throw HttpStatusException 构造、HTTP 状态子串判定。
+    类型化消费（catch HttpStatusException 后比较 e.code）不命中。
+    """
+    hits = []
+    if "isSuccessful" in text:
+        hits.append("isSuccessful")
+    if "throw HttpStatusException(" in text:
+        hits.append("throw HttpStatusException(")
+    if 'contains("HTTP' in text:
+        hits.append('contains("HTTP')
+    return hits
 
 
 def main():
@@ -448,6 +497,17 @@ def main():
 
     _check("HttpStatusException" in errors, "ErrorsApi 未按 HttpStatusException 类型判定")
     _check('contains("HTTP' not in errors, "ErrorsApi 存在 HTTP 状态子串判定")
+
+    # 全树兜底：Api.kt 之外不得出现 HTTP 状态判定形态（范围口径见模块头）。
+    api_path = (mobile / "net/Api.kt").resolve()
+    foreign = []
+    for path in sorted(mobile.rglob("*")):
+        if path.suffix not in (".kt", ".java") or path.resolve() == api_path:
+            continue
+        hits = _foreign_status_sites(path.read_text(encoding="utf-8"))
+        if hits:
+            foreign.append(f"{path.relative_to(root)}: {hits}")
+    _check(not foreign, f"Api.kt 之外出现 HTTP 状态判定点: {foreign}")
 
     print(f"PASS: {len(status_sites)} 个非 2xx 判定点全部经 fail() 调用形式检查，HttpStatusException 构造点唯一")
 
