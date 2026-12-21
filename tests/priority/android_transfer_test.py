@@ -47,9 +47,13 @@ def main():
               for mode in ("task", "config", "send-task", "send-config")]
     data = "".join(mode + "|" + base64.b64encode(raw.encode()).decode() + "\n"
                    for mode, raw, _ in cases)
-    result = subprocess.run([str(args.java_home / "bin" / f"java{exe}"), "-cp", cp, "TransferBodyProbe"],
+    result = subprocess.run([str(args.java_home / "bin" / f"java{exe}"),
+                             "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
+                             "-cp", cp, "TransferBodyProbe"],
                             input=data, text=True, encoding="utf-8", capture_output=True,
-                            env=dict(os.environ, JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8"), check=True)
+                            env=dict(os.environ,
+                                     JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8"),
+                            check=True)
     lines = result.stdout.splitlines()
     assert len(lines) == len(cases), (len(lines), len(cases), result.stderr)
     for (mode, raw, accepted), line in zip(cases, lines):
@@ -61,7 +65,8 @@ def main():
             # 词法校验拒绝为 IllegalArgumentException，结构解析拒绝为 SerializationException；
             # 两者都是 JSON 边界拒绝，其它异常（如 NPE）不算通过。
             assert cls in ("java.lang.IllegalArgumentException",
-                           "kotlinx.serialization.SerializationException"), (mode, repr(raw), cls, message)
+                           "kotlinx.serialization.SerializationException",
+                           "kotlinx.serialization.json.internal.JsonDecodingException"), (mode, repr(raw), cls, message)
             assert message, (mode, repr(raw), "rejection message is empty")
             continue
         body = json.loads(base64.b64decode(line[3:]))

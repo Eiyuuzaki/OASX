@@ -32,7 +32,7 @@ def main():
                     str(test_dir / "BackendProbe.java")], check=True)
     result = subprocess.run([str(args.java_home / "bin" / f"java{exe}"), "-cp", cp, "BackendProbe"],
                             text=True, encoding="utf-8", capture_output=True,
-                            env=dict(os.environ, JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8"))
+                            env=dict(os.environ, JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8"))
     if result.returncode != 0:
         raise RuntimeError(f"BackendProbe failed:\n{result.stdout}\n{result.stderr}")
     print(result.stdout.strip())
@@ -48,8 +48,7 @@ def main():
         "withContext(Dispatchers.IO)",
         "Api.testBackend(base, allowInsecure)",
         "Api.updateBackend(base, allowInsecure)",
-        '.putString("backend", base)',
-        'Prefs.setAllowInsecureFor(base, allowInsecure)',
+        'Prefs.saveBackend(base, allowInsecure)',
     ]
     for token in required:
         assert token in source, token
@@ -62,7 +61,7 @@ def main():
         assert forbidden not in source, forbidden
     network = source.index("Api.testBackend(base, allowInsecure)")
     api_commit = source.index("Api.updateBackend(base, allowInsecure)")
-    prefs_commit = source.index('.putString("backend", base)')
+    prefs_commit = source.index('Prefs.saveBackend(base, allowInsecure)', api_commit)
     callback = source.index("onBackendSaved(base)", prefs_commit)
     assert network < api_commit < prefs_commit < callback
     print("PASS: SettingsPage single-flight and success-only main-scope commit ordering")

@@ -15,6 +15,8 @@ public final class BackendProbe {
     private static final String OLD_BASE = "http://127.0.0.1:1/old";
 
     public static void main(String[] args) throws Exception {
+        var previousRepairFlagReader = Api.INSTANCE.getRepairFlagReader();
+        Api.INSTANCE.setRepairFlagReader(base -> false);
         HttpServer candidate = server();
         HttpServer redirectTarget = server();
         try {
@@ -203,6 +205,7 @@ public final class BackendProbe {
         } finally {
             candidate.stop(0);
             redirectTarget.stop(0);
+            Api.INSTANCE.setRepairFlagReader(previousRepairFlagReader);
         }
     }
 

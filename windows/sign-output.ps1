@@ -1,4 +1,4 @@
-# 对目标 exe 做 Authenticode 签名（SHA256，带 RFC3161 时间戳）。
+﻿# 对目标 exe 做 Authenticode 签名（SHA256，带 RFC3161 时间戳）。
 # 缺少 signtool 或证书、或 signtool 执行失败时：-Required true 则报错退出 1，
 # 否则警告并退出 0（不阻断构建）。
 # 由 OASX.WPF.csproj 的 SignOutput / SignPublish 目标调用，也可手动运行复核。
@@ -28,15 +28,26 @@ $tool = Get-ChildItem -Path $kits -Filter signtool.exe -File -Recurse -ErrorActi
     Where-Object { $_.DirectoryName -match '\\x64$' } |
     Sort-Object FullName |
     Select-Object -Last 1
-if ($normalizedThumbprint) {
-    $cert = Get-ChildItem Cert:\CurrentUser\My |
-        Where-Object { ($_.Thumbprint -replace '[\s:]', '').ToUpperInvariant() -eq $normalizedThumbprint } |
-        Select-Object -First 1
-} else {
-    $certPattern = '*' + [System.Management.Automation.WildcardPattern]::Escape($Subject) + '*'
-    $cert = Get-ChildItem Cert:\CurrentUser\My |
-        Where-Object { $_.Subject -like $certPattern } |
-        Select-Object -First 1
+# Cert: 驱动器依赖 Microsoft.PowerShell.Security 自动加载：从 PowerShell 7
+# 终端经 cmd 调到 Windows PowerShell 5.1 时会继承 PS7 的 PSModulePath，
+# 该模块可能加载失败，驱动器不存在。枚举失败转为明确 $reason，交给下面
+# 既有的 -Required 判定：true 硬失败 exit 1，false 警告降级 exit 0。
+$cert = $null
+$certLookupError = $null
+try {
+    if ($normalizedThumbprint) {
+        $cert = Get-ChildItem Cert:\CurrentUser\My -ErrorAction Stop |
+            Where-Object { ($_.Thumbprint -replace '[\s:]', '').ToUpperInvariant() -eq $normalizedThumbprint } |
+            Select-Object -First 1
+    } else {
+        $certPattern = '*' + [System.Management.Automation.WildcardPattern]::Escape($Subject) + '*'
+        $cert = Get-ChildItem Cert:\CurrentUser\My -ErrorAction Stop |
+            Where-Object { $_.Subject -like $certPattern } |
+            Select-Object -First 1
+    }
+} catch {
+    $cert = $null
+    $certLookupError = $_.Exception.Message
 }
 
 $reason = $null
@@ -44,6 +55,8 @@ if (-not (Test-Path -LiteralPath $TargetPath -PathType Leaf)) {
     $reason = "目标文件不存在：$TargetPath"
 } elseif (-not $tool) {
     $reason = '未找到 Windows SDK signtool.exe'
+} elseif ($certLookupError) {
+    $reason = "无法枚举证书存储 Cert:\CurrentUser\My：$certLookupError"
 } elseif (-not $cert) {
     $reason = if ($normalizedThumbprint) { "未找到证书 thumbprint $Thumbprint" } else { "未找到证书 $Subject" }
 }

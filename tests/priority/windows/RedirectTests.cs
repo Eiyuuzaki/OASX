@@ -157,6 +157,25 @@ internal static class RedirectTests
     /// 重入 Stop 的硬拦截。
     /// seam 为 internal 字段且无 InternalsVisibleTo，沿 FollowerTests
     /// 先例以反射赋值；赋值一律 try/finally 置空防残留。</summary>
+    // LogPage 构造函数会立即发起 GET /config_list，与日志流共用同一
+    // loopback server。等待日志流请求时按路径消化页面构造请求（回空
+    // JSON [] 让其完成），避免 /config_list 被误判成日志流请求，也
+    // 防止残留连接污染后续用例。
+    private static async Task<LoopbackRequest> NextLogStreamRequestAsync(LoopbackServer server)
+    {
+        while (true)
+        {
+            var request = await server.NextAsync();
+            if (request.Line.StartsWith("GET /config_list ", StringComparison.Ordinal))
+            {
+                request.Json("[]");
+                request.Dispose();
+                continue;
+            }
+            return request;
+        }
+    }
+
     private static async Task LogStreamGenerationAssignedBeforeFirstEvent(LoopbackServer server)
     {
         Select(server);
@@ -200,7 +219,7 @@ internal static class RedirectTests
             Check(seamFired && seamGeneration == gen && seamField == gen,
                 "onStarted 在后台任务启动前就绪代次字段（确定性）");
 
-            using var request = await server.NextAsync();
+            using var request = await NextLogStreamRequestAsync(server);
             Check(request.Line.StartsWith("GET /logs/oas1/stream"), "日志流请求已发出");
             request.Json("event: lines\ndata: {\"lines\":[\"首批日志\"]}\n\n");
             var lines = await received.Task.WaitAsync(Limit);
@@ -237,7 +256,7 @@ internal static class RedirectTests
             Check(seamFired && seamField == 0 && seamGeneration == gen2 && gen2 != 0,
                 "旧写法在后台任务启动前字段仍为旧值（确定性）");
 
-            using var request = await server.NextAsync();
+            using var request = await NextLogStreamRequestAsync(server);
             Check(request.Line.StartsWith("GET /logs/oas1/stream"), "旧写法回归流请求已发出");
             logs.Stop();
         }
@@ -259,7 +278,7 @@ internal static class RedirectTests
 
             logs.Start("oas1");
             Check(logs.IsRunning, "onStarted 异常后可再次正常启动");
-            using var request = await server.NextAsync();
+            using var request = await NextLogStreamRequestAsync(server);
             Check(request.Line.StartsWith("GET /logs/oas1/stream"), "异常回滚后正常流请求已发出");
             logs.Stop();
             Check(!logs.IsRunning, "停止正常流后状态为未运行");
@@ -271,6 +290,8 @@ internal static class RedirectTests
         // 旧代次、重置后新代次可写。
         {
             var page = new LogPage();
+            try
+            {
             var idField = typeof(LogPage).GetField("_streamConnectionId", Private)!;
             var writeMethod = typeof(LogPage).GetMethod("WriteStreamConnectionId", Private)!;
             void WriteProduction(long id) => writeMethod.Invoke(page, [id]);
@@ -306,7 +327,7 @@ internal static class RedirectTests
             var gen1 = logs.Start("oas1", WriteProduction);
             Check(gen1 > 0 && ReadId() == gen1, "同实例首次启动经生产方法写入代次字段");
 
-            using (var request = await server.NextAsync())
+            using (var request = await NextLogStreamRequestAsync(server))
             {
                 Check(request.Line.StartsWith("GET /logs/oas1/stream"), "同实例首次启动日志流请求已发出");
                 request.Json("event: lines\ndata: {\"lines\":[\"首批日志\"]}\n\n");
@@ -343,7 +364,7 @@ internal static class RedirectTests
             Check(gen2 > gen1 && ReadId() == gen2,
                 "同实例重启写入更大的新代次");
 
-            using (var request = await server.NextAsync())
+            using (var request = await NextLogStreamRequestAsync(server))
             {
                 Check(request.Line.StartsWith("GET /logs/oas1/stream"), "同实例重启日志流请求已发出");
                 request.Json("event: lines\ndata: {\"lines\":[\"重启后日志\"]}\n\n");
@@ -353,6 +374,11 @@ internal static class RedirectTests
             Check(restartedLines.SequenceEqual(["重启后日志"]) && System.Threading.Volatile.Read(ref dropped) == 0,
                 "同实例重启后新代次日志未串扰或误丢");
             logs.Stop();
+            }
+            finally
+            {
+                UnloadPage(page);
+            }
         }
 
         // ⑤ onStarted 中重入 Stop 必须硬拦截；随后正常 Start 仍可用。
@@ -373,7 +399,7 @@ internal static class RedirectTests
 
             logs.Start("oas1");
             Check(logs.IsRunning, "重入硬拦截后可再次正常启动");
-            using var request = await server.NextAsync();
+            using var request = await NextLogStreamRequestAsync(server);
             Check(request.Line.StartsWith("GET /logs/oas1/stream"), "重入硬拦截后正常流请求已发出");
             logs.Stop();
         }
@@ -384,6 +410,8 @@ internal static class RedirectTests
         // （闸门排序）路径与 SSE 投递验证。
         {
             var page = new LogPage();
+            try
+            {
             var handlerField = typeof(LogPage).GetField("_linesHandler", Private)!;
             var detachMethod = typeof(LogPage).GetMethod("DetachLinesHandlerIfCurrent", Private)!;
             var streamValue = typeof(LogPage).GetField("_stream", Private)!.GetValue(page);
@@ -473,7 +501,7 @@ internal static class RedirectTests
                 Check(raceGen > 0, "迟到摘除用例流启动代次为正");
                 Check(ReadId() == raceGen, "迟到摘除用例代次字段已写入");
 
-                using (var request = await server.NextAsync())
+                using (var request = await NextLogStreamRequestAsync(server))
                 {
                     Check(request.Line.StartsWith("GET /logs/oas1/stream"), "迟到摘除用例日志流请求已发出");
                     request.Json("event: lines\ndata: {\"lines\":[\"迟到摘除日志\"]}\n\n");
@@ -488,6 +516,11 @@ internal static class RedirectTests
             finally
             {
                 stream.Stop();
+            }
+            }
+            finally
+            {
+                UnloadPage(page);
             }
         }
 
@@ -504,7 +537,7 @@ internal static class RedirectTests
             Check(logs.IsRunning, "违约用例流已启动");
             // 消费首启请求且保持套接字打开至 Stop：不回复则客户端
             // 等待响应头，不触发断线重连的第二条连接。
-            using var firstRequest = await server.NextAsync();
+            using var firstRequest = await NextLogStreamRequestAsync(server);
             Check(firstRequest.Line.StartsWith("GET /logs/oas1/stream"), "违约用例首启流请求已发出");
 
             var crossThreadThrew = false;
@@ -525,7 +558,7 @@ internal static class RedirectTests
             logs.Stop();
             await Task.Run(() => logs.Start("oas1"));
             Check(logs.IsRunning, "停止后可在其他线程重新 Start");
-            using (var request = await server.NextAsync())
+            using (var request = await NextLogStreamRequestAsync(server))
             {
                 Check(request.Line.StartsWith("GET /logs/oas1/stream"), "跨线程重启动流请求已发出");
                 request.Json("event: lines\ndata: {\"lines\":[\"重启动日志\"]}\n\n");
@@ -541,10 +574,14 @@ internal static class RedirectTests
         // DisposeAsync 等待窗口关闭后正常停止，不因归属抛错。
         await using (var logs = new OasLogStream())
         {
+            var disposeSeam = typeof(OasLogStream).GetField(
+                "DisposeWaitEnteredForTest",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+            Check(disposeSeam is not null, "未找到 OasLogStream DisposeWaitEnteredForTest 测试接缝");
             using var inCallback = new ManualResetEventSlim(false);
             using var releaseCallback = new ManualResetEventSlim(false);
             using var disposeWaitEntered = new ManualResetEventSlim(false);
-            logs.DisposeWaitEnteredForTest = disposeWaitEntered;
+            disposeSeam!.SetValue(logs, disposeWaitEntered);
             Task? disposeTask = null;
             var startTask = Task.Run(() => logs.Start("oas1", _ =>
             {
@@ -603,7 +640,7 @@ internal static class RedirectTests
                 }
                 try { await startTask.WaitAsync(Limit); }
                 catch { /* 同上：失败路径下观察 startTask 异常，避免未观察异常 */ }
-                logs.DisposeWaitEnteredForTest = null;
+                disposeSeam!.SetValue(logs, null);
             }
 
             // 排空本用例可能已建立的连接，避免污染后续用例的

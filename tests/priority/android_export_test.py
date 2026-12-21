@@ -36,7 +36,7 @@ def main():
                     str(test_dir / "ExportPathProbe.java")], check=True)
     result = subprocess.run([str(args.java_home / "bin" / f"java{exe}"), "-cp", cp, "ExportPathProbe"],
                             text=True, encoding="utf-8", capture_output=True,
-                            env=dict(os.environ, JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8"))
+                            env=dict(os.environ, JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8"))
     if result.returncode != 0:
         raise RuntimeError(f"ExportPathProbe failed:\n{result.stdout}\n{result.stderr}")
 

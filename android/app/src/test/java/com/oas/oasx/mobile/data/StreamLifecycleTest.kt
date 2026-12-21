@@ -95,6 +95,10 @@ class StreamLifecycleTest {
                     peer.getOutputStream().flush()
                 }
                 // 保持连接直到客户端取消后断开（read 返回 -1）。
+                // 不再复用读请求头的 5 秒 soTimeout：消费端逐条 delay(1)
+                // 在 Windows 定时器精度下可超过 5 秒，这里需要等客户端
+                // 真正取消关闭（最坏由用例 60 秒超时兜底）。
+                peer.soTimeout = 0
                 peer.getInputStream().read()
             }
         }

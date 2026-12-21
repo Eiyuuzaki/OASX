@@ -32,7 +32,7 @@ def main():
                     str(test_dir / "AuthCryptoProbe.java")], check=True)
     result = subprocess.run([str(args.java_home / "bin" / f"java{exe}"), "-cp", cp, "AuthCryptoProbe"],
                             text=True, encoding="utf-8", capture_output=True,
-                            env=dict(os.environ, JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8"), check=True)
+                            env=dict(os.environ, JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8"), check=True)
     print(result.stdout.strip())
 
     mobile = root / "android/app/src/main/java/com/oas/oasx/mobile"
@@ -64,7 +64,7 @@ def main():
     for token in ["Api.pairBackend", "Api.performRotation", "Api.revokeToken", "AuthStore.clearToken(base)",
                   "paired = false", "pairCode.length == 8", "AuthStore.saveToken"]:
         assert token in settings, token
-    assert '无需重复轮换' in settings
+    assert '轮换结果待核验' in settings and '撤销配对后重新配对' in settings
     assert '"oas.$token"' in socket or 'expectedProtocol = "oas.$token"' in socket
     assert 'subprotocol not confirmed' in socket
     assert 'Api.postJsonOrThrow<NotifyTestResp>("/notify/test")' in (mobile / 'ui/NotifyPage.kt').read_text(encoding='utf-8')

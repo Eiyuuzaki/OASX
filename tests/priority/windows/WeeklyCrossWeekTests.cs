@@ -163,9 +163,9 @@ internal static class WeeklyCrossWeekTests
             GlobalAccountContext.Instance.SetCurrent(accountB);
             Field(typeof(ActivityPage), "_weeklyScope")
                 .SetValue(scoped, $"{WeeklyKey}:cfg-a|rk-a");
-            var staleItems = (List<WeeklyItemVm>)Field(typeof(ActivityPage), "_weekly")
+            var scopedStaleItems = (List<WeeklyItemVm>)Field(typeof(ActivityPage), "_weekly")
                 .GetValue(scoped)!;
-            staleItems.Single(x => x.Id == 7).Done = true;
+            scopedStaleItems.Single(x => x.Id == 7).Done = true;
             var reloadedB = (List<WeeklyItemVm>)Field(typeof(ActivityPage), "_weekly")
                 .GetValue(scoped)!;
             Check(!reloadedB.Single(x => x.Id == 7).Done,
