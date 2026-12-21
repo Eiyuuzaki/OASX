@@ -261,8 +261,10 @@ jobs:
       # 删除（含私钥），不在 runner 上残留。Remove-Item 删证书不保证
       # 清私钥容器，故走 X509Store：先清私钥容器再删证书。
       # windows-latest 是一次性临时 VM、job 结束后销毁，清理为纵深
-      # 防御；清理失败使 build-windows 失败，release job（needs
-      # build-windows）不发布。
+      # 防御；清理失败阻断发布以强制处置：build-windows 失败使
+      # release job（needs build-windows）不发布。制品已上传至
+      # workflow artifacts，发布失败时人工核对制品与证书残留后
+      # 再决定是否重跑。
       - name: Remove signing certificate
         if: always() && steps.cert.outputs.signing_thumbprint != ''
         shell: pwsh
@@ -347,7 +349,7 @@ jobs:
             if ($null -ne $cert) { $cert.Dispose() }
             $store.Close()
           }
-          if ($cleanupFailed) { Write-Output "::error::签名证书清理未完成，阻断发布：请检查上方错误后重跑。"; exit 1 }
+          if ($cleanupFailed) { Write-Output "::error::签名证书清理未完成，阻断发布：请检查上方错误后重跑。制品已上传至 workflow artifacts，请人工核对制品与证书残留后再决定是否重跑。"; exit 1 }
           Write-Output "signing certificate cleanup completed; thumbprint=$env:SIGNING_THUMBPRINT"
 
   build-android:
