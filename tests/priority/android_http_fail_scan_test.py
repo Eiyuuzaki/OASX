@@ -12,12 +12,15 @@ HttpStatusException.code；任何绕过 fail() 手写抛 HTTP 状态的路径
 条件后是块时窗口覆盖配平后的整个块；否则覆盖受辖语句，包括跨行语句
 及 lambda 等括号内换行。窗口内检查 fail( 调用形式，避免注释或字符串假通过。
 
-扫描范围依据（2026-12-21 全树 grep 实测）：HTTP 状态判定点
+扫描范围依据（2026-12-21 grep 实测）：HTTP 状态判定点
 （isSuccessful 判定、HttpStatusException 构造、HTTP 状态子串判定）
-在 android 生产源码中仅存在于 Api.kt；ErrorsApi.kt 与 SettingsPage.kt
-仅以类型化 e.code 比较消费 HttpStatusException，不构造状态。
+在生产源码集（android/app/src/main）中仅存在于 Api.kt；
+ErrorsApi.kt 与 SettingsPage.kt 仅以类型化 e.code 比较消费
+HttpStatusException，不构造状态。android/app/src 下仅 main 与
+test 两个源集（ls 实测，无 flavor 生产源集），生产源码集即
+src/main，无遗漏源集。
 main() 末尾的 Kotlin/Java 源码兜底扫描锁定该口径：扫描根为
-android/app/src/main（生产源码集；src/test 测试源码合法构造
+android/app/src/main（src/test 测试源码合法构造
 HttpStatusException 造测试夹具，不在守门范围），Api.kt 之外任何
 .kt/.java 出现已知判定形态即失败，范围不再依赖人工清单。
 已知形态（正则，构造即命中，不要求 throw）：
@@ -27,7 +30,11 @@ HttpStatusException 造测试夹具，不在守门范围），Api.kt 之外任�
 e.code 为类型化消费，Char.code 与 HTTP 无关。
 兜底谓词为字符串级保守匹配（不剥离注释与字符串）：注释或字符串
 中出现已知形态同样失败，宁可误报由人工改写注释，不漏检判定点。
-扫描跳过浅层 build/.gradle 生成目录（源码包名段 build 不受影响）。
+扫描跳过相对扫描根（src/main）前两层路径段为 build/.gradle 的
+生成目录（src/main/build、src/main/java/build 一类）；更深层的
+源码包名段 build（如 java/com/oas/build）不跳过。跳过判定只看
+路径段位置，与 .gitignore 的忽略规则无关（check-ignore 探针验证
+的是忽略规则视角，不构成跳过判定的证据）。
 本脚本无后缀分派：扫描对象只有 .kt 文件，nested_block 默认 True
 即生产路径；.kts 不在本脚本扫描范围（.kts 分派由
 android_auth_fallback_test.py 负责）。变异验证的对象是默认嵌套
@@ -490,6 +497,135 @@ def _run_synthetic_tests():
         "词边界外的 isSuccessfulExtra 不得被兜底谓词误报",
     )
 
+    # 正则空白穷举：contains/startsWith 各空白形态须命中，
+    # 词形不足（HTT/小写 http）不得误报。
+    for _sample in (
+        'msg.contains("HTTP 401")',
+        'msg.contains( "HTTP 401")',
+        'msg.contains  ("HTTP 401")',
+        'msg.contains(\n    "HTTP 401")',
+        'msg.contains(\t"HTTP 401")',
+        'msg.startsWith("HTTP")',
+        'msg.startsWith( "HTTP")',
+        'msg.startsWith  ("HTTP")',
+        'msg.startsWith(\n    "HTTP")',
+        'msg.startsWith(\t"HTTP")',
+    ):
+        _check(
+            _foreign_status_sites(_sample) != [],
+            f"兜底谓词应命中空白变体: {_sample!r}",
+        )
+    _check(
+        _foreign_status_sites('msg.contains("HTT 401")') == [],
+        "词形不足的 HTT 不得被兜底谓词误报",
+    )
+    _check(
+        _foreign_status_sites('msg.contains("http 401")') == [],
+        "小写 http 不得被兜底谓词误报",
+    )
+
+    # 构造点唯一性定位断言：fail() 体内恰一处、体外零构造
+    # （声明除外）；注释/字符串内构造经剥离不计数；声明前缀
+    # （data/private）不影响声明识别；块体 fail 同样定位。
+    _api_ok = (
+        "class HttpStatusException(val code: Int, message: String)\n"
+        "private fun fail(code: Int): Nothing =\n"
+        "    throw HttpStatusException(code, \"m\")\n"
+    )
+    _construction_cases = [
+        ("表达式体 fail 唯一构造通过", _api_ok, True),
+        (
+            "块体 fail 唯一构造通过",
+            "class HttpStatusException(val code: Int, message: String)\n"
+            "private fun fail(code: Int): Nothing {\n"
+            "    throw HttpStatusException(code, \"m\")\n"
+            "}\n",
+            True,
+        ),
+        (
+            "fail 体外第二构造必须失败",
+            _api_ok + "fun other() = HttpStatusException(500, \"m\")\n",
+            False,
+        ),
+        (
+            "fail 体内两处构造必须失败",
+            "class HttpStatusException(val code: Int, message: String)\n"
+            "private fun fail(code: Int): Nothing {\n"
+            "    val e = HttpStatusException(code, \"m\")\n"
+            "    throw HttpStatusException(code, \"m\")\n"
+            "}\n",
+            False,
+        ),
+        (
+            "fail 体内无构造必须失败",
+            "class HttpStatusException(val code: Int, message: String)\n"
+            "private fun fail(code: Int): Nothing = throw RuntimeException(\"m\")\n",
+            False,
+        ),
+        (
+            "注释内构造不计数通过",
+            _api_ok + "// HttpStatusException(500, \"m\") 注释文本\n",
+            True,
+        ),
+        (
+            "字符串内构造不计数通过",
+            _api_ok + 'val s = "HttpStatusException(500)"\n',
+            True,
+        ),
+        (
+            "data class 声明识别通过",
+            "data class HttpStatusException(val code: Int, message: String)\n"
+            "private fun fail(code: Int): Nothing =\n"
+            "    throw HttpStatusException(code, \"m\")\n",
+            True,
+        ),
+        (
+            "private class 声明识别通过",
+            "private class HttpStatusException(val code: Int, message: String)\n"
+            "private fun fail(code: Int): Nothing =\n"
+            "    throw HttpStatusException(code, \"m\")\n",
+            True,
+        ),
+        (
+            "fail 定义缺失必须失败",
+            "class HttpStatusException(val code: Int, message: String)\n",
+            False,
+        ),
+    ]
+    for _name, _text, _should_pass in _construction_cases:
+        try:
+            _check_construction_unique(_text)
+        except AssertionError as _error:
+            if _should_pass:
+                raise AssertionError(f"构造定位用例「{_name}」未通过：{_error}") from _error
+        else:
+            if not _should_pass:
+                raise AssertionError(f"构造定位用例「{_name}」应抛出 AssertionError")
+
+    # _read_source 失败定位：不存在与非 UTF-8 均报路径。
+    import tempfile as _tempfile
+
+    try:
+        _read_source(pathlib.Path("definitely_missing_probe_28.kt"))
+    except AssertionError as _error:
+        _check(
+            "definitely_missing_probe_28.kt" in str(_error),
+            "_read_source 不存在文件应报路径",
+        )
+    else:
+        raise AssertionError("_read_source 不存在文件应抛出 AssertionError")
+    with _tempfile.NamedTemporaryFile("wb", suffix=".kt", delete=False) as _tmp:
+        _tmp.write(b"\xff\xfe invalid")
+        _tmp_path = pathlib.Path(_tmp.name)
+    try:
+        _read_source(_tmp_path)
+    except AssertionError as _error:
+        _check(str(_tmp_path) in str(_error), "_read_source 非 UTF-8 应报路径")
+    else:
+        raise AssertionError("_read_source 非 UTF-8 应抛出 AssertionError")
+    finally:
+        _tmp_path.unlink(missing_ok=True)
+
     print(f"合成自测通过：{len(cases)} 个用例")
 
 
@@ -515,12 +651,82 @@ def _foreign_status_sites(text):
     return [label for label, pattern in _FOREIGN_PATTERNS if pattern.search(text)]
 
 
+def _find_fail_body(stripped):
+    """定位 fail() 函数体在剥离文本中的 (start, end)，找不到返回 None。
+
+    表达式体（= ...）取受辖语句范围；块体（{ ... }）取配平块。
+    定位在剥离文本上进行，注释/字符串内的 fail 字样不干扰。
+    """
+    match = re.search(r"\bfun\s+fail\s*\(", stripped)
+    if match is None:
+        return None
+    # 参数右括号：从左括号起配平。
+    depth = 0
+    pos = match.end() - 1
+    while pos < len(stripped):
+        if stripped[pos] == "(":
+            depth += 1
+        elif stripped[pos] == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        pos += 1
+    if pos >= len(stripped):
+        return None
+    pos += 1
+    # 参数之后：深度 0 的首个 = 为表达式体，首个 { 为块体；
+    # 返回类型中的泛型括号不含 =/{，不干扰。
+    depth = 0
+    while pos < len(stripped):
+        char = stripped[pos]
+        if depth == 0 and char == "=":
+            return (pos + 1, _find_statement_end(stripped, pos + 1))
+        if depth == 0 and char == "{":
+            return (pos, _find_block_end(stripped, pos))
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        pos += 1
+    return None
+
+
+def _check_construction_unique(api_text):
+    """HttpStatusException 构造点唯一性：仅 fail() 体内一处。
+
+    在剥离文本上定位：fail() 体内构造须恰一处；体外构造（类声明
+    除外）须为零。类声明正则对 data/private 等前缀不敏感
+    （\\bclass 前缀词以空格分隔，前缀不影响匹配）；注释/字符串内的
+    HttpStatusException( 经剥离不计数。替代旧的「构造总数 − 声明数」
+    全局减法：减法在注释/字符串命中或声明写法变化时错位，定位
+    断言直接钉死唯一合法构造位置。
+    """
+    stripped = _strip_comments_and_strings(api_text)
+    body = _find_fail_body(stripped)
+    _check(body is not None, "fail() 定义缺失或函数体无法定位")
+    start, end = body
+    inside = len(re.findall(r"\bHttpStatusException\s*\(", stripped[start:end]))
+    _check(inside == 1, f"fail() 体内 HttpStatusException 构造应恰一处，实际 {inside} 处")
+    outside = (
+        stripped[:start] + stripped[end:]
+    )
+    declarations = len(re.findall(r"\bclass\s+HttpStatusException\s*\(", outside))
+    constructions = len(re.findall(r"\bHttpStatusException\s*\(", outside))
+    _check(
+        constructions - declarations == 0,
+        f"fail() 之外 HttpStatusException 构造应为零（声明除外），实际 {constructions - declarations} 处",
+    )
+
+
 def _read_source(path):
-    """读源文件；非 UTF-8 时报路径失败，不让扫描静默崩溃无定位。"""
+    """读源文件；非 UTF-8 或读失败（不存在/权限）时报路径失败，
+    不让扫描静默崩溃无定位。"""
     try:
         return path.read_text(encoding="utf-8")
     except UnicodeDecodeError as error:
         raise AssertionError(f"非 UTF-8 源文件无法扫描: {path}") from error
+    except OSError as error:
+        raise AssertionError(f"源文件无法读取: {path}（{error}）") from error
 
 
 def main():
@@ -542,15 +748,9 @@ def main():
         line_text = api[line_start:line_end].strip()
         _assert_site_calls_fail(api, match, f"非 2xx 判定点，第 {line_no} 行: {line_text}")
 
-    # 构造点唯一性与兜底谓词同口径（构造即命中）：类声明本身
-    # 形如 HttpStatusException(，计数时扣除声明，余下须仅 fail() 一处。
-    constructions = len(re.findall(r"\bHttpStatusException\s*\(", api))
-    declarations = len(re.findall(r"\bclass\s+HttpStatusException\s*\(", api))
-    _check(
-        constructions - declarations == 1,
-        f"HttpStatusException 构造点应仅 fail() 一处，实际 {constructions - declarations} 处",
-    )
-    _check("private fun fail(" in api, "fail() 定义缺失")
+    # 构造点唯一性：fail() 体内定位断言（剥离文本上计数，
+    # 注释/字符串内构造不误计），见 _check_construction_unique。
+    _check_construction_unique(api)
 
     # 手写 HTTP 状态子串判定（如 message.contains("HTTP 401")）不得存在；
     # fail() 的消息模板 "$method $path -> HTTP $code" 是唯一合法来源。
@@ -573,8 +773,10 @@ def main():
 
     # Kotlin/Java 源码兜底：生产源码集（android/app/src/main）内
     # Api.kt 之外不得出现 HTTP 状态判定形态（范围口径见模块头）。
-    # 跳过浅层 build/.gradle 生成目录；深层源码包名段 build
-    # （如 com/oas/build）不跳过。
+    # 跳过相对扫描根前两层路径段为 build/.gradle 的生成目录
+    # （src/main/build、src/main/java/build）；更深层源码包名段
+    # build（如 java/com/oas/build）不跳过。跳过判定只看路径段
+    # 位置，与 .gitignore 忽略规则无关。
     main_root = root / "android/app/src/main"
     api_path = (mobile / "net/Api.kt").resolve()
     foreign = []
