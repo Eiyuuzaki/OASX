@@ -1,7 +1,9 @@
 package com.oas.oasx.mobile.net
 
 import android.content.SharedPreferences
+import com.oas.oasx.mobile.data.AuthCrypto
 import com.oas.oasx.mobile.data.AuthStore
+import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.crypto.KeyGenerator
@@ -107,6 +109,12 @@ class BackendGateTest {
         assertFalse(Api.isAuthRecoveryPath("/auth/pairx", ""))
         assertFalse(Api.isAuthRecoveryPath("/auth/status", ""))
         assertFalse(Api.isAuthRecoveryPath("/tasks/list", ""))
+        // 显式头核验路径：只认后端路径下的 /auth/status。
+        assertTrue(Api.isCredentialVerificationPath("/auth/status", ""))
+        assertTrue(Api.isCredentialVerificationPath("/api/auth/status", "/api"))
+        assertFalse(Api.isCredentialVerificationPath("/auth/status", "/api"))
+        assertFalse(Api.isCredentialVerificationPath("/x/auth/status", ""))
+        assertFalse(Api.isCredentialVerificationPath("/tasks/list", ""))
     }
 
     /// 守卫行为（SF-2）：修复态下普通路径被拦截，pair/revoke 精确
@@ -130,9 +138,18 @@ class BackendGateTest {
     @Test
     fun credentialGateRunsLocalClearWhileRepairNeeded() {
         val base = "http://127.0.0.1:22288"
-        AuthStore.prefsOverride = FakeSharedPreferences()
+        val upper = "HTTP://127.0.0.1:22288"
+        val fake = FakeSharedPreferences()
+        AuthStore.prefsOverride = fake
         val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
         AuthStore.masterKeyOverride = { key }
+
+        // 预置其他拼写的旧键密文：清除后不得借它复活。
+        val upperLegacy = upper.trim().trimEnd('/')
+        val upperKey = "auth.token." + sha256(upperLegacy)
+        fake.edit()
+            .putString(upperKey, AuthCrypto.encrypt(key, "upper-tok", upperLegacy))
+            .commit()
 
         AuthStore.saveToken(base, "tok-1")
         AuthStore.markNeedsRepair(base)
@@ -143,14 +160,19 @@ class BackendGateTest {
 
         assertFalse(AuthStore.hasToken(base))
         assertFalse(AuthStore.needsRepair(base))
+        // 清除后当前凭据为 null，其他拼写旧键不复活且被清扫。
+        assertNull(AuthStore.tokenFor(base))
+        assertNull(AuthStore.tokenFor(upper))
+        assertFalse(fake.contains(upperKey))
     }
 
-    /// 拦截器接线（SF-2）：纯函数 repairGuardBlocks 已有用例，此处
-    /// 直调 authInterceptor 验证接线——参数顺序、显式 Authorization
-    /// 放行、pair 不带凭据、revoke 带凭据、伪装路径不豁免。接线
-    /// 写反（如 basePath/encodedPath 互换）纯函数用例测不出来。
+    /// 拦截器直调接线测试（非全链端到端）：纯函数
+    /// repairGuardBlocks 已有用例，此处直调 authInterceptor 验证
+    /// 接线——参数顺序、显式 Authorization 仅核验端点放行、pair
+    /// 不带凭据、revoke 带凭据、伪装路径不豁免。接线写反（如
+    /// basePath/encodedPath 互换）纯函数用例测不出来。
     @Test
-    fun authInterceptorWiresRepairGuardAndTokenAttachment() {
+    fun authInterceptorDirectWiringRepairGuardAndTokenAttachment() {
         val base = "http://127.0.0.1:22288"
         Api.repairFlagReader = { true }
         Api.tokenProvider = { "tok-1" }
@@ -186,11 +208,21 @@ class BackendGateTest {
 
         assertBlocked(request("/x/auth/revoke"))
 
+        // 显式头只在核验端点放行：修复态下 /auth/status 原样
+        // 通过，业务路径与伪装核验路径带显式头仍被守卫阻断。
+        val statusChain = FakeChain(request("/auth/status", explicitAuthorization = "Bearer explicit"))
+        Api.authInterceptor { Api.BackendConfig(base, true) }.intercept(statusChain)
+        assertEquals("Bearer explicit", statusChain.proceededRequest?.header("Authorization"))
+
+        assertBlocked(request("/tasks/list", explicitAuthorization = "Bearer explicit"))
+        assertBlocked(request("/x/auth/status", explicitAuthorization = "Bearer explicit"))
+
+        Api.repairFlagReader = { false }
+        // 非修复态显式头原样放行，不被当前凭据覆盖。
         val explicitChain = FakeChain(request("/tasks/list", explicitAuthorization = "Bearer explicit"))
         Api.authInterceptor { Api.BackendConfig(base, true) }.intercept(explicitChain)
         assertEquals("Bearer explicit", explicitChain.proceededRequest?.header("Authorization"))
 
-        Api.repairFlagReader = { false }
         val normalChain = FakeChain(request("/tasks/list"))
         Api.authInterceptor { Api.BackendConfig(base, true) }.intercept(normalChain)
         assertEquals("Bearer tok-1", normalChain.proceededRequest?.header("Authorization"))
@@ -202,7 +234,22 @@ class BackendGateTest {
         assertNull(apiPairChain.proceededRequest?.header("Authorization"))
 
         assertBlocked(request("/auth/pair", "POST"), Api.BackendConfig(apiBase, true))
+
+        // basePath 非空时核验端点同样按后端路径精确放行。
+        val apiStatusChain = FakeChain(request("/api/auth/status", explicitAuthorization = "Bearer explicit"))
+        Api.authInterceptor { Api.BackendConfig(apiBase, true) }.intercept(apiStatusChain)
+        assertEquals("Bearer explicit", apiStatusChain.proceededRequest?.header("Authorization"))
+
+        assertBlocked(
+            request("/auth/status", explicitAuthorization = "Bearer explicit"),
+            Api.BackendConfig(apiBase, true),
+        )
     }
+
+    private fun sha256(value: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     /// 直调拦截器的假链：记录 proceed 收到的请求，返回 200 空响应。
     private class FakeChain(

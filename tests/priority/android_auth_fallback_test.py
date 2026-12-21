@@ -86,18 +86,39 @@ def main():
 
     # 修复标志只置 true：写 false 入口已删除（markNeedsRepair），
     # 防「先写 false 再读」吞遗留终态的回归靠源级断言守门。
+    # 守门扫全 android 源码树，不止 store/api 两文件：任何新文件
+    # 重新引入 setNeedsRepair 调用都会被拦下。
     assert 'fun markNeedsRepair(baseUrl: String)' in store
-    assert 'fun setNeedsRepair' not in store
-    assert 'setNeedsRepair(' not in api
+    android_src = root / "android/app/src/main/java"
+    offenders = [
+        str(path.relative_to(root))
+        for path in sorted(android_src.rglob("*.kt"))
+        if 'setNeedsRepair(' in path.read_text(encoding="utf-8")
+        or 'fun setNeedsRepair' in path.read_text(encoding="utf-8")
+    ]
+    assert not offenders, f"setNeedsRepair 写 false 入口被重新引入: {offenders}"
     assert 'markRepairFlag' in api
     assert 'AuthStore.markNeedsRepair(base)' in api
-    # migrated 惰性补标记走 commit 同步落盘：apply 异步写盘时进程
-    # 被杀会丢标记，留下新键损坏+其他拼写旧键的复活窗口。
-    assert 'putBoolean(migratedMarker, true).commit()' in body
+    # migrated 惰性补标记走 commit 同步落盘且检查返回值：apply
+    # 异步写盘时进程被杀会丢标记，留下新键损坏+其他拼写旧键的
+    # 复活窗口；commit 失败须重试/降级，不静默当作已落盘。
+    assert 'private fun commitMarker(prefs: SharedPreferences, key: String): Boolean' in store
+    assert 'commitMarker(prefs, migratedMarker)' in body
+    assert 'commitMarker(prefs, migratedKey(RepairPrefix, canonical))' in store
     assert 'putBoolean(migratedMarker, true).apply()' not in body
+    assert 'putBoolean(migratedMarker, true).commit()' not in body
+    # 迁移写同样检查 commit 返回值并重试。
+    assert 'val committed = prefs.edit().putString(newKey, reEncrypted)' in body
+    assert 'val committed = prefs.edit().putBoolean(newKey, value)' in store
     # needsRepair 新键命中补标记：saveToken/markNeedsRepair/needsRepair
     # 三处写 RepairPrefix migrated 标记。
     assert store.count('putBoolean(migratedKey(RepairPrefix, canonical), true)') >= 3
+    # 显式 Authorization 只在核验端点放行修复守卫：通用放行会让
+    # 修复态下任意业务路径凭自带头绕过守卫。
+    assert 'fun isCredentialVerificationPath(encodedPath: String, basePath: String): Boolean' in api
+    assert 'encodedPath == "${basePath.trimEnd(\'/\')}/auth/status"' in api
+    assert 'if (guardBlocks && !explicitVerification)' in api
+    assert 'isCredentialVerificationPath(request.url.encodedPath, basePath)' in api
 
     print('PASS: undecryptable token removed/unpaired; legacy-key migration with old-key deletion; migrated marker permanently closes legacy fallback; repair guard exact-exempts pair/revoke with typed rejection')
 

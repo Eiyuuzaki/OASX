@@ -210,15 +210,21 @@ class AuthStoreMigrationTest {
         assertFalse(fake.contains(upperKey))
     }
 
-    // 验证已迁移标记阻止旧 repair 标记复活。
+    // 验证已迁移标记阻止旧 repair 标记复活。因果钉住：先断言
+    // migrated 标记确实在场（无标记时 needsRepair(upper) 会走旧
+    // 键迁移返回 true，见 oldRepairFlagMigratesAndDoesNotResurrect），
+    // 再删新键验旧键不复活，断言成立原因唯一归于标记。
     @Test
     fun repairMigratedMarkerBlocksLegacyRepairFlag() {
         val lower = "http://MyHost:1"
         val upper = "HTTP://MyHost:1"
         val upperKey = legacyKey("auth.repair.", upper)
+        val migratedMarker = "auth.migrated.repair." + sha256(AuthStore.canonicalBase(lower))
 
         AuthStore.markNeedsRepair(lower)
+        assertTrue(fake.contains(migratedMarker))
         fake.edit().remove(newKey("auth.repair.", lower)).commit()
+        assertTrue(fake.contains(migratedMarker))
         fake.edit().putBoolean(upperKey, true).commit()
 
         assertFalse(AuthStore.needsRepair(upper))
@@ -248,14 +254,23 @@ class AuthStoreMigrationTest {
         assertNull(AuthStore.tokenFor(baseUrl))
     }
 
-    // 惰性补标记用 commit 同步落盘：崩溃无待落盘标记可丢，
-    // 新键随后损坏也不能借其他拼写的旧键复活。
+    // 惰性补标记用 commit 同步落盘：崩溃（丢弃待落盘 apply）后
+    // 标记仍在，新键随后损坏也不能借其他拼写的旧键复活。Fake 的
+    // commit 快照模型能区分 apply/commit：若生产误改回 apply，
+    // simulateCrash 后标记断言会红。
     @Test
     fun migratedBackfillCommitSurvivesCrashAndBlocksOtherSpellingLegacy() {
         val lower = "http://myhost:1"
         val upper = "HTTP://MyHost:1"
         val migratedMarker = "auth.migrated.token." + sha256(AuthStore.canonicalBase(lower))
         val upperKey = legacyKey("auth.token.", upper)
+
+        // harness 自检：apply 待落盘内容在崩溃后被丢弃，
+        // 证明本 Fake 能区分 apply 与 commit。
+        fake.edit().putBoolean("probe.apply", true).apply()
+        fake.simulateCrash()
+        assertFalse(fake.contains("probe.apply"))
+
         fake.edit()
             .putString(upperKey, AuthCrypto.encrypt(key, "upper-token", legacyCanonical(upper)))
             .putString(
@@ -264,16 +279,47 @@ class AuthStoreMigrationTest {
             )
             .commit()
 
-        // 首次新版读取：同键槽位解密成功，补标记 commit 落盘后即在。
+        // 首次新版读取：同键槽位解密成功，补标记 commit 落盘。
         assertEquals("lower-token", AuthStore.tokenFor(lower))
         assertTrue(fake.contains(migratedMarker))
 
-        // 模拟崩溃后新键损坏：标记已落盘，旧键回退永久关闭。
+        // 模拟崩溃重启：内存视图回滚到落盘快照，标记靠 commit 存活。
+        fake.simulateCrash()
+        assertTrue(fake.contains(migratedMarker))
+
+        // 崩溃后新键损坏（落盘损坏）：标记已落盘，旧键回退永久关闭。
         fake.edit()
             .putString(newKey("auth.token.", lower), "not-valid-base64%%%")
             .commit()
 
         assertNull(AuthStore.tokenFor(upper))
+        assertFalse(fake.contains(upperKey))
+    }
+
+    // needsRepair 新键命中补标记同样靠 commit 落盘：崩溃后标记
+    // 仍在，删除新键也不能让其他拼写的旧 repair 键复活。
+    @Test
+    fun repairBackfillCommitSurvivesCrashAndBlocksOtherSpellingLegacy() {
+        val lower = "http://myhost:1"
+        val upper = "HTTP://MyHost:1"
+        val migratedMarker = "auth.migrated.repair." + sha256(AuthStore.canonicalBase(lower))
+        val upperKey = legacyKey("auth.repair.", upper)
+
+        // 只布置 repair 新键（无 migrated 标记），读触发补标记。
+        fake.edit().putBoolean(newKey("auth.repair.", lower), true).commit()
+        assertTrue(AuthStore.needsRepair(lower))
+        assertTrue(fake.contains(migratedMarker))
+
+        fake.simulateCrash()
+        assertTrue(fake.contains(migratedMarker))
+
+        // 新键被删、其他拼写旧键遗留：标记关闭回退并清扫旧键。
+        fake.edit()
+            .remove(newKey("auth.repair.", lower))
+            .putBoolean(upperKey, true)
+            .commit()
+
+        assertFalse(AuthStore.needsRepair(upper))
         assertFalse(fake.contains(upperKey))
     }
 
@@ -290,9 +336,21 @@ class AuthStoreMigrationTest {
         .digest(value.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
 
+    /// commit 快照模型：values 是内存视图（读走它），persisted
+    /// 是落盘快照。commit 成功两处同应用；apply 只应用内存视图
+    /// （待落盘）；simulateCrash 把内存视图回滚到落盘快照，模拟
+    /// 进程被杀时待落盘 apply 丢失——由此能区分生产写标记用
+    /// commit 还是 apply。failCommits 时 commit 返回 false 且两处
+    /// 都不应用（迁移失败保留旧键的既有语义）。
     private class FakeSharedPreferences : SharedPreferences {
         private val values = mutableMapOf<String, Any?>()
+        private val persisted = mutableMapOf<String, Any?>()
         var failCommits: Boolean = false
+
+        fun simulateCrash() {
+            values.clear()
+            values.putAll(persisted)
+        }
 
         override fun getAll(): Map<String, *> = values.toMap()
 
@@ -358,18 +416,24 @@ class AuthStoreMigrationTest {
             }
 
             override fun commit(): Boolean {
-                // 写失败时不应用任何更新；apply() 仍调用 commit()，同样模拟不落盘。
+                // 写失败时不应用任何更新（内存与落盘都不动）。
                 if (failCommits) return false
-                if (clearAll) values.clear()
-                removals.forEach(values::remove)
-                updates.forEach { (k, v) ->
-                    if (v == null) values.remove(k) else values[k] = v
-                }
+                applyTo(values)
+                applyTo(persisted)
                 return true
             }
 
             override fun apply() {
-                commit()
+                // 待落盘：只进内存视图，simulateCrash 后丢失。
+                applyTo(values)
+            }
+
+            private fun applyTo(target: MutableMap<String, Any?>) {
+                if (clearAll) target.clear()
+                removals.forEach(target::remove)
+                updates.forEach { (k, v) ->
+                    if (v == null) target.remove(k) else target[k] = v
+                }
             }
 
             private fun applyUpdate(key: String, value: Any?): SharedPreferences.Editor {
