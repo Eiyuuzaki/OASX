@@ -36,9 +36,11 @@ public static class OasStatsApi
     }
 
     /// <summary>GET /stats/{script}?date= → 某日运行统计。</summary>
-    public static async Task<StatsDay?> GetDayAsync(string script, string date)
+    public static async Task<StatsDay?> GetDayAsync(string script, string date,
+        CancellationToken cancellationToken = default)
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(15));
         return await OasApi.GetJsonAsync<StatsDay>(
             OasApi.Http,
             $"/stats/{Uri.EscapeDataString(script)}?date={Uri.EscapeDataString(date)}",
@@ -90,7 +92,7 @@ public static class OasStatsApi
         return new TaskStat(
             RunCount: a.RunCount + b.RunCount,
             TotalDurationSeconds: a.TotalDurationSeconds + b.TotalDurationSeconds,
-            Battle: MergeBattle(a.Battle, b.Battle, a.RunCount + b.RunCount),
+            Battle: MergeBattle(a.Battle, b.Battle),
             Runs: a.Runs.Concat(b.Runs)
                 .OrderBy(r => r.StartTime, StringComparer.Ordinal)
                 .ToList());
@@ -99,7 +101,7 @@ public static class OasStatsApi
     /// <summary>合并 battle：count 相加；avg = Σ(count×avg) / Σcount。
     /// Battle 是 JsonElement?（{count, avg_duration_seconds}），缺失/null
     /// 视为该次无战斗数据，另一边有值时直接沿用（avg 仍成立）。</summary>
-    private static JsonElement? MergeBattle(JsonElement? a, JsonElement? b, int totalRuns)
+    private static JsonElement? MergeBattle(JsonElement? a, JsonElement? b)
     {
         if (a is null && b is null) return null;
         if (a is null) return b;

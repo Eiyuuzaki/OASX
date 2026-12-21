@@ -28,9 +28,12 @@ public final class ExportPathProbe {
         check(!traversal.contains("/") && !traversal.contains(".."),
             "traversal sequence survived");
 
-        expectRejected(() -> TransferPageKt.safeExportFileName("..", null, "backup"), "dot-only name");
-        expectRejected(() -> TransferPageKt.safeExportFileName(" . ", null, "backup"), "blank name");
-        expectRejected(() -> TransferPageKt.safeExportFileName("ok", " .. ", "backup"), "dot-only task");
+        expectRejected(() -> TransferPageKt.safeExportFileName("..", null, "backup"),
+            "dot-only name", "配置名 不能用于导出文件名");
+        expectRejected(() -> TransferPageKt.safeExportFileName(" . ", null, "backup"),
+            "blank name", "配置名 不能用于导出文件名");
+        expectRejected(() -> TransferPageKt.safeExportFileName("ok", " .. ", "backup"),
+            "dot-only task", "任务名 不能用于导出文件名");
 
         Path root = Files.createTempDirectory("oasx-export");
         try {
@@ -42,7 +45,7 @@ public final class ExportPathProbe {
                 target.getName().equals("中文 配置.json"), "normal target left OASX directory");
             for (String invalid : new String[] {".", "..", "x:y.json", "x\u0001.json"}) {
                 expectIo(() -> TransferPageKt.exportTargetFile(exportDir.toFile(), invalid),
-                    "unsafe export name");
+                    "unsafe export name", "导出文件名无效");
             }
 
             Path sibling = root.resolve("outside.json");
@@ -51,17 +54,17 @@ public final class ExportPathProbe {
             check(Files.readString(exported.toPath()).equals("内容"), "export content mismatch");
             String traversalName = ".." + java.io.File.separator + "outside.json";
             expectIo(() -> TransferPageKt.exportTargetFile(exportDir.toFile(), traversalName),
-                "parent traversal");
+                "parent traversal", "导出文件名无效");
             check(Files.readString(sibling).equals("sentinel"), "outside sentinel was modified");
 
             expectIo(() -> TransferPageKt.exportTargetFile(exportDir.toFile(),
-                "nested" + java.io.File.separator + "outside.json"), "nested path");
+                "nested" + java.io.File.separator + "outside.json"), "nested path", "导出文件名无效");
             String absoluteName = java.io.File.separator + "outside.json";
             expectIo(() -> TransferPageKt.exportTargetFile(exportDir.toFile(), absoluteName),
-                "absolute path");
+                "absolute path", "导出文件名无效");
             Files.createDirectories(exportDir.resolve("directory"));
             expectIo(() -> TransferPageKt.exportTargetFile(exportDir.toFile(), "directory"),
-                "directory target");
+                "directory target", "导出目标是目录");
         } finally {
             try (Stream<Path> paths = Files.walk(root)) {
                 paths.sorted(Comparator.reverseOrder()).forEach(path -> {
@@ -76,21 +79,28 @@ public final class ExportPathProbe {
         System.out.println("PASS: export names preserve Unicode and reject traversal outside OASX");
     }
 
-    private static void expectRejected(ThrowingRunnable action, String label) {
+    private static void expectRejected(ThrowingRunnable action, String label, String messagePart) {
         try {
             action.run();
             throw new AssertionError(label + " unexpectedly succeeded");
-        } catch (RuntimeException expected) {
-            // Expected explicit filename rejection.
+        } catch (RuntimeException e) {
+            if (!(e instanceof IllegalArgumentException) ||
+                e.getMessage() == null || !e.getMessage().contains(messagePart)) {
+                throw new AssertionError(label + " failed for an unexpected reason: " +
+                    e.getClass().getName() + ": " + e.getMessage(), e);
+            }
         }
     }
 
-    private static void expectIo(IoAction action, String label) {
+    private static void expectIo(IoAction action, String label, String messagePart) {
         try {
             action.run();
             throw new AssertionError(label + " unexpectedly succeeded");
-        } catch (IOException expected) {
-            // Expected explicit path-boundary rejection.
+        } catch (IOException e) {
+            if (e.getMessage() == null || !e.getMessage().contains(messagePart)) {
+                throw new AssertionError(label + " failed for an unexpected reason: " +
+                    e.getClass().getName() + ": " + e.getMessage(), e);
+            }
         }
     }
 

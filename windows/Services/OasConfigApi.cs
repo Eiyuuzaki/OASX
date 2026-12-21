@@ -40,7 +40,7 @@ public static class OasConfigApi
     public static async Task<bool> RenameAsync(string oldName, string newName)
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var res = await OasApi.Http.PutAsync(
+        using var res = await OasApi.Http.PutAsync(
             $"/config?old_name={Uri.EscapeDataString(oldName)}&new_name={Uri.EscapeDataString(newName)}",
             null, cts.Token);
         if (res.StatusCode == System.Net.HttpStatusCode.BadRequest) return false;
@@ -52,7 +52,7 @@ public static class OasConfigApi
     public static async Task<bool> DeleteAsync(string name)
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var res = await OasApi.Http.DeleteAsync(
+        using var res = await OasApi.Http.DeleteAsync(
             $"/config?name={Uri.EscapeDataString(name)}", cts.Token);
         if (res.StatusCode == System.Net.HttpStatusCode.BadRequest) return false;
         res.EnsureSuccessStatusCode();

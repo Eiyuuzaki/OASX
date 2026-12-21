@@ -10,13 +10,17 @@ def main():
 
     for token in [
         'val schedScope = androidx.compose.runtime.rememberCoroutineScope()',
-        'val schedKnown = wsState.isNotBlank() && wsState != "连接中…"',
+        'val schedKnown = schedLinkState(wsState) == SchedLinkState.Known',
+        'internal enum class SchedLinkState { Unknown, Connecting, Disconnected, Failed, Known }',
+        'wsState.startsWith("连接失败") -> SchedLinkState.Failed',
+        'else if (snap.schedule == null)',
     ]:
         assert token in home, token
     for token in [
         'if (schedBusy || !schedKnown) return',
         'schedScope.launch {',
-        'kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO)',
+        'kotlinx.coroutines.NonCancellable +',
+        'kotlinx.coroutines.NonCancellable +\n                        kotlinx.coroutines.Dispatchers.IO',
         'kotlinx.coroutines.withTimeoutOrNull(10_000)',
         'while (wsState == schedBusyFrom)',
         'catch (e: kotlinx.coroutines.CancellationException) {\n                throw e',
@@ -24,7 +28,7 @@ def main():
         'finally {\n                schedBusy = false',
     ]:
         assert token in body, token
-    for forbidden in ['CoroutineScope(kotlinx.coroutines.Dispatchers.IO)', 'catch (_: Exception) { }', 'delay(1500)']:
+    for forbidden in ['CoroutineScope(kotlinx.coroutines.Dispatchers.IO)', 'withContext(kotlinx.coroutines.Dispatchers.IO)', 'catch (_: Exception) { }', 'delay(1500)']:
         assert forbidden not in body, forbidden
     assert 'enabled = !schedBusy && schedKnown && account != null' in home
     print('PASS: scheduler toggle is page-scoped, reports failures, blocks unknown state, waits for WS confirmation')

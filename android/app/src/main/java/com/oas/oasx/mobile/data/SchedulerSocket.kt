@@ -4,11 +4,14 @@ import com.oas.oasx.mobile.net.Api
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
-import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import okhttp3.Request
 import okhttp3.Response
@@ -53,12 +56,31 @@ class SchedulerSocket {
     private val json = Json { ignoreUnknownKeys = true }
 
     /// 连接并持续吐状态快照；收集方取消（页面离开）即断开。
-    fun connect(script: String, baseUrl: String): Flow<Snapshot> = channelFlow {
+    /// state 与 schedule 分开到达，生产者内合并为累计快照再发送：
+    /// CONFLATED 缓冲丢弃中间快照时字段不丢（慢消费不会错过状态
+    /// 变化），trySend 不因缓冲满失败。断线即清合并状态并发断开
+    /// 标记（全 null 快照），UI 不显示过期状态。
+    fun connect(script: String, baseUrl: String): Flow<Snapshot> = channelFlow<Snapshot> {
+        // 合并状态由 OkHttp 回调线程写、流协程在断线时清，用
+        // AtomicReference 保证跨线程可见性。
+        val latestState = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val latestSchedule = java.util.concurrent.atomic.AtomicReference<ScheduleData?>(null)
         val wsUrl = baseUrl.trimEnd('/')
             .replaceFirst("http://", "ws://")
-            .replaceFirst("https://", "wss://") + "/ws/" + java.net.URLEncoder.encode(script, "UTF-8")
+            .replaceFirst("https://", "wss://") + "/ws/" + Api.pathSegment(script)
         var backoff = 500L
+        // 连接代次：旧连接迟到消息不得回写新连接的合并快照。
+        // 回调线程读、流协程写，用 AtomicInteger 保证可见性。
+        val connectionGeneration = java.util.concurrent.atomic.AtomicInteger(0)
         while (isActive) {
+            // 凭据身份不一致终态：不带死凭据拨号，发断开标记后
+            // 延时重试，重新配对后下一轮自动恢复。
+            if (Api.repairFlagReader(baseUrl)) {
+                trySend(Snapshot(null, null))
+                delay(10_000)
+                continue
+            }
+            val generation = connectionGeneration.incrementAndGet()
             val disconnected = CompletableDeferred<Boolean>()
             var expectedProtocol: String? = null
             val request = Request.Builder().url(wsUrl).apply {
@@ -82,6 +104,7 @@ class SchedulerSocket {
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (generation != connectionGeneration.get()) return
                     if (!confirmed) return
                     // OkHttp 回调前已聚合完整消息；这里只限制解析和排队，接收帧内存仍需服务端或传输层限额。
                     if (exceedsMessageLimit(text)) {
@@ -89,14 +112,25 @@ class SchedulerSocket {
                         return
                     }
                     try {
-                        var state: String? = null
-                        var schedule: ScheduleData? = null
                         val obj: JsonObject = json.parseToJsonElement(text).jsonObject
-                        obj["state"]?.let { state = it.toString().trim('"') }
-                        obj["schedule"]?.let {
-                            schedule = json.decodeFromJsonElement(ScheduleData.serializer(), it)
+                        var recognized = false
+                        // JsonPrimitive.content 对 JsonNull 返回 "null" 字面量，
+                        // 必须以 isString 区分真字符串与 null/数字。
+                        (obj["state"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let {
+                            latestState.set(it)
+                            recognized = true
                         }
-                        trySend(Snapshot(state, schedule))
+                        // schedule 解码单独隔离：解码失败只丢本次 schedule
+                        // 更新，已更新的 state 仍须 emit，不能整条丢弃。
+                        obj["schedule"]?.takeIf { it !is JsonNull }?.let {
+                            try {
+                                latestSchedule.set(json.decodeFromJsonElement(ScheduleData.serializer(), it))
+                                recognized = true
+                            } catch (_: Exception) {
+                                // 保留上一次有效 schedule
+                            }
+                        }
+                        if (recognized) trySend(Snapshot(latestState.get(), latestSchedule.get()))
                     } catch (e: Exception) {
                         // 单条消息解析失败不中断连接
                     }
@@ -126,8 +160,16 @@ class SchedulerSocket {
             } finally {
                 socket.cancel()
             }
+            // 已断线：先推进代次使旧连接迟到回调立即失效（否则清
+            // 状态后、下一轮 ++ 前旧回调仍能写回过期快照），再清
+            // 合并状态并发断开标记，UI 立即撤下过期高亮，重连后的
+            // 首条消息从干净状态重新累积。
+            connectionGeneration.incrementAndGet()
+            latestState.set(null)
+            latestSchedule.set(null)
+            trySend(Snapshot(null, null))
             delay(backoff)
             backoff = (backoff * 2).coerceAtMost(10_000L)
         }
-    }.conflate()
+    }.buffer(Channel.CONFLATED)
 }

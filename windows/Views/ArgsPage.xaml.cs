@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Threading;
 using System.IO;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -18,6 +19,8 @@ public partial class ArgsPage : Page
     private string _script = "";
     private string _task = "";
     private readonly Dictionary<Control, (string Group, string Name, string Type)> _saveMap = [];
+    private readonly Dictionary<string, SemaphoreSlim> _argSaveGates = [];
+    private readonly object _argSaveGateLock = new();
 
     /// <summary>用户点"返回任务列表"时触发（宿主切回概览）。</summary>
     public event Action? BackRequested;
@@ -59,19 +62,28 @@ public partial class ArgsPage : Page
         var stack = new StackPanel();
         foreach (var arg in args)
         {
-            var name = arg.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+            if (arg.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var name = GetStringOrEmpty(arg, "name");
             // ⚠️ i18n 键是 API 的 name（serial='serial'），不是 title（"Serial"）：
             // Tr(name) → 模拟器 Serial；title 仅作回退
+            var titleValue = GetStringOrEmpty(arg, "title");
             var title = OasI18n.Tr(name) != name ? OasI18n.Tr(name)
-                : (arg.TryGetProperty("title", out var t) && !string.IsNullOrEmpty(t.GetString())
-                    ? OasI18n.Tr(t.GetString()!) : name);
-            var type = arg.TryGetProperty("type", out var ty) ? ty.GetString() ?? "string" : "string";
+            : (!string.IsNullOrEmpty(titleValue) ? OasI18n.Tr(titleValue) : name);
+            var type = GetStringOrEmpty(arg, "type");
+            if (type.Length == 0) type = "string";
             var value = arg.TryGetProperty("value", out var v) ? JsonToString(v) : "";
-            var desc = arg.TryGetProperty("description", out var de) ? de.GetString() ?? "" : "";
+            var desc = GetStringOrEmpty(arg, "description");
             desc = OasI18n.Tr(desc);
             var enumOptions = arg.TryGetProperty("enumEnum", out var ee) && ee.ValueKind == JsonValueKind.Array
-                ? ee.EnumerateArray().Select(x => x.GetString() ?? "").ToList()
-                : null;
+            ? ee.EnumerateArray()
+            .Where(x => x.ValueKind == JsonValueKind.String)
+            .Select(x => x.GetString() ?? "")
+            .ToList()
+            : null;
 
             stack.Children.Add(BuildArgRow(group, name, title, type, value, desc, enumOptions));
         }
@@ -95,7 +107,7 @@ public partial class ArgsPage : Page
                         FontSize = 14,
                         FontWeight = FontWeights.SemiBold,
                         FontFamily = (FontFamily)Application.Current
-                            .FindResource("AppFontFamily"),
+                        .FindResource("AppFontFamily"),
                         Foreground = FindBrush("OasTextPrimaryBrush"),
                         Margin = new Thickness(0, 0, 0, 14),
                     },
@@ -256,29 +268,46 @@ public partial class ArgsPage : Page
     private async Task SaveArgAsync(string group, string name, string type, string value)
     {
         if (type == "date_time" && !DateTime.TryParseExact(value, "yyyy-MM-dd HH:mm:ss",
-                CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
+            CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
         {
             StatusText.Text = $"{name} 格式应为 yyyy-MM-dd HH:mm:ss，未保存";
             return;
         }
-        var ok = await OasArgsApi.PutArgValueAsync(_script, _task, group, name, type, value);
-        if (!ok)
-        {
-            StatusText.Text = $"{name} 保存失败";
-            return;
-        }
 
-        // ⚠️ 调度器运行中：脚本子进程持有内存配置，任务结束/延迟时会
-        // auto save 整体写回，覆盖外部写入。已写入文件仍会被冲掉。
-        var state = await OasApi.GetScriptStateAsync(_script);
-        if (OasApi.IsScriptRunning(state?.State))
+        try
         {
-            StatusText.Text =
-                $"{name} 已写入，但调度器运行中——任务存档时会覆盖本次修改，建议停止脚本后再调整";
+            var gate = ArgSaveGate(group, name);
+            await gate.WaitAsync();
+            try
+            {
+                var ok = await OasArgsApi.PutArgValueAsync(_script, _task, group, name, type, value);
+                if (!ok)
+                {
+                    StatusText.Text = $"{name} 保存失败";
+                    return;
+                }
+
+                // ⚠️ 调度器运行中：脚本子进程持有内存配置，任务结束/延迟时会
+                // auto save 整体写回，覆盖外部写入。已写入文件仍会被冲掉。
+                var state = await OasApi.GetScriptStateAsync(_script);
+                if (OasApi.IsScriptRunning(state?.State))
+                {
+                    StatusText.Text =
+                        $"{name} 已写入，但调度器运行中——任务存档时会覆盖本次修改，建议停止脚本后再调整";
+                }
+                else
+                {
+                    StatusText.Text = $"{name} 已保存 ✓";
+                }
+            }
+            finally
+            {
+                gate.Release();
+            }
         }
-        else
+        catch (Exception ex)
         {
-            StatusText.Text = $"{name} 已保存 ✓";
+            StatusText.Text = $"{name} 保存失败：{ex.Message}";
         }
     }
 
@@ -295,4 +324,23 @@ public partial class ArgsPage : Page
 
     private void BackToOverview_Click(object sender, RoutedEventArgs e) =>
         BackRequested?.Invoke();
+    private SemaphoreSlim ArgSaveGate(string group, string name)
+    {
+        lock (_argSaveGateLock)
+        {
+            var key = $"{group}\0{name}";
+            if (!_argSaveGates.TryGetValue(key, out var gate))
+            {
+                gate = new SemaphoreSlim(1, 1);
+                _argSaveGates[key] = gate;
+            }
+            return gate;
+        }
+    }
+
+    private static string GetStringOrEmpty(JsonElement obj, string prop) =>
+        obj.TryGetProperty(prop, out var value) && value.ValueKind == JsonValueKind.String
+        ? value.GetString() ?? ""
+        : "";
+
 }

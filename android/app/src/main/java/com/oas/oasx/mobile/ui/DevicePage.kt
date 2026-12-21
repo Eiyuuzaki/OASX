@@ -17,6 +17,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -25,6 +26,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.oas.oasx.mobile.data.AccountContext
 import com.oas.oasx.mobile.net.Api
+import kotlinx.coroutines.launch
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -74,14 +76,18 @@ fun DevicePage(onBack: () -> Unit) {
     var adbDevices by remember { mutableStateOf<List<String>>(emptyList()) }
     var status by remember { mutableStateOf("") }
     var reload by remember { mutableStateOf(0) }
+    val scope = rememberCoroutineScope()
+    var switching by remember { mutableStateOf(false) }
 
     LaunchedEffect(config, reload) {
         val cfg = config ?: return@LaunchedEffect
         status = ""
         try {
             current = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                Api.getJsonOrThrow<DeviceCurrent>("/device/current?config_name=$cfg")
+                Api.getJsonOrThrow<DeviceCurrent>("/device/current?config_name=${Api.queryValue(cfg)}")
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             status = "读取当前设备失败：${e.message?.take(80)}"
         }
@@ -91,6 +97,8 @@ fun DevicePage(onBack: () -> Unit) {
             }
             instances = ins.instances
             adbDevices = ins.adbDevices
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             if (status.isEmpty()) status = "读取实例列表失败：${e.message?.take(80)}"
         }
@@ -145,23 +153,35 @@ fun DevicePage(onBack: () -> Unit) {
         instances.forEach { ins ->
             val isCurrent = cur?.serial == ins.serial
             Card(
-                Modifier.fillMaxWidth().clickable {
+                Modifier.fillMaxWidth().clickable(enabled = !switching) {
+                    if (switching) return@clickable
                     val cfg = config ?: return@clickable
+                    // busy 在 launch 前置位：enabled 检查与置位之间无双击窗口。
+                    switching = true
                     status = "切换中…"
-                    Thread {
+                    scope.launch {
                         try {
-                            val body = "{\"config_name\":\"$cfg\",\"serial\":\"${ins.serial}\"}"
-                            Api.putJsonOrThrow<DeviceCurrent>("/device/current", body)
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                status = "已切换到 ${ins.serial}（下次启动脚本生效）"
-                                reload++
+                            val body = Api.json.encodeToString(
+                                SwitchBody.serializer(),
+                                SwitchBody(cfg, ins.serial),
+                            )
+                            // 写请求已发出后页面离开也不中断（NonCancellable）。
+                            kotlinx.coroutines.withContext(
+                                kotlinx.coroutines.NonCancellable +
+                                    kotlinx.coroutines.Dispatchers.IO
+                            ) {
+                                Api.putJsonOrThrow<DeviceCurrent>("/device/current", body)
                             }
+                            status = "已切换到 ${ins.serial}（下次启动脚本生效）"
+                            reload++
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } catch (e: Exception) {
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                status = "切换失败：${e.message?.take(80)}"
-                            }
+                            status = "切换失败：${e.message?.take(80)}"
+                        } finally {
+                            switching = false
                         }
-                    }.start()
+                    }
                 },
             ) {
                 Column(Modifier.padding(14.dp)) {

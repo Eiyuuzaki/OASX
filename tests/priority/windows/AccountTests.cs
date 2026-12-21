@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http;
+using System.Windows;
 using System.Windows.Controls;
 using OASX.Services;
 using OASX.Views;
@@ -38,7 +39,7 @@ internal static class AccountTests
         ctx.AccountsLoaded += () => notifications++;
         ctx.CurrentChanged += changes.Add;
         var first = ctx.LoadAccountsAsync();
-        // 聚合探测（503 回退）→ config_list → roles：等 roles 在途（第 3 个请求）
+        // 聚合探测（501 回退）→ config_list → roles：等 roles 在途（第 3 个请求 = 聚合+config_list+roles）
         await Until(() => old.Requests >= 3, "旧角色请求在途");
         ctx.ResetForAuthChange();
         Check(!ctx.IsLoading && !ctx.HasLoaded && ctx.Accounts.Count == 0 && ctx.Current is null &&
@@ -90,22 +91,26 @@ internal static class AccountTests
         {
             ctx.ResetForAuthChange();
             var backend = new FakeBackend((_, _) => Task.FromResult(new HttpResponseMessage(status)));
+            backend.AggregatedOverride = _ => Task.FromResult(new HttpResponseMessage(status));
             Inject(backend);
             var page = new DashboardPage();
-            await CallAsync(page, "RefreshAllAsync");
-            // 语义：聚合账号请求 401 立即终止（不回退、不重试）。
-            // 残留页面定时器可能给 backend 计数加噪音，断言"无 roles 请求"。
-            var accountPaths = backend.Paths.Where(p => p.Contains("/resource")).ToList();
-            Check(accountPaths.Count == 1 && accountPaths[0].Contains("/resource/accounts") &&
-                accountPaths.All(p => !p.Contains("/roles")) &&
-                ctx.Error?.Contains(label) == true && ctx.HasLoaded && !ctx.IsLoading,
-                $"{status} 立即结束（聚合端点 401 即停），不重试");
-            await CallAsync(page, "RefreshEnvironmentAsync");
-            Check(Control<TextBlock>(page, "OasServiceText").Text == label &&
-                Control<TextBlock>(page, "AccountDetailText").Text.Contains(label) &&
-                Control<TextBlock>(page, "ReminderText").Text.Contains(label) &&
-                !Control<Button>(page, "StartBtn").IsEnabled && !Control<Button>(page, "StopBtn").IsEnabled &&
-                backend.Writes == 0, $"首页和刷新显示{label}，禁用启停");
+            try
+            {
+                await CallAsync(page, "RefreshAllAsync");
+                Check(backend.Paths.SequenceEqual(["/resource/accounts"]) &&
+                    ctx.Error?.Contains(label) == true && ctx.HasLoaded && !ctx.IsLoading,
+                    $"{status} 聚合请求鉴权失败立即结束、不回退");
+                await CallAsync(page, "RefreshEnvironmentAsync");
+                Check(Control<TextBlock>(page, "OasServiceText").Text == label &&
+                    Control<TextBlock>(page, "AccountDetailText").Text.Contains(label) &&
+                    Control<TextBlock>(page, "ReminderText").Text.Contains(label) &&
+                    !Control<Button>(page, "StartBtn").IsEnabled && !Control<Button>(page, "StopBtn").IsEnabled &&
+                    backend.Writes == 0, $"首页和刷新显示{label}，禁用启停");
+            }
+            finally
+            {
+                UnloadPage(page);
+            }
         }
         ctx.ResetForAuthChange();
         var store = typeof(OasApi).Assembly.GetType("OASX.Services.OasAuthStore")!;
@@ -116,14 +121,22 @@ internal static class AccountTests
             store.GetMethod("SavePair", StaticPrivate)!.Invoke(null, [uri, Guid.NewGuid().ToString("N"), clientId]);
             var backend = new FakeBackend((r, _) => Task.FromResult(r.RequestUri!.AbsolutePath == "/config_list"
                 ? FakeBackend.Json(new[] { A.Config }) : new HttpResponseMessage(HttpStatusCode.Unauthorized)));
+            backend.AggregatedOverride = _ =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
             Inject(backend);
             var page = new DashboardPage();
-            await CallAsync(page, "RefreshAllAsync");
-            // 聚合模式下第一个请求就是 /resource/accounts（401 即停，
-            // 不回退到 roles——AuthFailures 分支已覆盖该语义）。这里只断言
-            // 有 token 的 401 提示"凭据失效→重新配对"。
-            Check(Control<TextBlock>(page, "OasServiceText").Text == "凭据失效" &&
-                ctx.Error?.Contains("重新配对") == true, "角色接口 401 且已有凭据时提示重新配对");
+            try
+            {
+                await CallAsync(page, "RefreshAllAsync");
+                Check(Control<TextBlock>(page, "OasServiceText").Text == "凭据失效" &&
+                    ctx.Error?.Contains("重新配对") == true &&
+                    backend.Paths.SequenceEqual(["/resource/accounts"]),
+                    "聚合请求 401 且已有凭据时提示重新配对，不回退 roles");
+            }
+            finally
+            {
+                UnloadPage(page);
+            }
         }
         finally
         {
@@ -159,10 +172,13 @@ internal static class AccountTests
         Check(concurrent.All(t => ReferenceEquals(t, first)), "并发调用共享单轮任务");
         release.SetResult();
         await first;
-        Check(ReferenceEquals(reentered, first) && notifications == 1 && backend.Requests == 3,
+        // 每轮由聚合 501、config_list、roles 三个请求组成。
+        Check(ReferenceEquals(reentered, first) && notifications == 1 &&
+            backend.CountPath("/resource/accounts") == 1 && backend.Requests == 3,
             "完成事件重入不启动下一轮加载");
         await ctx.LoadAccountsAsync();
-        Check(notifications == 2 && backend.Requests == 6, "显式刷新仍发起新一轮加载");
+        Check(notifications == 2 && backend.CountPath("/resource/accounts") == 2 &&
+            backend.Requests == 6, "显式刷新仍发起新一轮加载");
     }
 
     private static async Task EmptyAndFailure()
@@ -182,14 +198,21 @@ internal static class AccountTests
             };
             var first = ctx.LoadAccountsAsync();
             await first;
+            // 4 = 聚合 501×1 + config_list 重试×3（LoadConfigsWithRetry 三次有界重试）。
             Check(ctx.HasLoaded && !ctx.IsLoading && ctx.Accounts.Count == 0 &&
-                notifications == 1 && ReferenceEquals(first, reentered) && backend.Requests == 4,
+                notifications == 1 && ReferenceEquals(first, reentered) &&
+                backend.CountPath("/resource/accounts") == 1 &&
+                backend.CountPath("/config_list") == 3 && backend.Requests == 4,
                 $"{(failure ? "失败" : "空成功")}聚合探测 1 次 + 既有三次有界重试");
             Check((ctx.Error is not null) == failure, "空成功与网络失败状态可区分");
             await Task.Delay(60);
-            Check(notifications == 1 && backend.Requests == 4, "空账号不会由完成事件形成循环");
+            Check(notifications == 1 && backend.CountPath("/resource/accounts") == 1 &&
+                backend.CountPath("/config_list") == 3 && backend.Requests == 4,
+                "空账号不会由完成事件形成循环");
             await ctx.LoadAccountsAsync();
-            Check(notifications == 2 && backend.Requests == 8, "手动重试只增加一轮");
+            Check(notifications == 2 && backend.CountPath("/resource/accounts") == 2 &&
+                backend.CountPath("/config_list") == 6 && backend.Requests == 8,
+                "手动重试只增加一轮");
         }
     }
 
@@ -228,24 +251,30 @@ internal static class AccountTests
                     ? FakeBackend.Json(new OasResourceApi.RolesResponse("empty", []))
                     : FakeBackend.Error()));
         Inject(backend);
-        var pages = new object[] { new DashboardPage(), new ActivityPage(), new HuijuanPage() };
+        var pages = new FrameworkElement[] { new DashboardPage(), new ActivityPage(), new HuijuanPage() };
         var names = new[] { "OnAccountsReady", "OnAccountsLoaded", "OnAccountsLoaded" };
         var callbacks = pages.Select((page, i) => (Action)Delegate.CreateDelegate(typeof(Action), page,
             page.GetType().GetMethod(names[i], Private)!)).ToArray();
+        var notifications = 0;
+        Action countNotifications = () => notifications++;
         foreach (var callback in callbacks) ctx.AccountsLoaded += callback;
+        ctx.AccountsLoaded += countNotifications;
         try
         {
             await ctx.LoadAccountsAsync();
             await Until(() => backend.Paths.Contains("/config_list") &&
                 backend.Paths.Any(p => p.EndsWith("/roles")), "实际页面完成回调");
             await Task.Delay(80);
-            Check(backend.Paths.Count(p => p == "/config_list") == 2 && ctx.HasLoaded,
+            // 一轮加载 = 1 次聚合探测 + 1 次完成通知；页面回调重入不产生第二轮。
+            Check(notifications == 1 && backend.CountPath("/resource/accounts") == 1 && ctx.HasLoaded,
                 "Dashboard、Activity、Huijuan 真实回调重入未产生第二轮账号加载");
             Check(backend.Writes == 0, "其他页面回调未触发采集写操作");
         }
         finally
         {
             foreach (var callback in callbacks) ctx.AccountsLoaded -= callback;
+            ctx.AccountsLoaded -= countNotifications;
+            foreach (var page in pages) UnloadPage(page);
         }
     }
 

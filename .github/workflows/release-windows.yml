@@ -5,93 +5,488 @@ on:
     tags:
       - "v*"
   workflow_dispatch: {}
+  pull_request:
 
 permissions:
-  contents: write
+  contents: read
+
+# PR 新提交取消旧运行；tag/手动构建不取消（发布链完整性优先）。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ContinuousIntegrationBuild: "true"
 
 jobs:
-  build:
+  test-windows:
     runs-on: windows-latest
+    timeout-minutes: 30
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Guard against merge residue
+        shell: pwsh
+        run: |
+          $bad = @()
+          $bad += git grep -l -E '^(<<<<<<<|>>>>>>>)' -- . ':!.github/workflows/release-windows.yml'
+          $bad += git ls-files '*.orig' '*.rej'
+          if ($bad) {
+            $bad | ForEach-Object { Write-Error "merge residue: $_" }
+            exit 1
+          }
+          Write-Output "no merge residue"
 
       - name: Setup .NET 8
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: 8.0.x
+
+      - name: Build Windows priority regression
+        run: dotnet build tests/priority/windows/PriorityRegression.csproj -c Debug
+
+      - name: Run Windows priority regression
+        shell: pwsh
+        run: |
+          # 回归程序要求输出目录尚不存在（隔离证据目录），不可预先创建
+          $resultsDir = Join-Path $env:RUNNER_TEMP "priority-results-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          & "tests/priority/windows/bin/Debug/net8.0-windows/PriorityRegression.exe" $resultsDir
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Upload Windows priority results on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-priority-results
+          path: ${{ runner.temp }}/priority-results-*/results.txt
+          if-no-files-found: ignore
+
+  test-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle 8.13
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+        with:
+          # 以 android/gradle/wrapper/gradle-wrapper.properties 中的 wrapper 8.13 为准；setup-gradle 版本须与 wrapper 同步。
+          gradle-version: "8.13"
+
+      - name: Run Android unit tests and build debug APK
+        working-directory: android
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Run Android Java probe drivers
+        run: |
+          python3 tests/priority/android_auth_test.py --java-home "$JAVA_HOME"
+          python3 tests/priority/android_backend_test.py --java-home "$JAVA_HOME"
+          python3 tests/priority/android_export_test.py --java-home "$JAVA_HOME" --android-jar "$ANDROID_HOME/platforms/android-35/android.jar"
+          python3 tests/priority/android_transfer_test.py --java-home "$JAVA_HOME"
+
+      # Android 静态检查在 android-ci.yml；PR 自行触发，发布链经 android-static job 以 workflow_call 复用。
+
+  # 发布门控：PR 时 android-ci.yml 自行触发报告；发布链在此复用同一检查，避免 tag 双跑。
+  android-static:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    uses: ./.github/workflows/android-ci.yml
+
+  build-windows:
+    runs-on: windows-latest
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    needs: [test-windows, android-static]
+    timeout-minutes: 30
+    outputs:
+      signing_status: ${{ steps.signing.outputs.signing_status }}
+      signing_subject: ${{ steps.signing.outputs.signing_subject }}
+      signing_thumbprint: ${{ steps.signing.outputs.signing_thumbprint }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          } else {
+            # 手动触发：用运行号做修订号，保证单调递增且可追溯
+            $version = "0.0.$env:GITHUB_RUN_NUMBER"
+          }
+          if ($version -notmatch '^[A-Za-z0-9._+-]+$') {
+            Write-Error "版本号包含不允许的字符：$version"
+            exit 1
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "resolved: $version"
+
+      # 签名证书由仓库 secrets 提供（OASX_SIGNING_PFX_BASE64 / OASX_SIGNING_PFX_PASSWORD）。
+      # 配置了证书时 publish 强制签名（OasxRequireSigning=true），未签名即构建失败；
+      # 未配置时产物未签名，release 说明如实标注（不静默吞掉回归）。
+      - name: Import signing certificate
+        id: cert
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.OASX_SIGNING_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.OASX_SIGNING_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:PFX_BASE64) {
+            Write-Warning "未配置 OASX_SIGNING_PFX_BASE64 secret，本次构建产物将未签名。"
+            "require_signing=false" >> $env:GITHUB_OUTPUT
+            "signing_thumbprint=" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "oasx-signing.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
+            # 无密码 PFX：ConvertTo-SecureString "" 绑定失败，改空 SecureString。
+            if ([string]::IsNullOrEmpty($env:PFX_PASSWORD)) {
+              $secure = New-Object System.Security.SecureString
+            } else {
+              $secure = ConvertTo-SecureString $env:PFX_PASSWORD -AsPlainText -Force
+            }
+            $certificates = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $secure)
+            $thumbprint = $certificates | Select-Object -First 1 -ExpandProperty Thumbprint
+            # 导入无证书或取不到 thumbprint 时硬失败：绝不写
+            # require_signing=true 后让 publish 回退 /n 选证。
+            if ($certificates.Count -eq 0 -or [string]::IsNullOrWhiteSpace($thumbprint)) {
+              Write-Error "签名证书导入后未取得 thumbprint，构建失败。" -ErrorAction Continue
+              exit 1
+            }
+          } finally {
+            # PFX 文件无论成败都删除；证书与私钥仍在
+            # Cert:\CurrentUser\My，由打包后的清理步骤按 thumbprint 删除。
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
+          "require_signing=true" >> $env:GITHUB_OUTPUT
+          "signing_thumbprint=$thumbprint" >> $env:GITHUB_OUTPUT
+          Write-Output "signing certificate imported; thumbprint=$thumbprint; signing required"
+
+      - name: Publish (self-contained win-x64)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          REQUIRE_SIGNING: ${{ steps.cert.outputs.require_signing }}
+          SIGNING_THUMBPRINT: ${{ steps.cert.outputs.signing_thumbprint }}
+        run: dotnet publish windows/OASX.WPF.csproj -c Release -r win-x64 --self-contained -p:Version=$env:VERSION -p:OasxRequireSigning=$env:REQUIRE_SIGNING -p:OasxSigningThumbprint=$env:SIGNING_THUMBPRINT
+
+      - name: Detect Windows signing status
+        id: signing
+        shell: pwsh
+        env:
+          REQUIRE_SIGNING: ${{ steps.cert.outputs.require_signing }}
+        run: |
+          $exe = "windows/bin/Release/net8.0-windows/win-x64/publish/oasx.exe"
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            Write-Error "发布产物缺失：$exe"
+            exit 1
+          }
+          $signature = Get-AuthenticodeSignature $exe
+          # 自签名证书在未导入信任的机器上状态为 NotTrusted，仍属"已签名"
+          if ($signature.SignerCertificate -and $signature.Status -eq "Valid") {
+            $subject = $signature.SignerCertificate.Subject
+            "signing_status=signed" >> $env:GITHUB_OUTPUT
+            "signing_subject=$subject" >> $env:GITHUB_OUTPUT
+            "signing_thumbprint=$($signature.SignerCertificate.Thumbprint)" >> $env:GITHUB_OUTPUT
+            Write-Output "Windows executable is signed by $subject"
+          } elseif ($signature.SignerCertificate -and $signature.Status -eq "NotTrusted") {
+            $subject = $signature.SignerCertificate.Subject
+            "signing_status=signed-untrusted" >> $env:GITHUB_OUTPUT
+            "signing_subject=$subject" >> $env:GITHUB_OUTPUT
+            "signing_thumbprint=$($signature.SignerCertificate.Thumbprint)" >> $env:GITHUB_OUTPUT
+            Write-Output "Windows executable is signed (untrusted chain) by $subject"
+          } else {
+            "signing_status=unsigned" >> $env:GITHUB_OUTPUT
+            "signing_subject=" >> $env:GITHUB_OUTPUT
+            "signing_thumbprint=" >> $env:GITHUB_OUTPUT
+            if ($env:REQUIRE_SIGNING -eq "true") {
+              Write-Error "已配置签名证书但 oasx.exe 未签名（状态 $($signature.Status)），签名回归，构建失败。"
+              exit 1
+            }
+            Write-Warning "Windows executable is unsigned: $($signature.Status)"
+          }
+
+      - name: Package zip
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SIGNING_STATUS: ${{ steps.signing.outputs.signing_status }}
+        shell: pwsh
+        run: |
+          $dir = "windows/bin/Release/net8.0-windows/win-x64/publish"
+          Get-ChildItem $dir -Filter *.log -ErrorAction SilentlyContinue | Remove-Item -Force
+          # 签名状态只在 Detect 步骤判定（Valid/NotTrusted 均为已签名），
+          # Package 只消费结论；下方 Get-AuthenticodeSignature 只用于
+          # 取证书对象导出，不做状态判定。
+          if ($env:SIGNING_STATUS -in @("signed", "signed-untrusted")) {
+            $signature = Get-AuthenticodeSignature (Join-Path $dir "oasx.exe")
+            if (-not $signature.SignerCertificate) {
+              Write-Error "签名状态为 $env:SIGNING_STATUS，但 oasx.exe 无签名证书对象，签名回归。"
+              exit 1
+            }
+            Export-Certificate -Cert $signature.SignerCertificate -FilePath (Join-Path $dir "oasx-dev.cer") -Type CERT | Out-Null
+          } else {
+            Write-Warning "oasx.exe 未签名，跳过证书导出。"
+          }
+          $zip = "OASX-Win-$env:VERSION.zip"
+          Compress-Archive -Path "$dir/*" -DestinationPath $zip -Force
+          Get-Item $zip | Select-Object Name, @{n='SizeMB';e={[math]::Round($_.Length/1MB,1)}}
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OASX-Windows
+          path: OASX-Win-${{ steps.version.outputs.version }}.zip
+          if-no-files-found: error
+
+      # 证书在 Publish 签名期间必须保留，打包上传后按 thumbprint
+      # 删除（含私钥），不在 runner 上残留。Remove-Item 删证书不保证
+      # 清私钥容器，故走 X509Store：先清私钥容器再删证书。
+      # windows-latest 是一次性临时 VM、job 结束后销毁，清理为纵深
+      # 防御；清理失败阻断发布以强制处置：build-windows 失败使
+      # release job（needs build-windows）不发布。制品已上传至
+      # workflow artifacts，发布失败时人工核对制品与证书残留后
+      # 再决定是否重跑。
+      - name: Remove signing certificate
+        if: always() && steps.cert.outputs.signing_thumbprint != ''
+        shell: pwsh
+        env:
+          SIGNING_THUMBPRINT: ${{ steps.cert.outputs.signing_thumbprint }}
+        run: |
+          $cleanupFailed = $false
+          $store = [System.Security.Cryptography.X509Certificates.X509Store]::new("My", "CurrentUser")
+          $cert = $null
+          try {
+            $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+            $found = $store.Certificates.Find(
+              [System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,
+              $env:SIGNING_THUMBPRINT,
+              $false
+            )
+            if ($found.Count -eq 0) {
+              Write-Output "signing certificate not found; thumbprint=$env:SIGNING_THUMBPRINT（无可清理对象）"
+            } else {
+              $cert = $found[0]
+              # 先清私钥容器：CNG 密钥 Delete() 删容器，CSP 置
+              # PersistKeyInCsp=$false 后 Dispose 删容器；失败记 ::error
+              # 并置 cleanupFailed，仍继续删证书，步骤末尾统一阻断。
+              try {
+                $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
+                if ($null -ne $rsa) {
+                  try {
+                    if ($rsa -is [System.Security.Cryptography.RSACng]) {
+                      $rsa.Key.Delete()
+                      $rsa.Dispose()
+                    } elseif ($rsa -is [System.Security.Cryptography.RSACryptoServiceProvider]) {
+                      $rsa.PersistKeyInCsp = $false
+                      $rsa.Dispose()
+                    } else {
+                      Write-Output "::error::未识别的 RSA 私钥实现 $($rsa.GetType().FullName)，仅 Dispose 密钥对象。（后果：私钥容器/证书可能残留在本 runner；windows-latest 为一次性临时 VM、job 结束后销毁，残留风险限于本 job，但本步骤将失败并阻断发布）"
+                      $cleanupFailed = $true
+                      $rsa.Dispose()
+                    }
+                  } catch {
+                    Write-Output "::error::RSA 私钥容器清理失败：$($_.Exception.Message)（后果：私钥容器/证书可能残留在本 runner；windows-latest 为一次性临时 VM、job 结束后销毁，残留风险限于本 job，但本步骤将失败并阻断发布）"
+                    $cleanupFailed = $true
+                  }
+                }
+              } catch {
+                Write-Output "::error::RSA 私钥读取失败：$($_.Exception.Message)（后果：私钥容器/证书可能残留在本 runner；windows-latest 为一次性临时 VM、job 结束后销毁，残留风险限于本 job，但本步骤将失败并阻断发布）"
+                $cleanupFailed = $true
+              }
+              try {
+                $ecdsa = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($cert)
+                if ($null -ne $ecdsa) {
+                  try {
+                    if ($ecdsa -is [System.Security.Cryptography.ECDsaCng]) {
+                      $ecdsa.Key.Delete()
+                      $ecdsa.Dispose()
+                    } else {
+                      Write-Output "::error::未识别的 ECDSA 私钥实现 $($ecdsa.GetType().FullName)，仅 Dispose 密钥对象。（后果：私钥容器/证书可能残留在本 runner；windows-latest 为一次性临时 VM、job 结束后销毁，残留风险限于本 job，但本步骤将失败并阻断发布）"
+                      $cleanupFailed = $true
+                      $ecdsa.Dispose()
+                    }
+                  } catch {
+                    Write-Output "::error::ECDSA 私钥容器清理失败：$($_.Exception.Message)（后果：私钥容器/证书可能残留在本 runner；windows-latest 为一次性临时 VM、job 结束后销毁，残留风险限于本 job，但本步骤将失败并阻断发布）"
+                    $cleanupFailed = $true
+                  }
+                }
+              } catch {
+                Write-Output "::error::ECDSA 私钥读取失败：$($_.Exception.Message)（后果：私钥容器/证书可能残留在本 runner；windows-latest 为一次性临时 VM、job 结束后销毁，残留风险限于本 job，但本步骤将失败并阻断发布）"
+                $cleanupFailed = $true
+              }
+              $store.Remove($cert)
+              $remaining = $store.Certificates.Find(
+                [System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,
+                $env:SIGNING_THUMBPRINT,
+                $false
+              )
+              if ($remaining.Count -ne 0) {
+                Write-Output "::error::清理后证书仍在 store 中；thumbprint=$env:SIGNING_THUMBPRINT（后果：私钥容器/证书可能残留在本 runner；windows-latest 为一次性临时 VM、job 结束后销毁，残留风险限于本 job，但本步骤将失败并阻断发布）"
+                $cleanupFailed = $true
+              }
+              foreach ($remainingCert in $remaining) { $remainingCert.Dispose() }
+            }
+          } finally {
+            if ($null -ne $cert) { $cert.Dispose() }
+            $store.Close()
+          }
+          if ($cleanupFailed) { Write-Output "::error::签名证书清理未完成，阻断发布：请检查上方错误后重跑。制品已上传至 workflow artifacts，请人工核对制品与证书残留后再决定是否重跑。"; exit 1 }
+          Write-Output "signing certificate cleanup completed; thumbprint=$env:SIGNING_THUMBPRINT"
+
+  build-android:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    needs: [test-android, android-static]
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle 8.13
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+        with:
+          # 以 android/gradle/wrapper/gradle-wrapper.properties 中的 wrapper 8.13 为准；setup-gradle 版本须与 wrapper 同步。
+          gradle-version: "8.13"
 
       - name: Resolve version
         id: version
         shell: bash
         run: |
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            version="${GITHUB_REF_NAME#v}"
           else
             # 手动触发：用运行号做修订号，保证单调递增且可追溯
-            echo "version=0.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            version="0.0.${GITHUB_RUN_NUMBER}"
           fi
-          echo " resolved: $(cat "$GITHUB_OUTPUT" | cut -d= -f2)"
-
-      - name: Publish (self-contained win-x64)
-        run: >
-          dotnet publish windows/OASX.WPF.csproj
-          -c Release -r win-x64 --self-contained
-          -p:Version=${{ steps.version.outputs.version }}
-
-      - name: Package zip
-        shell: pwsh
-        run: |
-          $dir = "windows/bin/Release/net8.0-windows/win-x64/publish"
-          Get-ChildItem $dir -Filter *.log -ErrorAction SilentlyContinue | Remove-Item -Force
-          Compress-Archive -Path "$dir/*" `
-            -DestinationPath "OASX-Win-${{ steps.version.outputs.version }}.zip" -Force
-          Get-Item "OASX-Win-${{ steps.version.outputs.version }}.zip" |
-            Select-Object Name, @{n='SizeMB';e={[math]::Round($_.Length/1MB,1)}}
-
-      - name: Upload build artifact (every run)
-        uses: actions/upload-artifact@v4
-        with:
-          name: OASX-Win-${{ steps.version.outputs.version }}
-          path: OASX-Win-${{ steps.version.outputs.version }}.zip
-          if-no-files-found: error
-
-      - name: Create release and upload (tag builds only)
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          gh release create "$GITHUB_REF_NAME" \
-            "OASX-Win-${{ steps.version.outputs.version }}.zip#OASX-Win-${{ steps.version.outputs.version }}.zip" \
-            --title "OASX $GITHUB_REF_NAME" \
-            --generate-notes
-
-  build-android:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Setup JDK 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 21
-
-      - name: Setup Gradle 8.13
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.13"
+          if [[ ! "$version" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            echo "版本号包含不允许的字符：$version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "resolved: $version"
 
       - name: Build debug APK
-        run: gradle -p android assembleDebug --no-daemon
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon -PoasxVersionName="$VERSION" -PoasxVersionCode="$GITHUB_RUN_NUMBER"
+
+      - name: Name debug APK
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk "OASX-Android-$VERSION-debug.apk"
 
       - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: OASX-Android-debug-${{ github.run_number }}
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: OASX-Android
+          path: OASX-Android-${{ steps.version.outputs.version }}-debug.apk
           if-no-files-found: error
+
+  release:
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-android]
+    if: github.ref_type == 'tag'
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Download Windows artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: OASX-Windows
+          path: release/windows
+
+      - name: Download Android artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: OASX-Android
+          path: release/android
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          SIGNING_STATUS: ${{ needs.build-windows.outputs.signing_status }}
+          SIGNING_SUBJECT: ${{ needs.build-windows.outputs.signing_subject }}
+          SIGNING_THUMBPRINT: ${{ needs.build-windows.outputs.signing_thumbprint }}
+        shell: bash
+        run: |
+          mapfile -t files < <(find release/windows release/android -type f)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            gh release create "$TAG" "${files[@]}" --title "OASX $TAG" --generate-notes
+          fi
+
+          body_file="$(mktemp)"
+          notes_file="$(mktemp)"
+          gh release view "$TAG" --json body -q .body > "$body_file"
+          python3 - "$body_file" "$notes_file" "$SIGNING_STATUS" "$SIGNING_SUBJECT" "$SIGNING_THUMBPRINT" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          body_path, notes_path, signing_status, signing_subject, thumbprint = sys.argv[1:]
+          body = pathlib.Path(body_path).read_text()
+          body = re.sub(
+              r"(?s)<!-- oasx-signing-status -->.*?<!-- /oasx-signing-status -->\s*",
+              "",
+              body,
+          ).rstrip()
+          if signing_status == "signed":
+              windows = f"Windows：已签名，签名主体为 {signing_subject}。运行 install_trust.ps1 时使用 -ExpectedThumbprint {thumbprint or '见 zip 内 oasx-dev.cer 指纹'}。"
+          elif signing_status == "signed-untrusted":
+              windows = (
+                  f"Windows：已签名（自签名证书，签名主体为 {signing_subject}）；"
+                  f"未导入信任的机器上仍可能出现 SmartScreen 提示，可运行 install_trust.ps1 -ExpectedThumbprint {thumbprint or '见 zip 内 oasx-dev.cer 指纹'} 导入信任。"
+              )
+          else:
+              windows = "Windows：本版本 Windows 产物未签名，首次运行可能出现 SmartScreen 提示。"
+          zip_contents = (
+              "- Windows zip 内含 oasx.exe、install_trust.ps1、sign-output.ps1 与 oasx-dev.cer（已签名版本）。"
+              if signing_status in ("signed", "signed-untrusted")
+              else "- Windows zip 内含 oasx.exe、install_trust.ps1 与 sign-output.ps1；未签名版本不含 oasx-dev.cer。"
+          )
+          signing = (
+              "<!-- oasx-signing-status -->\n"
+              "### 签名状态\n\n"
+              f"- {windows}\n"
+              "- Android：APK 为 debug 签名，非正式发布签名。\n"
+              f"{zip_contents}\n"
+              "<!-- /oasx-signing-status -->"
+          )
+          pathlib.Path(notes_path).write_text(
+              (body + "\n\n" if body else "") + signing + "\n"
+          )
+          PY
+          gh release edit "$TAG" --notes-file "$notes_file"

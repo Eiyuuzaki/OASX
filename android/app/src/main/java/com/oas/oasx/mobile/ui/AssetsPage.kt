@@ -41,6 +41,7 @@ import com.oas.oasx.mobile.data.ResourceAggregator
 import com.oas.oasx.mobile.net.Api
 import com.oas.oasx.mobile.net.LedgerResp
 import com.oas.oasx.mobile.net.ResourceDay
+import kotlinx.coroutines.launch
 import com.oas.oasx.mobile.ui.components.OasBody
 import com.oas.oasx.mobile.ui.components.OasCaption
 import com.oas.oasx.mobile.ui.components.OasCard
@@ -81,29 +82,36 @@ fun AssetsPage(backend: String) {
             collecting = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 CollectApi.status(acc.config).running
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             collecting = null
         }
     }
 
     fun runCollect(action: suspend (String) -> Unit, okMsg: String) {
+        if (collectBusy) return
         val acc = account ?: return
         collectBusy = true
         collectMsg = "执行中…"
-        Thread {
+        scope.launch {
             try {
-                kotlinx.coroutines.runBlocking { action(acc.config) }
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    collectMsg = okMsg
-                    collectBusy = false
+                // 写请求已发出后页面离开也不中断（NonCancellable）。
+                kotlinx.coroutines.withContext(
+                    kotlinx.coroutines.NonCancellable +
+                        kotlinx.coroutines.Dispatchers.IO
+                ) {
+                    action(acc.config)
                 }
+                collectMsg = okMsg
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    collectMsg = "失败：${e.message?.take(80)}"
-                    collectBusy = false
-                }
+                collectMsg = "失败：${e.message?.take(80)}"
+            } finally {
+                collectBusy = false
             }
-        }.start()
+        }
     }
 
     LaunchedEffect(acctKey, mode, backend) {
@@ -126,6 +134,8 @@ fun AssetsPage(backend: String) {
                 rows = result.first
                 header = result.second
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = e.message?.take(120)
         }
@@ -303,11 +313,13 @@ fun AssetsPage(backend: String) {
                             try {
                                 hist = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                                     Api.getJsonOrThrow<com.oas.oasx.mobile.net.HistoryResp>(
-                                        "/resource/role/" + java.net.URLEncoder.encode(acc.roleKey, "UTF-8") +
-                                            "/history?item_name=" + java.net.URLEncoder.encode(row.name, "UTF-8") +
+                                        "/resource/role/" + Api.pathSegment(acc.roleKey) +
+                                            "/history?item_name=" + Api.queryValue(row.name) +
                                             "&days=30"
                                     )
                                 }
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 histErr = e.message?.take(80)
                             }
@@ -362,8 +374,6 @@ data class RowModel(
     val icon: String?,
 )
 
-private fun enc(s: String): String = java.net.URLEncoder.encode(s, "UTF-8")
-
 /// 资产属于角色而非调度器：按 roleKey 走 /resource/role/* 聚合端点，
 /// 游戏跑哪个调度器都能读到该角色完整的日期与历史。
 private fun loadDay(
@@ -372,7 +382,7 @@ private fun loadDay(
     date: String,
 ): Pair<List<RowModel>, String> {
     val day = Api.getJsonOrThrow<ResourceDay>(
-        "/resource/role/" + enc(roleKey) + "?date=$date")
+        "/resource/role/" + Api.pathSegment(roleKey) + "?date=" + Api.queryValue(date))
     val cards = ResourceAggregator.aggregate(
         context = context,
         raw = day.items.map { Triple(it.id, it.name, it.count) },
@@ -389,7 +399,7 @@ private fun loadLedger(
     days: Int,
 ): Pair<List<RowModel>, String> {
     val ledger = Api.getJsonOrThrow<LedgerResp>(
-        "/resource/role/" + enc(roleKey) + "/ledger?days=$days")
+        "/resource/role/" + Api.pathSegment(roleKey) + "/ledger?days=$days")
     val cards = ResourceAggregator.aggregate(
         context = context,
         raw = ledger.items.map { Triple(it.id, it.name, it.count) },
@@ -416,6 +426,8 @@ fun CurrencyIcon(base: String?, modifier: Modifier = Modifier) {
                 val bm = android.graphics.BitmapFactory.decodeStream(stream)
                 stream.close()
                 bm
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 null
             }

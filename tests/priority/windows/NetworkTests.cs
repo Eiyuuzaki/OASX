@@ -12,10 +12,18 @@ internal static class NetworkTests
 {
     internal static async Task Run()
     {
-        await ClientLifecycle();
-        await RestartGenerations();
-        await ResponseLimits();
-        OasApi.Reset();
+        var original = OasSettings.BackendAddress;
+        try
+        {
+            await ClientLifecycle();
+            await RestartGenerations();
+            await ResponseLimits();
+        }
+        finally
+        {
+            OasSettings.BackendAddress = original;
+            OasApi.Reset();
+        }
     }
 
     private static async Task ClientLifecycle()
@@ -32,30 +40,50 @@ internal static class NetworkTests
         Check(ReferenceEquals(longClient, StaticProperty(typeof(OasHuijuanApi), "Http")),
             "绘卷 API 使用统一长超时客户端");
 
-        using var oldHandler = new LoopbackHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        var retiredLifetime = (TimeSpan)Field(typeof(OasApi), "RetiredClientLifetime", true).GetValue(null)!;
+        var retiredField = Field(typeof(OasApi), "RetiredClientLifetime", true);
+        // 500ms：足够让"立即可用"断言先完成，又远小于生产 2 分钟宽限期
+        retiredField.SetValue(null, TimeSpan.FromMilliseconds(500));
+        try
         {
-            Content = new StringContent("old-client-alive"),
-        });
-        var old = new HttpClient(oldHandler)
-        {
-            BaseAddress = new Uri("http://127.0.0.1:1"),
-        };
-        Field(typeof(OasApi), "_http", true).SetValue(null, old);
-        Field(typeof(OasApi), "_httpLong", true).SetValue(null, longClient);
-        OasSettings.BackendAddress = "http://127.0.0.1:2";
-        OasApi.Reset();
-        Check(Field(typeof(OasApi), "_http", true).GetValue(null) is null &&
-            Field(typeof(OasApi), "_httpLong", true).GetValue(null) is null,
-            "Reset 同时换出普通与长超时客户端");
-        using (var response = await old.GetAsync("/still-open"))
-        {
-            Check(response.IsSuccessStatusCode && await response.Content.ReadAsStringAsync() == "old-client-alive",
-                "Reset 不会立即释放旧客户端及其请求");
+            var oldHandler = new LoopbackHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("old-client-alive"),
+            });
+            var old = new HttpClient(oldHandler)
+            {
+                BaseAddress = new Uri("http://127.0.0.1:1"),
+            };
+            Field(typeof(OasApi), "_http", true).SetValue(null, old);
+            Field(typeof(OasApi), "_httpLong", true).SetValue(null, longClient);
+            OasSettings.BackendAddress = "http://127.0.0.1:2";
+            OasApi.Reset();
+            Check(Field(typeof(OasApi), "_http", true).GetValue(null) is null &&
+                Field(typeof(OasApi), "_httpLong", true).GetValue(null) is null,
+                "Reset 同时换出普通与长超时客户端");
+            using (var response = await old.GetAsync("/still-open"))
+            {
+                Check(response.IsSuccessStatusCode && await response.Content.ReadAsStringAsync() == "old-client-alive",
+                    "Reset 不会立即释放旧客户端及其请求");
+            }
+            await Until(() => oldHandler.Disposed, "退役客户端在宽限期后被释放");
+            try
+            {
+                await old.GetAsync("/after-dispose");
+                throw new InvalidOperationException("退役客户端释放后仍可请求");
+            }
+            catch (ObjectDisposedException)
+            {
+                Check(true, "退役客户端释放后不可再请求");
+            }
+            Check(OasApi.Http.BaseAddress == new Uri("http://127.0.0.1:2") &&
+                StaticProperty(typeof(OasApi), "HuijuanHttp").BaseAddress == new Uri("http://127.0.0.1:2"),
+                "后端切换后两个客户端都使用新地址");
         }
-        old.Dispose();
-        Check(OasApi.Http.BaseAddress == new Uri("http://127.0.0.1:2") &&
-            StaticProperty(typeof(OasApi), "HuijuanHttp").BaseAddress == new Uri("http://127.0.0.1:2"),
-            "后端切换后两个客户端都使用新地址");
+        finally
+        {
+            retiredField.SetValue(null, retiredLifetime);
+        }
     }
 
     private static async Task RestartGenerations()
@@ -165,11 +193,19 @@ internal static class NetworkTests
     private sealed class LoopbackHandler(Func<HttpRequestMessage, HttpResponseMessage> respond)
         : HttpMessageHandler
     {
+        internal bool Disposed { get; private set; }
+
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Check(request.RequestUri!.IsLoopback, "网络测试请求被限制到 loopback");
             return Task.FromResult(respond(request));
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
         }
     }
 

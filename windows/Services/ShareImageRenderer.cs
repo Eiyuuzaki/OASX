@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Text.RegularExpressions;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -21,7 +22,7 @@ public static class ShareImageRenderer
         IReadOnlyList<(string Name, string Count, string Delta, bool Up)> assets)
     {
         var root = BuildVisual(accountName, accountDetail, date, assets);
-        return SavePng(root, $"OASX资产_{date}_{DateTime.Now:HHmmss}.png");
+        return SavePng(root, $"OASX资产_{SanitizeDateSegment(date)}_{DateTime.Now:HHmmss}.png");
     }
 
     /// <summary>通用摘要分享图：标题 + 账号 + 若干「标签 / 值 / 备注」行。
@@ -290,7 +291,11 @@ public static class ShareImageRenderer
         bmp.Render(visual);
 
         var dir = ResolveOutputDir();
-        var path = Path.Combine(dir, fileName);
+        var safeName = Path.GetFileName(fileName);
+        if (string.IsNullOrWhiteSpace(safeName)) throw new InvalidOperationException("分享图文件名无效");
+        var dirFull = Path.GetFullPath(dir);
+        var path = Path.GetFullPath(Path.Combine(dirFull, safeName));
+        if (!path.StartsWith(dirFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("分享图路径越界");
 
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(bmp));
@@ -336,4 +341,15 @@ public static class ShareImageRenderer
     private static SolidColorBrush Brush(string key, Color fallback) =>
         Application.Current.TryFindResource(key) as SolidColorBrush
         ?? new SolidColorBrush(fallback);
+    private static string SanitizeDateSegment(string? date)
+    {
+        if (date is not null &&
+            Regex.IsMatch(date, @"^\d{4}-\d{2}-\d{2}(~\d{4}-\d{2}-\d{2})?$"))
+        return date;
+
+        var sanitized = new string((date ?? "").Select(c =>
+            char.IsAsciiLetterOrDigit(c) || c is '~' or '-' ? c : '_').Take(32).ToArray());
+        return sanitized.Length == 0 ? "date" : sanitized;
+    }
+
 }

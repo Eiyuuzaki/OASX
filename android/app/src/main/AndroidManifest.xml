@@ -3,7 +3,11 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- 凭据密文在 SharedPreferences：整体关闭备份，规则文件再显式排除 sharedpref。 -->
     <application
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:label="OASX"
         android:icon="@android:drawable/sym_def_app_icon"
         android:networkSecurityConfig="@xml/network_security_config"

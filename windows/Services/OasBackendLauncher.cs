@@ -176,7 +176,11 @@ public static class OasBackendLauncher
         try
         {
             using var http = CreateLaunchClient(uri);
-            return await OasAuthApi.PairLaunchedAsync(http, key, current);
+            var paired = await OasAuthApi.PairLaunchedAsync(http, key, current);
+            if (paired) return true;
+            // false = 未自动配对（含凭据门超时）：转手动配对，不弹错、不清本地凭据。
+            LogPaths.Append("startup.log", "自动配对未完成，转手动配对；本地凭据不清除");
+            return false;
         }
         catch (Exception ex)
         {

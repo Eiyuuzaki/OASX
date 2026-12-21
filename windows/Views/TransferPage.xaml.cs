@@ -148,9 +148,14 @@ public partial class TransferPage : UserControl
             }
             // 预览截断：只显示前 4000 字符，避免大文件卡 UI
             PreviewText.Text = body.Length > 4000
-                ? body[..4000] + "\n\n…（已截断，完整内容请导出到文件）"
-                : body;
+            ? body[..4000] + "\n\n…（已截断，完整内容请导出到文件）"
+            : body;
             ExportStatus.Text = $"预览成功（{body.Length} 字符）";
+        }
+        catch (Exception ex)
+        {
+            ExportStatus.Text = $"导出失败：{ex.Message}";
+            PreviewText.Text = "";
         }
         finally
         {
@@ -176,9 +181,11 @@ public partial class TransferPage : UserControl
             return;
         }
 
+        var safeConfig = SanitizeFileNamePart(config, "config");
+        var safeMode = SanitizeFileNamePart(_mode, "backup");
         var defaultName = byTask
-            ? $"{config}-{task}-{_mode}.json"
-            : $"{config}-{_mode}.json";
+        ? $"{safeConfig}-{SanitizeFileNamePart(task, "task")}-{safeMode}.json"
+        : $"{safeConfig}-{safeMode}.json";
 
         var dlg = new Microsoft.Win32.SaveFileDialog
         {
@@ -312,4 +319,17 @@ public partial class TransferPage : UserControl
             return body;
         }
     }
+    private static string SanitizeFileNamePart(string? value, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return fallback;
+
+        var invalidChars = Path.GetInvalidFileNameChars();
+        var sanitized = new string(value.Select(c =>
+            invalidChars.Contains(c) ? '_' : c).ToArray())
+        .Trim()
+        .TrimEnd('.');
+
+        return string.IsNullOrEmpty(sanitized) ? fallback : sanitized;
+    }
+
 }

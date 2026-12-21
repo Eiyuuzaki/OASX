@@ -71,6 +71,8 @@ fun ErrorsPage(onBack: () -> Unit) {
             items = withContext(Dispatchers.IO) {
                 ErrorsApi.list(scriptName = script).items
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = e.message?.take(120)
         }
@@ -82,6 +84,8 @@ fun ErrorsPage(onBack: () -> Unit) {
         detail = null
         try {
             detail = withContext(Dispatchers.IO) { ErrorsApi.detail(id) }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = "详情加载失败：${e.message?.take(100)}"
         }
@@ -113,6 +117,8 @@ fun ErrorsPage(onBack: () -> Unit) {
                                 openId = null
                                 detail = null
                                 reload++
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 error = "删除失败：${e.message?.take(100)}"
                                 deleteTarget = null
@@ -150,6 +156,8 @@ fun ErrorsPage(onBack: () -> Unit) {
                                             error = "已清理 ${r.deleted} 条（保留最近 $days 天）"
                                             cleanupOpen = false
                                             reload++
+                                        } catch (e: kotlinx.coroutines.CancellationException) {
+                                            throw e
                                         } catch (e: Exception) {
                                             error = "清理失败：${e.message?.take(100)}"
                                             cleanupOpen = false

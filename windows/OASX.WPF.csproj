@@ -11,6 +11,10 @@
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <RestoreLockedMode Condition="'$(ContinuousIntegrationBuild)' == 'true'">true</RestoreLockedMode>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <OasxRequireSigning Condition="'$(OasxRequireSigning)' == ''">false</OasxRequireSigning>
+    <OasxSigningCertSubject Condition="'$(OasxSigningCertSubject)' == ''">CN=OASX Dev</OasxSigningCertSubject>
+    <!-- CI 导入证书后传 thumbprint 走 /sha1 精确选证（同 subject 多证书时 /n 可能选错）；本地未传时回退 /n 按 subject 选。 -->
+    <OasxSigningThumbprint Condition="'$(OasxSigningThumbprint)' == ''"></OasxSigningThumbprint>
   </PropertyGroup>
 
   <ItemGroup>
@@ -30,16 +34,22 @@
     <Resource Include="Assets/Icons/*.png" />
     <!-- Content 复制到输出目录：CurrencyIconRegistry 运行时枚举磁盘白名单用 -->
     <Content Include="Assets/currency/*.png" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 发布目录随附脚本：install_trust.ps1 供用户导入信任，sign-output.ps1 供复核/重签 -->
+    <Content Include="install_trust.ps1" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="sign-output.ps1" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <!-- 每次构建自动签名：未签名 exe 会触发"打开文件 - 安全警告"
-       （无法验证发布者），签名后该弹窗整条消失。
-       证书 CN=OASX Dev 为本机自签名（CurrentUser/My + TrustedPeople），
-       正式对外分发时换真证书并改用 /n 匹配的颁发者。 -->
-  <Target Name="SignOutput" AfterTargets="Build"
-          Condition="Exists('$(TargetPath)') And Exists('C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe')">
-    <Exec Command="&quot;C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe&quot; sign /fd SHA256 /n &quot;OASX Dev&quot; &quot;$(TargetDir)$(AssemblyName).exe&quot;"
-          ContinueOnError="true" />
+  <!-- 自动签名输出文件，签名脚本位于 windows/sign-output.ps1。缺少证书或 signtool 时默认警告并继续构建；
+       设置 OasxRequireSigning=true 后，缺少签名条件会使构建失败。
+       签名对象必须是 apphost exe（$(AssemblyName).exe）：$(TargetFileName) 是托管 dll，
+       签 dll 不能让 oasx.exe 带签名。SignOutput 签 bin 下 apphost（本地运行）；
+       SignPublish 签发布目录 apphost——publish 复制的是 obj 下 apphost，只签 Build
+       产物不能保证发布目录中的 oasx.exe 已签名，故两处都签。 -->
+  <Target Name="SignOutput" AfterTargets="Build" Condition="Exists('$(TargetDir)$(AssemblyName).exe')">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\sign-output.ps1&quot; -TargetPath &quot;$(TargetDir)$(AssemblyName).exe&quot; -Required &quot;$(OasxRequireSigning)&quot; -Subject &quot;$(OasxSigningCertSubject)&quot; -Thumbprint &quot;$(OasxSigningThumbprint)&quot;" />
+  </Target>
+  <Target Name="SignPublish" AfterTargets="Publish" Condition="Exists('$(PublishDir)$(AssemblyName).exe')">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\sign-output.ps1&quot; -TargetPath &quot;$(PublishDir)$(AssemblyName).exe&quot; -Required &quot;$(OasxRequireSigning)&quot; -Subject &quot;$(OasxSigningCertSubject)&quot; -Thumbprint &quot;$(OasxSigningThumbprint)&quot;" />
   </Target>
 
 </Project>

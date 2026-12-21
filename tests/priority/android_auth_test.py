@@ -1,5 +1,6 @@
 """验证真实 AuthCrypto，并源级核验 Keystore、鉴权 UI、WS 子协议和 POST 调用点。"""
 import argparse
+import os
 import pathlib
 import subprocess
 
@@ -25,11 +26,13 @@ def main():
         if len(matches) != 1:
             raise RuntimeError(f"依赖缓存不唯一或缺失：{group}/{module}/{version}")
         jars.append(str(matches[0]))
-    cp = ";".join([str(root / "android/app/build/tmp/kotlin-classes/debug"), str(test_dir), *jars])
-    subprocess.run([str(args.java_home / "bin/javac.exe"), "-encoding", "UTF-8", "-cp", cp,
+    cp = os.pathsep.join([str(root / "android/app/build/tmp/kotlin-classes/debug"), str(test_dir), *jars])
+    exe = ".exe" if os.name == "nt" else ""
+    subprocess.run([str(args.java_home / "bin" / f"javac{exe}"), "-encoding", "UTF-8", "-cp", cp,
                     str(test_dir / "AuthCryptoProbe.java")], check=True)
-    result = subprocess.run([str(args.java_home / "bin/java.exe"), "-cp", cp, "AuthCryptoProbe"],
-                            text=True, encoding="utf-8", capture_output=True, check=True)
+    result = subprocess.run([str(args.java_home / "bin" / f"java{exe}"), "-cp", cp, "AuthCryptoProbe"],
+                            text=True, encoding="utf-8", capture_output=True,
+                            env=dict(os.environ, JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8"), check=True)
     print(result.stdout.strip())
 
     mobile = root / "android/app/src/main/java/com/oas/oasx/mobile"
@@ -61,13 +64,13 @@ def main():
     for token in ["Api.pairBackend", "Api.performRotation", "Api.revokeToken", "AuthStore.clearToken(base)",
                   "paired = false", "pairCode.length == 8", "AuthStore.saveToken"]:
         assert token in settings, token
-    assert '无需重复轮换' in settings
+    assert '轮换结果待核验' in settings and '撤销配对后重新配对' in settings
     assert '"oas.$token"' in socket or 'expectedProtocol = "oas.$token"' in socket
     assert 'subprotocol not confirmed' in socket
     assert 'Api.postJsonOrThrow<NotifyTestResp>("/notify/test")' in (mobile / 'ui/NotifyPage.kt').read_text(encoding='utf-8')
     assert "Api.post(path)" in home and "Api.get(path)" not in home
-    assert 'Api.post("/$script/start")' in tasks and 'Api.post("/$script/stop")' in tasks
-    assert 'Api.get("/$script/start")' not in tasks and 'Api.get("/$script/stop")' not in tasks
+    assert 'Api.post("/${Api.pathSegment(script)}/start")' in tasks and 'Api.post("/${Api.pathSegment(script)}/stop")' in tasks
+    assert 'Api.get("/${Api.pathSegment(script)}/start")' not in tasks and 'Api.get("/${Api.pathSegment(script)}/stop")' not in tasks
     print("PASS: Keystore storage boundary, auth UI, WS subprotocol, and explicit POST call sites")
 
 

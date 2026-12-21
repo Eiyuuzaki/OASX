@@ -13,12 +13,13 @@ android {
         applicationId = "com.oas.oasx.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = providers.gradleProperty("oasxVersionCode").orNull?.toIntOrNull() ?: 1
+        versionName = providers.gradleProperty("oasxVersionName").orNull ?: "0.1.0"
     }
 
     buildTypes {
         release {
+            // 未配置发布签名密钥，CI 仅生成 debug APK；release 变体保持未混淆。
             isMinifyEnabled = false
         }
     }

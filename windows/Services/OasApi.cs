@@ -10,7 +10,8 @@ namespace OASX.Services;
 public static class OasApi
 {
     internal const int MaxResponseBytes = 16 * 1024 * 1024;
-    private static readonly TimeSpan RetiredClientLifetime = TimeSpan.FromMinutes(2);
+    // 非 readonly 是为测试注入短生命周期。
+    private static TimeSpan RetiredClientLifetime = TimeSpan.FromMinutes(2);
     private static readonly object HttpGate = new();
     private static HttpClient? _http;
     private static HttpClient? _httpLong;
@@ -195,7 +196,7 @@ public static class OasApi
         string config, string? date = null)
     {
         var url = $"/resource/{Uri.EscapeDataString(config)}";
-        if (!string.IsNullOrEmpty(date)) url += $"?date={date}";
+        if (!string.IsNullOrEmpty(date)) url += $"?date={Uri.EscapeDataString(date)}";
         return await GetJsonAsync<ResourceDay>(Http, url, JsonOptions);
     }
 

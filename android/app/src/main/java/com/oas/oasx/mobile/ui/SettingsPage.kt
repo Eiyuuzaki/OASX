@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -66,23 +67,45 @@ fun SettingsPage(
     onDynamicColorChanged: (Boolean) -> Unit,
     onBackendSaved: (String) -> Unit,
 ) {
-    var url by remember { mutableStateOf(currentBackend) }
+    // 外部后端变化（保存成功回流）时输入框跟随，不显示旧地址。
+    var url by remember(currentBackend) { mutableStateOf(currentBackend) }
     var status by remember { mutableStateOf("") }
     var backendTestRunning by remember { mutableStateOf(false) }
     val backendTestScope = rememberCoroutineScope()
     var theme by remember { mutableStateOf(Prefs.themeMode) }
     var dynamicColor by remember { mutableStateOf(Prefs.dynamicColor) }
-    var allowInsecureBackend by remember { mutableStateOf(Prefs.allowInsecureBackend) }
+    var allowInsecureBackend by remember { mutableStateOf(Prefs.allowInsecureFor(currentBackend)) }
+    var lastInsecureOrigin by remember { mutableStateOf(Prefs.originOf(currentBackend)) }
     var showNotify by remember { mutableStateOf(false) }
     var showDevice by remember { mutableStateOf(false) }
     var showTransfer by remember { mutableStateOf(false) }
+    // remember 非 rememberSaveable：Activity 重建（旋转/进程重建）时
+    // 对话框丢失属可接受——清除只在确认点击时执行，重建后重新点开
+    // 即可，无状态后果，故不做保存。
+    var showClearLocalConfirm by remember { mutableStateOf(false) }
     var pairCode by remember { mutableStateOf("") }
     var paired by remember { mutableStateOf(false) }
+    var needsRepair by remember { mutableStateOf(false) }
     val context = LocalContext.current
+
+    // 明文许可按 origin 记录：输入地址的 origin 一变，开关刷新为该
+    // origin 的已存许可，旧主机的许可不自动延续到新主机。
+    LaunchedEffect(url) {
+        val origin = normalizeBackendInput(url)?.let { Prefs.originOf(it) }
+        if (origin != lastInsecureOrigin) {
+            lastInsecureOrigin = origin
+            allowInsecureBackend = origin?.let { Prefs.allowInsecureFor(it) } ?: false
+        }
+    }
 
     LaunchedEffect(currentBackend) {
         pairCode = ""
-        paired = withContext(Dispatchers.IO) { AuthStore.hasToken(currentBackend) }
+        // 轮换身份不一致终态：有 token 也不算已配对，展示重新配对入口。
+        val (hasToken, repair) = withContext(Dispatchers.IO) {
+            AuthStore.hasToken(currentBackend) to AuthStore.needsRepair(currentBackend)
+        }
+        needsRepair = repair
+        paired = hasToken && !repair
     }
 
     if (showNotify) { NotifyPage(onBack = { showNotify = false }); return }
@@ -137,7 +160,7 @@ fun SettingsPage(
             ) {
                 Column(Modifier.weight(1f)) {
                     Text("允许不安全的 HTTP", style = MaterialTheme.typography.bodyMedium)
-                    OasCaption("仅用于已配置的 OAS 地址；优先使用 HTTPS。")
+                    OasCaption("按后端地址分别记录；换地址需重新允许。优先使用 HTTPS。")
                 }
                 Switch(
                     checked = allowInsecureBackend,
@@ -162,11 +185,14 @@ fun SettingsPage(
                             val list = withContext(Dispatchers.IO) {
                                 Api.testBackend(base, allowInsecure)
                             }
-                            Api.updateBackend(base, allowInsecure)
-                            Prefs.get().edit()
-                                .putString("backend", base)
-                                .putBoolean("allowInsecureBackend", allowInsecure)
-                                .apply()
+                            // 轮换在途时 updateBackend 的 tryLock 失败：
+                            // 不落盘、不回流，提示稍后重试（主线程不等 HTTP）。
+                            val applied = Api.updateBackend(base, allowInsecure)
+                            if (!applied) {
+                                status = "凭据操作进行中，请稍后重试"
+                                return@launch
+                            }
+                            Prefs.saveBackend(base, allowInsecure)
                             onBackendSaved(base)
                             status = "连接成功：$list"
                         } catch (e: CancellationException) {
@@ -180,6 +206,57 @@ fun SettingsPage(
                 },
             ) { Text("保存并测试", style = MaterialTheme.typography.labelLarge) }
             if (!paired) {
+                if (needsRepair) {
+                    OasCaption("凭据身份不一致：请输入新配对码重新配对。")
+                    OasCaption("也可仅清除本地配对（不联系服务端）：服务端凭据可能仍有效，恢复连接后请在服务端撤销或重新配对。")
+                    TextButton(
+                        enabled = !backendTestRunning,
+                        onClick = { showClearLocalConfirm = true },
+                    ) { Text("仅清除本地配对", style = MaterialTheme.typography.labelLarge) }
+                    if (showClearLocalConfirm) {
+                        AlertDialog(
+                            onDismissRequest = { showClearLocalConfirm = false },
+                            title = { Text("仅清除本地配对？") },
+                            text = {
+                                Text(
+                                    "只删除本机保存的配对凭据，不联系服务端；服务端凭据可能仍有效，恢复连接后请在服务端撤销或重新配对。",
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    enabled = !backendTestRunning,
+                                    onClick = {
+                                        showClearLocalConfirm = false
+                                        if (backendTestRunning) return@TextButton
+                                        backendTestRunning = true
+                                        backendTestScope.launch {
+                                            try {
+                                                withContext(Dispatchers.IO) {
+                                                    Api.withCredentialGate {
+                                                        AuthStore.clearToken(Api.baseUrl)
+                                                    }
+                                                }
+                                                needsRepair = false
+                                                paired = false
+                                                pairCode = ""
+                                                status = "已清除本地配对（服务端凭据可能仍有效），请重新配对"
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (e: Exception) {
+                                                status = "清除本地配对失败：${e.message?.take(80)}"
+                                            } finally {
+                                                backendTestRunning = false
+                                            }
+                                        }
+                                    },
+                                ) { Text("仅清除本地") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showClearLocalConfirm = false }) { Text("取消") }
+                            },
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = pairCode,
                     onValueChange = { pairCode = it.filter(Char::isDigit).take(8) },
@@ -208,14 +285,19 @@ fun SettingsPage(
                                     val clientId = AuthStore.clientId()
                                     val issued = Api.pairBackend(base, allowInsecure, code, clientId)
                                     check(issued.clientId == clientId) { "服务端返回的客户端身份不一致" }
-                                    AuthStore.saveToken(base, issued.token)
+                                    // 保存凭据与切换后端在凭据门内完成，
+                                    // 不与在途轮换/撤销交叉。
+                                    Api.withCredentialGate {
+                                        AuthStore.saveToken(base, issued.token)
+                                        // 门内 tryLock 由持锁线程调用必然成功，
+                                        // 仍检查返回值防锁语义日后变化。
+                                        val applied = Api.updateBackend(base, allowInsecure)
+                                        check(applied) { "凭据操作进行中" }
+                                    }
                                 }
-                                Api.updateBackend(base, allowInsecure)
-                                Prefs.get().edit()
-                                    .putString("backend", base)
-                                    .putBoolean("allowInsecureBackend", allowInsecure)
-                                    .apply()
+                                Prefs.saveBackend(base, allowInsecure)
                                 paired = true
+                                needsRepair = false
                                 pairCode = ""
                                 onBackendSaved(base)
                                 status = "配对成功"
@@ -244,10 +326,16 @@ fun SettingsPage(
                                     status = when (done) {
                                         Api.RotationOutcome.Committed -> "令牌已轮换"
                                         Api.RotationOutcome.Recovered -> "上次轮换已生效，凭据已恢复"
-                                        Api.RotationOutcome.Pending -> "轮换结果待核验，请稍后重试；无需重复轮换"
+                                        Api.RotationOutcome.Pending -> "轮换结果待核验：可稍后重试轮换核验，或撤销配对后重新配对"
+                                        Api.RotationOutcome.Busy -> "凭据正在更新，请稍候"
                                     }
                                 } catch (e: CancellationException) {
                                     throw e
+                                } catch (e: Api.RotationIdentityMismatchException) {
+                                    // 身份不一致终态：切到重新配对入口，不再重试轮换。
+                                    needsRepair = true
+                                    paired = false
+                                    status = "轮换失败：${e.message?.take(80)}"
                                 } catch (e: Exception) {
                                     status = "轮换失败：${e.message?.take(80)}"
                                 } finally {
@@ -262,15 +350,48 @@ fun SettingsPage(
                             val base = Api.baseUrl
                             backendTestRunning = true
                             status = "撤销中…"
+                            var localOnlyClear = false
+                            var guardCleared = false
                             backendTestScope.launch {
                                 try {
                                     withContext(Dispatchers.IO) {
-                                        check(Api.revokeToken()) { "服务端拒绝撤销" }
-                                        AuthStore.clearToken(base)
+                                        // 撤销与清除在同一凭据门内完成，
+                                        // 不与在途轮换交叉覆盖。服务端凭据
+                                        // 已失效（401）或修复态守卫拒绝时
+                                        // 允许仅本地清除，否则双 401 死局下
+                                        // 本地 token 永不清、无重新配对逃生舱；
+                                        // 网络失败不本地清除（见下方 catch）。
+                                        Api.withCredentialGate {
+                                            try {
+                                                check(Api.revokeToken()) { "服务端拒绝撤销" }
+                                            } catch (e: Api.HttpStatusException) {
+                                                if (e.code != 401) throw e
+                                                localOnlyClear = true
+                                            } catch (e: Api.RepairGuardException) {
+                                                // revoke 路径在 authInterceptor 经 isAuthRecoveryPath 豁免，正常不可达；
+                                                // 保留作路径派生变化时的兜底。
+                                                // 修复态守卫拒绝走类型判定；
+                                                // 本地凭据已死，远程撤销无意义，
+                                                // 直接本地清除。
+                                                localOnlyClear = true
+                                                guardCleared = true
+                                            } catch (e: java.io.IOException) {
+                                                // 网络失败不本地清除，避免服务端
+                                                // 留孤儿有效凭据；外层 catch
+                                                // Exception 显示撤销失败。
+                                                throw e
+                                            }
+                                            AuthStore.clearToken(base)
+                                        }
                                     }
                                     paired = false
+                                    needsRepair = false
                                     pairCode = ""
-                                    status = "已撤销配对，请重新配对"
+                                    status = when {
+                                        guardCleared -> "凭据身份不一致，已清除本地配对，请重新配对"
+                                        localOnlyClear -> "服务端未接受凭据，已清除本地配对，请重新配对"
+                                        else -> "已撤销配对，请重新配对"
+                                    }
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: Exception) {

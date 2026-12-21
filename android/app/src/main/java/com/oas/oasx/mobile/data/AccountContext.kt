@@ -76,6 +76,26 @@ object AccountContext {
     }
 
     private suspend fun refresh() {
+        // 守卫读 AuthStore（同步读 SharedPreferences），移入 IO
+        // 上下文避免主线程同步读盘。
+        val repair = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            Api.repairFlagReader(Api.baseUrl)
+        }
+        // 身份不一致终态：不带死凭据请求后端，直接给出重新配对提示
+        // （各页面账号来源统一走这里，守卫一处即覆盖全部页面）。
+        // 旧账号数据在修复态不可用，一并清空——否则页面仍拿着旧
+        // 账号发起启停等动作。重新配对成功后经 onBackendSaved
+        // 触发 ensureLoaded(force=true) 重新加载。
+        if (repair) {
+            _state.value = State(
+                accounts = emptyList(),
+                current = null,
+                error = "凭据身份不一致，请在设置中重新配对",
+                loading = false,
+                loaded = false,
+            )
+            return
+        }
         _state.value = _state.value.copy(loading = true, error = null)
         try {
             // ★ 必须切到 IO：Api 的 OkHttp 调用是同步阻塞的，
@@ -126,9 +146,8 @@ object AccountContext {
                 configs.map { config ->
                     async(Dispatchers.IO) {
                         try {
-                            val enc = java.net.URLEncoder.encode(config, "UTF-8")
                             val resp = Api.getJsonOrThrow<RolesResponse>(
-                                "/resource/$enc/roles",
+                                "/resource/${Api.pathSegment(config)}/roles",
                             )
                             Result.success(resp.roles.map { r ->
                                 Account(

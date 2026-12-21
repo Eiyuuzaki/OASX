@@ -40,20 +40,32 @@ public partial class DashboardPage : UserControl
     private bool _serviceOk;
     private string? _authMessage;
 
+    /// <summary>设备冲突态：冲突期间启停按钮恒禁用，WS 消息不得重新启用。</summary>
+    private bool _inConflict;
+
+    /// <summary>启停操作处理中：处理期间 WS 消息不得重新启用按钮。</summary>
+    private bool _opInFlight;
+
+    /// <summary>最近一次 WS {"state":...} 的权威状态（schedule 消息复用），
+    /// 只对产生它的调度器（_lastStateConfig）有效，切换来源即失效。</summary>
+    private string? _lastState;
+    private string? _lastStateConfig;
+
     public DashboardPage()
     {
         InitializeComponent();
         StartBtn.IsEnabled = StopBtn.IsEnabled = false;
         _follower.EffectiveConfigChanged += OnEffectiveConfigChanged;
-        _follower.StateReceived += state => OnStateReceived(_follower.ActiveSocket, state);
+        _follower.StateReceived += (config, state) => OnStateReceived(config, state);
         _follower.ConflictChanged += conflicts => Dispatcher.InvokeAsync(() => SetConflictState(conflicts));
-        _follower.ScheduleReceived += sched => OnScheduleReceived(_follower.ActiveSocket, sched);
+        _follower.ScheduleReceived += (config, sched) => OnScheduleReceived(config, sched);
         // ⚠️ InvokeAsync 而非 Invoke：WS 重连失败会在线程池上同步回调 StatusChanged，
         // 而 Loaded/RaiseEvent 的同步初始化链可能尚未让出 UI 线程——
         // Invoke 会在这里与 awaiting continuation 互相等待（死锁实测踩过）。
-        _follower.StatusChanged += status => Dispatcher.InvokeAsync(() =>
+        _follower.StatusChanged += (config, status) => Dispatcher.InvokeAsync(() =>
         {
-            if (!_schedulerRunning) SchedulerStateText.Text = status;
+            if (config == _follower.ActiveConfig && !_schedulerRunning)
+                SchedulerStateText.Text = status;
         });
         Loaded += (_, _) =>
         {
@@ -107,9 +119,14 @@ public partial class DashboardPage : UserControl
             try
             {
                 if (!IsLoaded) return;
+
+                // 切换来源后丢弃旧调度器的权威状态。
+                _lastState = null;
+                _lastStateConfig = null;
+                SetScheduler(null, null);
+
                 var entry = GlobalAccountContext.Instance.Current;
                 if (entry is null) return;
-                SetScheduler(null, null);
                 await RefreshTodayStatsAsync(StatsSchedulers(entry));
                 SetDevice(await TryGetDeviceAsync());
             }
@@ -124,6 +141,7 @@ public partial class DashboardPage : UserControl
     {
         _follower.Unbind();
         _lastState = null;
+        _lastStateConfig = null;
         _serviceOk = false;
         SetScheduler(null, null);
     }
@@ -424,6 +442,17 @@ public partial class DashboardPage : UserControl
             ShowEmpty("未选择账号", ctx.Error ?? (ctx.Accounts.Count > 0
                 ? "在资产页选择账号后展示概况" : "正在探测后端…"));
         }
+        else
+        {
+            // 绘卷宽限缓存绑定账号：归属变化即失效，不展示上一账号数值。
+            var owner = $"{entry.Config}\n{entry.RoleKey}";
+            if (_lastScrollBoardOwner != owner)
+            {
+                _lastScrollBoardOwner = null;
+                _lastScrollBoard = null;
+                _lastScrollBoardOk = DateTime.MinValue;
+            }
+        }
         if (!await RefreshEnvironmentAsync() || refresh != _refresh || version != ctx.AuthVersion) return;
         if (IsLoaded) _ = LoadFosterDashAsync();
         if (entry is null) return;
@@ -471,10 +500,30 @@ public partial class DashboardPage : UserControl
     /// 保证总分/剩余与碎片库存来自同一时点——一半新一半旧比全部旧更误导。</summary>
     private OasHuijuanApi.HuijuanBoard? _lastScrollBoard;
 
+    /// <summary>_lastScrollBoard 的账号归属（Config+RoleKey）；切换账号即失效。</summary>
+    private string? _lastScrollBoardOwner;
+
     private async Task LoadScrollBadgeAsync(AccountEntry? entry)
     {
-        // 没选账号 / 今天还没采样：没有数值来源，如实隐藏
-        if (entry is null || entry.Dates.Count == 0 || entry.Dates[0] != TodayKey)
+        if (entry is null)
+        {
+            _lastScrollBoardOwner = null;
+            _lastScrollBoard = null;
+            _lastScrollBoardOk = DateTime.MinValue;
+            ScrollBadge.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var owner = $"{entry.Config}\n{entry.RoleKey}";
+        if (_lastScrollBoardOwner != owner)
+        {
+            _lastScrollBoardOwner = owner;
+            _lastScrollBoard = null;
+            _lastScrollBoardOk = DateTime.MinValue;
+        }
+
+        // 今天还没采样：没有数值来源，如实隐藏
+        if (entry.Dates.Count == 0 || entry.Dates[0] != TodayKey)
         {
             ScrollBadge.Visibility = Visibility.Collapsed;
             return;
@@ -508,12 +557,13 @@ public partial class DashboardPage : UserControl
         if (boardOk)
         {
             _lastScrollBoardOk = DateTime.Now;
+            _lastScrollBoardOwner = owner;
             _lastScrollBoard = board;
         }
         else
         {
-            // 宽限期沿用上次成功棋盘；没有缓存就无事可展示
-            board = _lastScrollBoard;
+            // 宽限期仅沿用当前账号的成功棋盘；账号切换后缓存已在入口失效。
+            board = _lastScrollBoardOwner == owner ? _lastScrollBoard : null;
         }
         var anyActive = boardOk && (
             board!.Active ||
@@ -712,9 +762,17 @@ public partial class DashboardPage : UserControl
             ? Color.FromRgb(0x16, 0xA3, 0x4A) : Color.FromRgb(0xDC, 0x45, 0x45));
         OasServiceText.Text = label;
         _serviceOk = ok && GlobalAccountContext.Instance.Current is not null;
-        StartBtn.IsEnabled = _serviceOk && !_schedulerRunning;
-        StopBtn.IsEnabled = _serviceOk && _schedulerRunning;
+        RefreshStartStopButtons();
         RecomputeReminders();
+    }
+
+    /// <summary>启停按钮可用性统一重算：服务正常、无设备冲突、无操作处理中，
+    /// 且符合当前运行态。所有状态变化路径都经此收口，WS 消息不得绕过冲突/处理中禁用。</summary>
+    private void RefreshStartStopButtons()
+    {
+        var canOperate = _serviceOk && !_inConflict && !_opInFlight;
+        StartBtn.IsEnabled = canOperate && !_schedulerRunning;
+        StopBtn.IsEnabled = canOperate && _schedulerRunning;
     }
 
     private void SetDevice(DeviceCurrent? dev)
@@ -736,38 +794,42 @@ public partial class DashboardPage : UserControl
 
     // ==================== 调度器（WS 实时） ====================
 
-    private void OnStateReceived(OasScriptSocket? source, string state)
+    private void OnStateReceived(string config, string state)
     {
         Dispatcher.InvokeAsync(() =>
         {
-            if (source is null || source != _follower.ActiveSocket) return;
+            // 来源随事件传出并在 UI 线程复核：排队期间来源已切换的旧状态直接丢弃。
+            if (config != _follower.ActiveConfig) return;
             _lastState = state;
+            _lastStateConfig = config;
             SetScheduler(state, null);
         });
     }
 
     private void SetConflictState(IReadOnlyList<string> conflicts)
     {
+        _inConflict = conflicts.Count > 0;
         if (conflicts.Count == 0)
         {
-            SetScheduler(_lastState, null);
+            // 清除冲突标志后按当前来源的权威状态重算。
+            SetScheduler(_lastStateConfig == _follower.ActiveConfig ? _lastState : null, null);
             return;
         }
+
         _schedulerRunning = false;
         SchedulerDot.Fill = new SolidColorBrush(Color.FromRgb(0xD9, 0x77, 0x06));
         SchedulerStateText.Text = $"设备冲突：{string.Join("、", conflicts)}";
-        StartBtn.IsEnabled = false;
-        StopBtn.IsEnabled = false;
+        RefreshStartStopButtons();
         CurrentTaskName.Text = "检测到多个调度器运行";
         CurrentTaskDetail.Text = "同一模拟器只允许一个调度器执行";
     }
 
-    private void OnScheduleReceived(OasScriptSocket? source, ScheduleData sched)
+    private void OnScheduleReceived(string config, ScheduleData sched)
     {
         Dispatcher.InvokeAsync(() =>
         {
-            if (source is null || source != _follower.ActiveSocket) return;
-            SetScheduler(_lastState, sched);
+            if (config != _follower.ActiveConfig) return;
+            SetScheduler(_lastStateConfig == config ? _lastState : null, sched);
 
             // 今日待执行 = pending + waiting
             TodayPendingText.Text = (sched.Pending.Count + sched.Waiting.Count).ToString("N0");
@@ -811,16 +873,14 @@ public partial class DashboardPage : UserControl
     private static int Min(int a, int b) => a < b ? a : b;
 
     /// <summary>调度器状态（state 优先，其次从队列推断）。</summary>
-    /// <summary>最近一次 WS {"state":...} 的权威状态（schedule 消息复用）。</summary>
-    private string? _lastState;
-
     private void SetScheduler(string? state, ScheduleData? sched)
     {
         // ★ state 为 null（schedule 消息）时用缓存的上次权威状态；
         //   绝不能从 sched.Running 推断——后端 running 槽位语义是
         //   「下一个要跑的任务」，停止时也有值，会导致停止后仍显示运行中。
+        //   权威缓存只对产生它的 config 有效，切换来源后不得复用旧状态。
         var active = _follower.ActiveConfig;
-        var effectiveState = state ?? _lastState;
+        var effectiveState = state ?? (_lastStateConfig == active ? _lastState : null);
         var running = effectiveState is not null
             ? effectiveState.Contains("RUNNING", StringComparison.OrdinalIgnoreCase)
             : sched?.Running is not null && sched.Running.Name.Length > 0
@@ -834,8 +894,7 @@ public partial class DashboardPage : UserControl
         SchedulerStateText.Text = active.Length > 0
             ? $"{active} · {(running ? "运行中" : "空闲")}"
             : (state ?? "空闲/停止");
-        StartBtn.IsEnabled = _serviceOk && !running;
-        StopBtn.IsEnabled = _serviceOk && running;
+        RefreshStartStopButtons();
 
         // ⚠️ schedule.running 语义 = "调度器下一个要跑的任务"（停止时也有值），
         // 不是"正在执行"。当前任务卡必须结合调度器运行态：
@@ -953,10 +1012,13 @@ public partial class DashboardPage : UserControl
 
     private async void StartBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (!_serviceOk || GlobalAccountContext.Instance.Current is not { } entry) return;
+        if (_inConflict || _opInFlight
+            || !_serviceOk || GlobalAccountContext.Instance.Current is not { } entry) return;
+
+        _opInFlight = true;
+        RefreshStartStopButtons();
         var target = StartStopTarget(_follower, entry);
         var refresh = _refresh;
-        StartBtn.IsEnabled = false;
         try
         {
             var (ok, body) = await OasApi.StartScriptAsync(target);
@@ -971,17 +1033,21 @@ public partial class DashboardPage : UserControl
         }
         finally
         {
-            if (refresh == _refresh) StartBtn.IsEnabled = _serviceOk && !_schedulerRunning;
+            _opInFlight = false;
+            RefreshStartStopButtons();
         }
     }
 
     private async void StopBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (!_serviceOk || GlobalAccountContext.Instance.Current is not { } entry) return;
+        if (_inConflict || _opInFlight
+            || !_serviceOk || GlobalAccountContext.Instance.Current is not { } entry) return;
+
+        _opInFlight = true;
+        RefreshStartStopButtons();
         // 与启动同目标：停止的是当前跟随（正在运行）的调度器
         var target = StartStopTarget(_follower, entry);
         var refresh = _refresh;
-        StopBtn.IsEnabled = false;
         try
         {
             var (ok, body) = await OasApi.StopScriptAsync(target);
@@ -996,7 +1062,8 @@ public partial class DashboardPage : UserControl
         }
         finally
         {
-            if (refresh == _refresh) StopBtn.IsEnabled = _serviceOk && _schedulerRunning;
+            _opInFlight = false;
+            RefreshStartStopButtons();
         }
     }
 
@@ -1068,8 +1135,14 @@ public partial class DashboardPage : UserControl
 
     private static string ShortTime(string raw)
     {
-        var sp = raw.Split(' ');
-        return sp.Length > 1 ? sp[1][..8] : raw;
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+
+        var separator = raw.IndexOf(' ');
+        if (separator < 0 || separator == raw.Length - 1) return raw;
+
+        // 短格式（如 9:00）原样保留；带毫秒的长格式截到 HH:mm:ss。
+        var time = raw[(separator + 1)..];
+        return time.Length > 8 ? time[..8] : time;
     }
 
     private static string FormatDuration(double seconds)

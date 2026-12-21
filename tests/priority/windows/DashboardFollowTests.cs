@@ -12,6 +12,7 @@ namespace PriorityRegression;
 internal static class DashboardFollowTests
 {
     private static readonly List<string> StartStopPaths = [];
+    private static readonly List<string> UnknownPaths = [];
 
     internal static async Task Run()
     {
@@ -70,7 +71,7 @@ internal static class DashboardFollowTests
             var refreshField = typeof(DashboardPage)
                 .GetField("_refresh", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
             refreshField.SetValue(page, (int)refreshField.GetValue(page)! + 1);
-            Call(page, "Page_Unloaded", page, new RoutedEventArgs());
+            UnloadPage(page);
             window.Close();
         }
     }
@@ -109,6 +110,15 @@ internal static class DashboardFollowTests
     /// roles 返回与 SetAccounts 一致的角色，避免加载覆盖后清空 Current。</summary>
     private sealed class AcceptingBackend : HttpMessageHandler
     {
+        private static OasResourceApi.AggregatedRole Aggregated(string config)
+        {
+            var entry = AccountTests.B with { Config = config };
+            var role = new OasResourceApi.RoleInfo(entry.RoleKey, entry.Name, entry.Level,
+                "test", entry.ServerName, entry.ShortId, "0", "2026-12-11", entry.Dates);
+            return new OasResourceApi.AggregatedRole(config, entry.RoleKey, role, entry.Dates,
+                ["config-a", "御灵"], "2026-12-11");
+        }
+
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken token)
         {
@@ -120,8 +130,11 @@ internal static class DashboardFollowTests
             }
             if (path == "/config_list")
                 return Task.FromResult(FakeBackend.Json(new[] { "config-a", "御灵" }));
+            if (path == "/resource/accounts")
+                return Task.FromResult(FakeBackend.Json(new[] { Aggregated("config-a"), Aggregated("御灵") }));
             if (path.EndsWith("/roles"))
             {
+                // 聚合账号成功后不再调用此兼容端点。
                 var config = Uri.UnescapeDataString(path.Split('/')[2]);
                 var entry = config == "御灵"
                     ? AccountTests.B with { Config = "御灵" }
@@ -132,6 +145,8 @@ internal static class DashboardFollowTests
             }
             if (path.EndsWith("/state"))
                 return Task.FromResult(FakeBackend.Json(new { state = "IDLE" }));
+            // 页面附带刷新端点不是本测试断言对象，保留空响应并记录未知路径供排查。
+            UnknownPaths.Add(path);
             return Task.FromResult(FakeBackend.Json(new { }));
         }
     }

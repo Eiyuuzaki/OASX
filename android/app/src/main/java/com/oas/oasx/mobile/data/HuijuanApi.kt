@@ -57,7 +57,7 @@ object HuijuanApi {
     }
 
     suspend fun board(config: String): Board =
-        Api.getJsonOrThrow("/huijuan/" + enc(config))
+        Api.getJsonOrThrow("/huijuan/" + Api.pathSegment(config))
 
     /// 是否处于活动期：只要有一个卷的 end_text 晚于现在即算。
     /// 后端 end_text 形如 "2026-10-30 23:59"。
@@ -78,14 +78,12 @@ object HuijuanApi {
                 val fmt = java.text.SimpleDateFormat(p, java.util.Locale.US)
                 fmt.isLenient = false
                 return fmt.parse(text.trim())
-            } catch (e: Exception) {
+            } catch (e: java.text.ParseException) {
                 // 换下一个格式
             }
         }
         return null
     }
-
-    private fun enc(s: String): String = java.net.URLEncoder.encode(s, "UTF-8")
 
     /// 碎片上交折算：大=100 / 中=20 / 小=10，其余 1:1（实测口径）。
     fun fragmentWeight(name: String): Int = when {

@@ -24,6 +24,15 @@ public partial class ErrorPage : UserControl
     /// <summary>当前打开的详情（复制/保存用）。</summary>
     private OasErrorApi.ErrorDetail? _current;
 
+    /// <summary>使过期的详情和截图加载结果失效。</summary>
+    private long _selectionGeneration;
+
+    /// <summary>使过期的列表刷新结果失效（连点刷新/切范围时旧响应不得覆盖新列表）。</summary>
+    private long _refreshGeneration;
+
+    /// <summary>删除在途互斥：单条删除与批量清理不得并发，期间禁用删除按钮。</summary>
+    private bool _deleteInFlight;
+
     public ErrorPage()
     {
         InitializeComponent();
@@ -48,7 +57,16 @@ public partial class ErrorPage : UserControl
 
     private async Task RefreshAsync()
     {
+        var selectedId = (ErrorList.SelectedItem as ErrorRow)?.Id;
+        var generation = ++_refreshGeneration;
+
         var items = await OasErrorApi.ListAsync(CurrentScript());
+
+        if (generation != _refreshGeneration)
+        {
+            return;
+        }
+
         var rows = items.Select(x => new ErrorRow
         {
             Id = x.Id,
@@ -62,23 +80,44 @@ public partial class ErrorPage : UserControl
         EmptyText.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         CountText.Text = rows.Count == 0 ? "" : $"{rows.Count} 条";
 
-        if (rows.Count > 0 && ErrorList.SelectedIndex < 0)
+        if (rows.Count > 0)
         {
-            ErrorList.SelectedIndex = 0;
+            // 按记录 Id 恢复刷新前的选中行（触发 SelectionChanged 重载详情，
+            // 保证详情与新列表一致）；原选中行已不存在时回退首项。
+            var selectedIndex = -1;
+
+            if (selectedId is not null)
+            {
+                selectedIndex = rows.FindIndex(x => Equals(x.Id, selectedId));
+            }
+
+            ErrorList.SelectedIndex = selectedIndex >= 0 ? selectedIndex : 0;
         }
-        else if (rows.Count == 0)
+        else
         {
+            ErrorList.SelectedIndex = -1;
+
+            _selectionGeneration++;
+            _current = null;
+
             DetailTitle.Text = "没有错误记录";
             DetailMeta.Text = "运行异常时后端会自动归档";
             LogText.Text = "";
             ImagePanel.Children.Clear();
+
+            CopyLogButton.IsEnabled = false;
+            SaveLogButton.IsEnabled = false;
+            SaveAllImagesButton.IsEnabled = false;
+            DeleteButton.IsEnabled = false;
         }
     }
 
     private async void ErrorList_SelectionChanged(object sender,
         SelectionChangedEventArgs e)
     {
+        var generation = ++_selectionGeneration;
         if (ErrorList.SelectedItem is not ErrorRow row) return;
+
         DetailTitle.Text = "加载中…";
         DetailMeta.Text = "";
         LogText.Text = "";
@@ -90,12 +129,20 @@ public partial class ErrorPage : UserControl
         DeleteButton.IsEnabled = false;
 
         var detail = await OasErrorApi.DetailAsync(row.Id);
+        if (generation != _selectionGeneration
+            || !ReferenceEquals(ErrorList.SelectedItem, row))
+        {
+            return;
+        }
+
         if (detail is null)
         {
             DetailTitle.Text = "详情加载失败";
             DetailMeta.Text = "后端未返回内容";
             return;
         }
+
+        if (detail.Id != row.Id) return;
 
         DetailTitle.Text = (detail.ScriptName ?? "未知脚本")
                            + " · " + detail.Time.Replace('T', ' ');
@@ -109,10 +156,16 @@ public partial class ErrorPage : UserControl
         SaveAllImagesButton.IsEnabled = detail.Images.Count > 0;
         DeleteButton.IsEnabled = true;
 
-        // 截图：逐张加载
+        // 截图：逐张加载，结果返回后确认仍是当前选中记录。
         foreach (var img in detail.Images)
         {
             var (bmp, err) = await LoadImageAsync(detail.Id, img.Name);
+            if (generation != _selectionGeneration
+                || !ReferenceEquals(ErrorList.SelectedItem, row))
+            {
+                return;
+            }
+
             if (bmp is null)
             {
                 ImagePanel.Children.Add(new TextBlock
@@ -142,97 +195,148 @@ public partial class ErrorPage : UserControl
     /// <summary>删除当前选中的错误记录。</summary>
     private async void Delete_Click(object sender, RoutedEventArgs e)
     {
+        if (_deleteInFlight) return;
         if (_current is not OasErrorApi.ErrorDetail detail) return;
+
+        if (ErrorList.SelectedItem is not ErrorRow selectedRow
+            || selectedRow.Id != detail.Id)
+        {
+            System.Windows.MessageBox.Show(
+                "当前详情与选中的错误记录不一致，请重新选择记录后再删除。",
+                "删除错误记录", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
         var confirm = System.Windows.MessageBox.Show(
-            $"确定删除这条错误记录吗？\n\n{detail.Time.Replace('T', ' ')}\n"
+            $"确定删除这条错误记录吗？\n\n记录 Id：{detail.Id}\n"
+            + $"{detail.Time.Replace('T', ' ')}\n"
             + $"日志 {detail.Log?.Content.Length ?? 0} 字符 · 截图 {detail.Images.Count} 张\n\n"
             + "删除后不可恢复。",
             "删除错误记录", MessageBoxButton.YesNo, MessageBoxImage.Warning);
         if (confirm != MessageBoxResult.Yes) return;
 
-        OasErrorApi.DeleteResult res;
-        try
-        {
-            res = await OasErrorApi.DeleteAsync(detail.Id);
-        }
-        catch (Exception ex)
+        if (_current is not OasErrorApi.ErrorDetail current
+            || current.Id != detail.Id
+            || ErrorList.SelectedItem is not ErrorRow currentRow
+            || currentRow.Id != detail.Id)
         {
             System.Windows.MessageBox.Show(
-                $"删除失败：{OasErrorApi.DescribeError(ex)}", "删除错误记录",
-                MessageBoxButton.OK, MessageBoxImage.Error);
+                "当前详情与选中的错误记录不一致，请重新选择记录后再删除。",
+                "删除错误记录", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        if (res.Deleted == 0)
-        {
-            System.Windows.MessageBox.Show("删除失败：后端未确认删除。", "删除错误记录",
-                MessageBoxButton.OK, MessageBoxImage.Error);
-            return;
-        }
-        _current = null;
-        DetailTitle.Text = "已删除";
-        DetailMeta.Text = "";
-        LogText.Text = "";
-        ImagePanel.Children.Clear();
+
+        _deleteInFlight = true;
         DeleteButton.IsEnabled = false;
-        await RefreshAsync();
+        try
+        {
+            OasErrorApi.DeleteResult res;
+            try
+            {
+                res = await OasErrorApi.DeleteAsync(detail.Id);
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show(
+                    $"删除失败：{OasErrorApi.DescribeError(ex)}", "删除错误记录",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+            if (res.Deleted == 0)
+            {
+                System.Windows.MessageBox.Show("删除失败：后端未确认删除。", "删除错误记录",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+            // 删除在途期间用户可能已切换选中项：仅当当前详情仍是被删记录时才清理面板，
+            // 不覆盖新选择；列表刷新照常执行并按 Id 恢复选中行。
+            if (ReferenceEquals(_current, detail))
+            {
+                _current = null;
+                DetailTitle.Text = "已删除";
+                DetailMeta.Text = "";
+                LogText.Text = "";
+                ImagePanel.Children.Clear();
+                DeleteButton.IsEnabled = false;
+            }
+
+            await RefreshAsync();
+        }
+        finally
+        {
+            _deleteInFlight = false;
+            DeleteButton.IsEnabled = _current is not null;
+        }
     }
 
     /// <summary>批量清理：按保留天数删除历史错误记录。</summary>
     private async void Cleanup_Click(object sender, RoutedEventArgs e)
     {
+        if (_deleteInFlight) return;
+
         var dlg = new CleanupDialog { Owner = Window.GetWindow(this) };
         if (dlg.ShowDialog() != true) return;
 
-        if (dlg.DeleteAll)
+        _deleteInFlight = true;
+        DeleteButton.IsEnabled = false;
+        try
         {
-            // 全部清空不受当前范围筛选影响，必须统计后端全部记录。
-            OasErrorApi.DeleteResult all;
-            try
+            if (dlg.DeleteAll)
             {
-                var counted = await OasErrorApi.CountAllAsync();
-                var scope = counted switch
+                // 全部清空不受当前范围筛选影响，必须统计后端全部记录。
+                OasErrorApi.DeleteResult all;
+                try
                 {
-                    null => "全部错误记录（暂时无法获取总数）",
-                    { Complete: true } c => $"全部 {c.Count} 条错误记录",
-                    { } c => $"全部错误记录（至少 {c.Count} 条）",
-                };
+                    var counted = await OasErrorApi.CountAllAsync();
+                    var scope = counted switch
+                    {
+                        null => "全部错误记录（暂时无法获取总数）",
+                        { Complete: true } c => $"全部 {c.Count} 条错误记录",
+                        { } c => $"全部错误记录（至少 {c.Count} 条）",
+                    };
+                    var confirm = System.Windows.MessageBox.Show(
+                        $"确定要清空{scope}吗？\n\n"
+                        + "包含所有脚本、所有日期的日志与截图，删除后不可恢复。",
+                        "清空错误记录", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                    if (confirm != MessageBoxResult.Yes) return;
+
+                    all = await OasErrorApi.DeleteManyAsync(confirmAll: true);
+                }
+                catch (Exception ex)
+                {
+                    ReportFailure(ex, "清空");
+                    return;
+                }
+                ReportDeleted(all, "清空");
+            }
+            else
+            {
+                var days = dlg.KeepDays;
                 var confirm = System.Windows.MessageBox.Show(
-                    $"确定要清空{scope}吗？\n\n"
-                    + "包含所有脚本、所有日期的日志与截图，删除后不可恢复。",
-                    "清空错误记录", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                    $"确定删除 {days} 天前的错误记录吗？\n\n"
+                    + $"最近 {days} 天的记录会保留，删除后不可恢复。",
+                    "清理错误记录", MessageBoxButton.YesNo, MessageBoxImage.Question);
                 if (confirm != MessageBoxResult.Yes) return;
 
-                all = await OasErrorApi.DeleteManyAsync(confirmAll: true);
+                OasErrorApi.DeleteResult res;
+                try
+                {
+                    res = await OasErrorApi.DeleteManyAsync(olderThanDays: days);
+                }
+                catch (Exception ex)
+                {
+                    ReportFailure(ex, $"清理 {days} 天前");
+                    return;
+                }
+                ReportDeleted(res, $"清理 {days} 天前");
             }
-            catch (Exception ex)
-            {
-                ReportFailure(ex, "清空");
-                return;
-            }
-            ReportDeleted(all, "清空");
+            await RefreshAsync();
         }
-        else
+        finally
         {
-            var days = dlg.KeepDays;
-            var confirm = System.Windows.MessageBox.Show(
-                $"确定删除 {days} 天前的错误记录吗？\n\n"
-                + $"最近 {days} 天的记录会保留，删除后不可恢复。",
-                "清理错误记录", MessageBoxButton.YesNo, MessageBoxImage.Question);
-            if (confirm != MessageBoxResult.Yes) return;
-
-            OasErrorApi.DeleteResult res;
-            try
-            {
-                res = await OasErrorApi.DeleteManyAsync(olderThanDays: days);
-            }
-            catch (Exception ex)
-            {
-                ReportFailure(ex, $"清理 {days} 天前");
-                return;
-            }
-            ReportDeleted(res, $"清理 {days} 天前");
+            _deleteInFlight = false;
+            DeleteButton.IsEnabled = _current is not null;
         }
-        await RefreshAsync();
     }
 
     private static void ReportFailure(Exception ex, string action)
@@ -417,6 +521,7 @@ public partial class ErrorPage : UserControl
         var ok = 0;
         var fail = 0;
         string? firstError = null;
+        var usedPaths = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var img in detail.Images)
         {
             try
@@ -427,7 +532,16 @@ public partial class ErrorPage : UserControl
                     safe = safe.Replace(ch, '_');
                 safe = safe.Replace("..", "_").Trim(' ', '.');
                 if (string.IsNullOrEmpty(safe)) safe = $"image_{ok}.png";
+                // 重名不覆盖：与目标目录已有文件及本批已分配名冲突时加序号后缀
+                var extension = System.IO.Path.GetExtension(safe);
+                var nameWithoutExtension = System.IO.Path.GetFileNameWithoutExtension(safe);
                 var path = System.IO.Path.Combine(dlg.FolderName, safe);
+                var suffix = 1;
+                while (System.IO.File.Exists(path) || !usedPaths.Add(path))
+                {
+                    path = System.IO.Path.Combine(dlg.FolderName, $"{nameWithoutExtension} ({suffix}){extension}");
+                    suffix++;
+                }
                 await System.IO.File.WriteAllBytesAsync(path, bytes);
                 ok++;
             }

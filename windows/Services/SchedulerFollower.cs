@@ -21,10 +21,20 @@ namespace OASX.Services;
 public sealed class SchedulerFollower : IDisposable
 {
     private readonly object _gate = new();
+
+    /// <summary>仅供回归测试在 OnState 两段锁之间注入 Rebind，
+    /// 验证过期冲突不回推；生产恒为 null。</summary>
+    private static Action? OnStateBetweenSegmentsForTest;
     private Dictionary<string, OasScriptSocket> _sockets = [];
+    private List<string> _bindOrder = [];
     private readonly HashSet<string> _running = [];
     private readonly Dictionary<string, string?> _serials = [];
     private IReadOnlyList<string> _conflicts = [];
+    // 订阅方最后一次实际收到的冲突集合。OnState 第一段锁可能已把 _conflicts
+    // 算出为 [] 但通知要等第二段锁复验后才发出；若期间 Rebind 按 _conflicts
+    // 判定，会误以为订阅方已收到清空而漏发 ConflictChanged([])。故统一以
+    // 本字段跟踪已通知态：Rebind/Unbind 清空时据此决定是否需要补发清空通知。
+    private IReadOnlyList<string> _notifiedConflicts = [];
     private string? _sticky;
     private string _canonical = "";
     private string _active = "";
@@ -57,8 +67,9 @@ public sealed class SchedulerFollower : IDisposable
     /// <summary>绑定列表或 canonical 变化时通知（页面重取 Schedulers 比对）。</summary>
     public event Action? EffectiveConfigChanged;
 
-    /// <summary>active 调度器的 {"state":…} 消息。</summary>
-    public event Action<string>? StateReceived;
+    /// <summary>active 调度器的 {"state":…} 消息，附带来源 config——
+    /// 状态归属在锁内判定并随事件传出，订阅方不得事后用 ActiveSocket 猜来源。</summary>
+    public event Action<string, string>? StateReceived;
     public event Action<IReadOnlyList<string>>? ConflictChanged;
 
     /// <summary>当前同设备冲突的调度器。</summary>
@@ -67,11 +78,11 @@ public sealed class SchedulerFollower : IDisposable
         get { lock (_gate) return _conflicts; }
     }
 
-    /// <summary>active 调度器的 {"schedule":…} 消息。</summary>
-    public event Action<ScheduleData>? ScheduleReceived;
+    /// <summary>active 调度器的 {"schedule":…} 消息，附带来源 config。</summary>
+    public event Action<string, ScheduleData>? ScheduleReceived;
 
-    /// <summary>active 调度器的连接状态文案（诊断用）。</summary>
-    public event Action<string>? StatusChanged;
+    /// <summary>active 调度器的连接状态文案（诊断用），附带来源 config。</summary>
+    public event Action<string, string>? StatusChanged;
 
     /// <summary>绑定该角色的全部调度器。列表内容与已绑定一致时为幂等。
     /// 变化时整组重建（旧 socket 全部 Stop），运行态清零；粘性仅在
@@ -80,35 +91,55 @@ public sealed class SchedulerFollower : IDisposable
     public void Rebind(IReadOnlyList<string> schedulers, string canonical)
     {
         List<OasScriptSocket> retire = [];
+        List<string> ordered;
+        var orderOnly = false;
+        var conflictsCleared = false;
         lock (_gate)
         {
             if (_disposed) return;
-            var ordered = schedulers.Distinct().ToList();
-            var same = _canonical == canonical &&
-                _sockets.Keys.OrderBy(k => k, StringComparer.Ordinal)
-                    .SequenceEqual(ordered.OrderBy(k => k, StringComparer.Ordinal));
-            if (same) return;
-            Log($"Rebind: {string.Join(",", ordered)} canonical={canonical} (旧 sticky={_sticky})");
-            retire = _sockets.Values.ToList();
-            _sockets = [];
-            _running.Clear();
-            _serials.Clear();
-            _conflicts = [];
-            _canonical = canonical;
-            _active = "";
-            if (_sticky is not { Length: > 0 } || !ordered.Contains(_sticky)) _sticky = null;
-            foreach (var config in ordered)
+            ordered = schedulers.Distinct().ToList();
+            var sameSet = new HashSet<string>(_bindOrder).SetEquals(ordered);
+            if (sameSet && _canonical == canonical && _bindOrder.SequenceEqual(ordered)) return;
+            if (sameSet)
             {
-                var socket = new OasScriptSocket();
-                var captured = config;
-                socket.StructuredStateReceived += state => OnState(captured, state);
-                socket.ScheduleReceived += sched => OnSchedule(captured, sched);
-                socket.StatusChanged += status => OnStatus(captured, status);
-                _sockets[config] = socket;
+                // 集合未变（仅顺序或 canonical 变化）：socket 按 config 持有，
+                // 不重建，只更新绑定顺序与 canonical 后重算 active。
+                _bindOrder = ordered;
+                _canonical = canonical;
+                orderOnly = true;
+            }
+            else
+            {
+                Log($"Rebind: {string.Join(",", ordered)} canonical={canonical} (旧 sticky={_sticky})");
+                conflictsCleared = _notifiedConflicts.Count > 0;
+                retire = _sockets.Values.ToList();
+                _sockets = [];
+                _bindOrder = ordered;
+                _running.Clear();
+                _serials.Clear();
+                _conflicts = [];
+                _notifiedConflicts = [];
+                _canonical = canonical;
+                _active = "";
+                if (_sticky is not { Length: > 0 } || !ordered.Contains(_sticky)) _sticky = null;
+                foreach (var config in ordered)
+                {
+                    var socket = new OasScriptSocket();
+                    var captured = config;
+                    socket.StructuredStateReceived += state => OnState(captured, socket, state);
+                    socket.ScheduleReceived += sched => OnSchedule(captured, socket, sched);
+                    socket.StatusChanged += status => OnStatus(captured, socket, status);
+                    _sockets[config] = socket;
+                }
             }
         }
+        if (orderOnly)
+        {
+            ComputeActive();
+            return;
+        }
         foreach (var socket in retire) socket.Stop();
-        foreach (var config in schedulers)
+        foreach (var config in ordered)
         {
             lock (_gate)
             {
@@ -116,6 +147,8 @@ public sealed class SchedulerFollower : IDisposable
             }
         }
         ComputeActive();
+        // 重建清空了冲突集合：通知订阅方解除冲突标志（否则换账号后启停按钮持续禁用）。
+        if (conflictsCleared) ConflictChanged?.Invoke([]);
     }
 
     /// <summary>解除全部绑定（页面卸载/清空账号）。</summary>
@@ -127,9 +160,11 @@ public sealed class SchedulerFollower : IDisposable
             if (_sockets.Count == 0 && _active.Length == 0) return;
             retire = _sockets.Values.ToList();
             _sockets = [];
+            _bindOrder = [];
             _running.Clear();
             _serials.Clear();
             _conflicts = [];
+            _notifiedConflicts = [];
             _sticky = null;
             _canonical = "";
             _active = "";
@@ -151,29 +186,41 @@ public sealed class SchedulerFollower : IDisposable
         get { lock (_gate) return _sockets.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList(); }
     }
 
-    private void OnState(string config, SchedulerState state)
+    private void OnState(string config, OasScriptSocket sender, SchedulerState state)
     {
         var isRunning = state.State.Contains("RUNNING", StringComparison.OrdinalIgnoreCase);
         IReadOnlyList<string> conflicts;
+        bool changed;
         lock (_gate)
         {
-            if (!_sockets.ContainsKey(config)) return;
+            if (!_sockets.TryGetValue(config, out var current) || !ReferenceEquals(current, sender)) return;
             _serials[config] = state.Serial;
             if (isRunning) _running.Add(config); else _running.Remove(config);
             conflicts = ComputeConflictsLocked();
-        }
-        Log($"OnState {config} state={state.State} serial={state.Serial ?? "?"} isRunning={isRunning}");
-        ComputeActive();
-        bool changed;
-        bool forward;
-        lock (_gate)
-        {
+            // 复验、计算与赋值同一把锁内完成：Rebind 落在锁外间隙时旧冲突不会写回。
             changed = !_conflicts.SequenceEqual(conflicts);
             _conflicts = conflicts;
-            forward = _active == config;
         }
-        if (forward) StateReceived?.Invoke(state.State);
-        if (changed) ConflictChanged?.Invoke(conflicts);
+        Log($"OnState {config} state={state.State} serial={state.Serial ?? "?"} isRunning={isRunning}");
+        OnStateBetweenSegmentsForTest?.Invoke();
+        ComputeActive();
+        bool forward;
+        bool notifyConflict;
+        IReadOnlyList<string> currentConflicts;
+        lock (_gate)
+        {
+            var stillCurrent = _sockets.TryGetValue(config, out var current)
+                && ReferenceEquals(current, sender);
+            forward = stillCurrent && _active == config;
+            currentConflicts = _conflicts;
+            // 第二段锁复验：Rebind 已在间隙清空冲突并发出清空通知时，
+            // 本次捕获的过期 conflicts 不得再推给订阅方；状态未被
+            // 改动（仍与捕获值相等）才按当前快照通知。
+            notifyConflict = stillCurrent && changed && _conflicts.SequenceEqual(conflicts);
+            if (notifyConflict) _notifiedConflicts = currentConflicts;
+        }
+        if (forward) StateReceived?.Invoke(config, state.State);
+        if (notifyConflict) ConflictChanged?.Invoke(currentConflicts);
     }
 
     private IReadOnlyList<string> ComputeConflictsLocked() =>
@@ -201,24 +248,28 @@ public sealed class SchedulerFollower : IDisposable
         }
     }
 
-    private void OnSchedule(string config, ScheduleData sched)
+    private void OnSchedule(string config, OasScriptSocket sender, ScheduleData sched)
     {
         bool forward;
         lock (_gate)
         {
-            forward = _active == config;
+            forward = _sockets.TryGetValue(config, out var current)
+                && ReferenceEquals(current, sender)
+                && _active == config;
         }
-        if (forward) ScheduleReceived?.Invoke(sched);
+        if (forward) ScheduleReceived?.Invoke(config, sched);
     }
 
-    private void OnStatus(string config, string status)
+    private void OnStatus(string config, OasScriptSocket sender, string status)
     {
         bool forward;
         lock (_gate)
         {
-            forward = _active == config;
+            forward = _sockets.TryGetValue(config, out var current)
+                && ReferenceEquals(current, sender)
+                && _active == config;
         }
-        if (forward) StatusChanged?.Invoke(status);
+        if (forward) StatusChanged?.Invoke(config, status);
     }
 
     /// <summary>选择状态机：任一 RUNNING → 按绑定顺序第一个（记粘性）；
@@ -232,9 +283,8 @@ public sealed class SchedulerFollower : IDisposable
         lock (_gate)
         {
             next = _running.Count > 0
-                ? _sockets.Keys.Where(_running.Contains)
-                    .OrderBy(k => k, StringComparer.Ordinal).First()
-                : _sticky ?? _canonical;
+            ? _bindOrder.FirstOrDefault(_running.Contains) ?? _sticky ?? _canonical
+            : _sticky ?? _canonical;
             if (next == _active) return;
             _active = next;
             if (_running.Count > 0) _sticky = next;

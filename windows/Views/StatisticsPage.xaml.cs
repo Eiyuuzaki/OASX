@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using OASX.Services;
@@ -30,6 +31,9 @@ public partial class StatisticsPage : UserControl
     private int _dateIndex = -1;
     private bool _suppressDateEvent;
     private OasStatsStream? _stream;
+    private int _loadGen;
+    private int _dayGen;
+    private CancellationTokenSource? _trendCts;
 
     private static string TodayKey => DateTime.Today.ToString("yyyy-MM-dd");
 
@@ -86,17 +90,21 @@ public partial class StatisticsPage : UserControl
     private async void ConfigSelector_SelectionChanged(object sender,
         SelectionChangedEventArgs e)
     {
+        var gen = ++_loadGen;
         if (ConfigSelector.SelectedItem is not string config) return;
         try
         {
-            _dates = await OasStatsApi.GetDatesAsync(config);
+            var dates = await OasStatsApi.GetDatesAsync(config);
+            if (gen != _loadGen || ConfigSelector.SelectedItem as string != config) return;
+
+            _dates = dates;
             _suppressDateEvent = true;
             DateSelector.ItemsSource = _dates;
             _dateIndex = _dates.Count > 0 ? 0 : -1;
             DateSelector.SelectedIndex = _dateIndex;
             _suppressDateEvent = false;
 
-            _ = LoadTrendAsync(config);
+            _ = LoadTrendAsync(config, gen);
 
             if (CurrentDate is string date)
             {
@@ -111,7 +119,11 @@ public partial class StatisticsPage : UserControl
         }
         catch (Exception ex)
         {
-            StatusText.Text = $"加载日期失败：{ex.Message}";
+            _suppressDateEvent = false;
+            if (gen == _loadGen)
+            {
+                StatusText.Text = $"加载日期失败：{ex.Message}";
+            }
         }
     }
 
@@ -174,27 +186,64 @@ public partial class StatisticsPage : UserControl
     /// <summary>加载某天的运行统计并渲染。当日自动订阅 SSE 实时流。</summary>
     private async Task LoadDayAsync(string config, string date)
     {
-        EmptyText.Visibility = Visibility.Collapsed;
-
-        // 流切换：先停旧流
-        _stream?.Stop();
-
-        if (date == TodayKey)
-        {
-            _stream = new OasStatsStream();
-            // ★ SSE 回调在后台线程：必须封送回 UI 线程，否则控件更新不生效
-            _stream.SnapshotReceived += day =>
-                Dispatcher.Invoke(() => ApplyDay(day));
-            _stream.UpdateReceived += upd =>
-                Dispatcher.Invoke(() => ApplyUpdate(upd));
-            _stream.StatusChanged += msg => Dispatcher.Invoke(() => StatusText.Text = msg);
-            _stream.Start(config, date);
-            return;
-        }
-
+        // 日加载用独立代次：与趋势共用 _loadGen 会让同轮趋势结果被误判过期
+        var gen = ++_dayGen;
         try
         {
+            EmptyText.Visibility = Visibility.Collapsed;
+
+            // 流切换：先停旧流
+            _stream?.Stop();
+
+            if (date == TodayKey)
+            {
+                _stream = new OasStatsStream();
+                // ★ SSE 回调在后台线程：必须封送回 UI 线程，否则控件更新不生效
+                _stream.SnapshotReceived += day =>
+                    Dispatcher.Invoke(() =>
+                    {
+                        if (gen != _dayGen
+                        || ConfigSelector.SelectedItem as string != config
+                        || CurrentDate != date)
+                        {
+                            return;
+                        }
+                        ApplyDay(day);
+                    });
+                _stream.UpdateReceived += upd =>
+                    Dispatcher.Invoke(() =>
+                    {
+                        if (gen != _dayGen
+                        || ConfigSelector.SelectedItem as string != config
+                        || CurrentDate != date)
+                        {
+                            return;
+                        }
+                        ApplyUpdate(upd);
+                    });
+                _stream.StatusChanged += msg =>
+                    Dispatcher.Invoke(() =>
+                    {
+                        if (gen != _dayGen
+                        || ConfigSelector.SelectedItem as string != config
+                        || CurrentDate != date)
+                        {
+                            return;
+                        }
+                        StatusText.Text = msg;
+                    });
+                _stream.Start(config, date);
+                return;
+            }
+
             var day = await OasStatsApi.GetDayAsync(config, date);
+            if (gen != _dayGen
+            || ConfigSelector.SelectedItem as string != config
+            || CurrentDate != date)
+            {
+                return;
+            }
+
             if (day is null || day.TotalTaskRunCount == 0)
             {
                 ClearTiles();
@@ -208,7 +257,10 @@ public partial class StatisticsPage : UserControl
         }
         catch (Exception ex)
         {
-            StatusText.Text = $"加载失败：{ex.Message}";
+            if (gen == _dayGen)
+            {
+                StatusText.Text = $"加载失败：{ex.Message}";
+            }
         }
     }
 
@@ -272,6 +324,10 @@ public partial class StatisticsPage : UserControl
     /// <summary>离开页面停流（UserControl 无 OnNavigatedFrom，用 Unloaded）。</summary>
     private void Page_Unloaded(object sender, RoutedEventArgs e)
     {
+        _loadGen++;
+        _dayGen++;
+        _trendCts?.Cancel();
+        // Dispose 由在途 LoadTrendAsync 的 finally 负责。
         _stream?.Stop();
     }
 
@@ -289,26 +345,53 @@ public partial class StatisticsPage : UserControl
 
     /// <summary>加载全部日期的统计并渲染趋势（客户端逐日聚合，
     /// 与 Flutter 端同构——后端无 history 端点）。</summary>
-    private async Task LoadTrendAsync(string config)
+    private async Task LoadTrendAsync(string config, int gen)
     {
+        _trendCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _trendCts = cts;
+
         try
         {
-            StatusText.Text = "趋势加载中…";
+            if (gen == _loadGen)
+            {
+                StatusText.Text = "趋势加载中…";
+            }
+
             var rows = new List<(string Date, double Runtime, int Tasks, int Battles)>();
             foreach (var date in _dates)
             {
-                var day = await OasStatsApi.GetDayAsync(config, date);
+                cts.Token.ThrowIfCancellationRequested();
+                var day = await OasStatsApi.GetDayAsync(config, date, cts.Token);
                 if (day is null) continue;
                 rows.Add((date, day.TotalRuntimeSeconds, day.TotalTaskRunCount, day.TotalBattleCount));
             }
+
+            if (gen != _loadGen || ConfigSelector.SelectedItem as string != config) return;
             RenderTrend(rows);
             StatusText.Text = "";
         }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
         catch (Exception ex)
         {
-            StatusText.Text = $"趋势加载失败：{ex.Message}";
-            EmptyText.Visibility = Visibility.Visible;
-            EmptyText.Text = $"趋势加载失败：{ex.Message}";
+            if (gen == _loadGen)
+            {
+                StatusText.Text = $"趋势加载失败：{ex.Message}";
+                EmptyText.Visibility = Visibility.Visible;
+                EmptyText.Text = $"趋势加载失败：{ex.Message}";
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_trendCts, cts))
+            {
+                _trendCts = null;
+            }
+
+            cts.Dispose();
         }
     }
 
@@ -346,7 +429,7 @@ public partial class StatisticsPage : UserControl
     {
         if (ConfigSelector.SelectedItem is string config && _dates.Count > 0)
         {
-            await LoadTrendAsync(config);
+            await LoadTrendAsync(config, _loadGen);
         }
     }
 
@@ -360,8 +443,24 @@ public partial class StatisticsPage : UserControl
     /// <summary>"2026-10-23 01:40:40.259" → "01:40:40"。</summary>
     private static string ShortTime(string raw)
     {
-        var sp = raw.Split(' ');
-        return sp.Length > 1 ? sp[1][..8] : raw;
+        if (string.IsNullOrEmpty(raw)) return raw;
+        raw = raw.Trim();
+
+        var spaceIndex = raw.LastIndexOf(' ');
+        var timePart = spaceIndex >= 0 ? raw[(spaceIndex + 1)..] : raw;
+        if (timePart.Length >= 8) return timePart[..8];
+
+        if (DateTime.TryParseExact(
+            timePart,
+            ["H:mm:ss", "HH:mm:ss", "H:mm", "HH:mm"],
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.None,
+            out var t))
+        {
+            return t.ToString("HH:mm:ss");
+        }
+
+        return timePart;
     }
 
     /// <summary>秒数 → "49分53秒" / "2时7分" / "49.9分"。</summary>

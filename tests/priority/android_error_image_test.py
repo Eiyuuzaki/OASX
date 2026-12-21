@@ -20,8 +20,9 @@ def main():
         'fun imagePath(id: String, name: String): String',
         'Api.getBytes(imagePath(id, name))',
         'fun describeImageError(e: Throwable): String',
-        '"401" -> "需要重新配对（401）"',
-        '"403" -> "无权访问截图（403）"',
+        '401 -> "需要重新配对（401）"',
+        '403 -> "无权访问截图（403）"',
+        'is Api.RepairGuardException -> "凭据身份不一致，请在设置中重新配对"',
     ]:
         assert token in errors, token
     assert 'fun imageUrl' not in errors

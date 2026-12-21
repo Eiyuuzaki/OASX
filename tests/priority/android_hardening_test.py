@@ -33,10 +33,11 @@ def main():
         'exceedsMessageLimit(text)',
         'webSocket.close(1009, "message exceeds 1 MiB")',
         'bytes.size > MaxMessageBytes',
-        '}.conflate()',
+        '}.buffer(Channel.CONFLATED)',
         'OkHttp 回调前已聚合完整消息',
     ]:
         assert token in socket, token
+    assert '.conflate()' not in socket
     assert socket.index('exceedsMessageLimit(text)') < socket.index('json.parseToJsonElement(text)')
 
     for token in [
@@ -55,7 +56,7 @@ def main():
     assert transfer.index('declaredSize != null && declaredSize > MaxImportBytes') < \
         transfer.index('resolver.openInputStream(uri)')
     assert transfer.index('resolver.openInputStream(uri)') < transfer.index('total > MaxImportBytes')
-    print('PASS: WSS policy, WS size/conflate, and SAF pre-read/streaming 10 MiB checks')
+    print('PASS: WSS policy, WS size/conflated-buffer, and SAF pre-read/streaming 10 MiB checks')
 
 
 if __name__ == "__main__":

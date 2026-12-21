@@ -100,8 +100,13 @@ public partial class HuijuanPage : UserControl
 
     private bool _lastActive;
 
+    /// <summary>加载代次：账号切换/连刷/卸载时使旧响应失效。</summary>
+    private int _loadGen;
+
     private void Page_Unloaded(object sender, RoutedEventArgs e)
     {
+        ++_loadGen;
+
         var ctx = GlobalAccountContext.Instance;
         ctx.CurrentChanged -= OnContextChanged;
         ctx.AccountsLoaded -= OnAccountsLoaded;
@@ -124,13 +129,25 @@ public partial class HuijuanPage : UserControl
 
     private async Task LoadAsync(bool force = false)
     {
+        var loadGen = ++_loadGen;
         var ctx = GlobalAccountContext.Instance;
         if (ctx.Accounts.Count == 0 && !ctx.IsLoading)
         {
             // 直达本页时账号可能尚未加载（启动加载可能仍在进行）
             await ctx.LoadAccountsAsync();
         }
+
+        if (loadGen != _loadGen)
+        {
+            return;
+        }
+
         var entry = ctx.Current;
+        if (loadGen != _loadGen || !ReferenceEquals(ctx.Current, entry))
+        {
+            return;
+        }
+
         if (entry is null)
         {
             AccountNameText.Text = "未选择账号";
@@ -150,6 +167,12 @@ public partial class HuijuanPage : UserControl
         try
         {
             var board = await OasHuijuanApi.GetBoardAsync(entry.Config, force);
+
+            if (loadGen != _loadGen || !ReferenceEquals(ctx.Current, entry))
+            {
+                return;
+            }
+
             if (board is null || !board.Success)
             {
                 SetBadge("读取失败", Brushes.Gray);
@@ -168,7 +191,7 @@ public partial class HuijuanPage : UserControl
             var win = board.Scrolls?.FirstOrDefault();
             WindowText.Text = win is null || string.IsNullOrEmpty(win.BeginText)
                 ? ""
-                : $"{win.BeginText[5..]} → {win.EndText[5..]}";
+                : $"{TrimYear(win.BeginText)} → {TrimYear(win.EndText)}";
             SubtitleText.Text = board.Active
                 ? "本期绘卷进行中——数据来自运行中的游戏客户端（20 秒缓存）"
                 : "本期已结束——显示上一期最终结果";
@@ -211,6 +234,11 @@ public partial class HuijuanPage : UserControl
         }
         catch (Exception ex)
         {
+            if (loadGen != _loadGen || !ReferenceEquals(ctx.Current, entry))
+            {
+                return;
+            }
+
             SetBadge("读取失败", Brushes.Gray);
             EmptyText.Visibility = Visibility.Visible;
             EmptyText.Text = $"读取失败：{ex.Message}";
@@ -316,6 +344,18 @@ public partial class HuijuanPage : UserControl
         6 => "六", 7 => "七", 8 => "八", 9 => "九", 10 => "十",
         _ => n.ToString(),
     };
+
+    /// <summary>去掉日期串的年份前缀（"2026-11-08 …" → "11-08 …"）；
+    /// 短于 5 字符时保留原文，空值返回空串——直接 [5..] 切片会对短串抛异常。</summary>
+    private static string TrimYear(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return "";
+        }
+
+        return text.Length >= 5 ? text[5..] : text;
+    }
 
     /// <summary>数字压缩：≥1 万用"万"（20,700,000 → 2070万）。</summary>
     private static string Compact(long value)

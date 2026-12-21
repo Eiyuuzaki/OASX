@@ -18,6 +18,7 @@ internal static class Program
     internal static string Output = "";
     private static int _checks;
     internal static readonly List<string> Results = [];
+    private static readonly object ResultsGate = new();
     internal const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Instance;
     internal const BindingFlags StaticPrivate = BindingFlags.NonPublic | BindingFlags.Static;
 
@@ -45,38 +46,68 @@ internal static class Program
             });
         app.DispatcherUnhandledException += (_, e) =>
         {
-            Results.Add("异步异常：" + e.Exception);
-            File.WriteAllLines(Path.Combine(Output, "results.txt"), Results);
+            lock (ResultsGate)
+            {
+                Results.Add("异步异常：" + e.Exception);
+                File.WriteAllLines(Path.Combine(Output, "results.txt"), Results.ToArray());
+            }
             Environment.ExitCode = 1;
             app.Shutdown(1);
         };
+        var timeoutSeconds = int.TryParse(Environment.GetEnvironmentVariable("OASX_TEST_TIMEOUT_SECONDS"),
+            out var parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 600;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(timeoutSeconds));
+            lock (ResultsGate)
+            {
+                Results.Add($"测试超时：超过 {timeoutSeconds} 秒");
+                File.WriteAllLines(Path.Combine(Output, "results.txt"), Results.ToArray());
+            }
+            Console.Error.WriteLine($"测试超时：超过 {timeoutSeconds} 秒");
+            Environment.Exit(1);
+        });
         app.Startup += async (_, _) =>
         {
+            // 组间重置全局账号上下文：防上一组的 Current/账号列表
+            // 泄漏到下一组（测试隔离）。
+            async Task RunIsolated(Func<Task> run)
+            {
+                GlobalAccountContext.Instance.ResetForAuthChange();
+                await run();
+            }
+
             try
             {
-                await AccountTests.Run();
-                await ResourceTests.Run();
-                await FollowerTests.Run();
-                await MergeStatsTests.Run();
-                await DashboardFollowTests.Run();
-                await NetworkTests.Run();
-                await AuthTests.Run();
-                await RotationRecoveryTests.Run();
-                await RedirectTests.Run();
-                await ErrorImageTests.Run();
-                await ErrorCleanupTests.Run();
-                await SecurityAndLifecycleTests.Run();
+                await RunIsolated(AccountTests.Run);
+                await RunIsolated(AccountNullSafetyTests.Run);
+                await RunIsolated(ResourceTests.Run);
+                await RunIsolated(FollowerTests.Run);
+                await RunIsolated(MergeStatsTests.Run);
+                await RunIsolated(DashboardFollowTests.Run);
+                await RunIsolated(NetworkTests.Run);
+                await RunIsolated(AuthTests.Run);
+                await RunIsolated(RotationRecoveryTests.Run);
+                await RunIsolated(RedirectTests.Run);
+                await RunIsolated(ErrorImageTests.Run);
+                await RunIsolated(ErrorCleanupTests.Run);
+                await RunIsolated(WeeklyCrossWeekTests.Run);
+                await RunIsolated(ErrorRaceTests.Run);
+                await RunIsolated(UpdateCheckerTests.Run);
+                await RunIsolated(SecurityAndLifecycleTests.Run);
                 Console.WriteLine($"通过 {_checks} 个断言，证据目录：{Output}");
             }
             catch (Exception ex)
             {
-                Results.Add("验证失败：" + ex);
+                lock (ResultsGate)
+                    Results.Add("验证失败：" + ex);
                 Console.Error.WriteLine(ex);
                 Environment.ExitCode = 1;
             }
             finally
             {
-                File.WriteAllLines(Path.Combine(Output, "results.txt"), Results);
+                lock (ResultsGate)
+                    File.WriteAllLines(Path.Combine(Output, "results.txt"), Results.ToArray());
                 app.Shutdown(Environment.ExitCode);
             }
         };
@@ -88,7 +119,8 @@ internal static class Program
     {
         if (!condition) throw new InvalidOperationException(label);
         _checks++;
-        Results.Add("通过：" + label);
+        lock (ResultsGate)
+            Results.Add("通过：" + label);
     }
 
     internal static FieldInfo Field(Type type, string name, bool isStatic = false) =>
@@ -103,6 +135,16 @@ internal static class Program
 
     internal static T Control<T>(FrameworkElement root, string name) where T : FrameworkElement =>
         (T)root.FindName(name);
+
+    // 离页时停页面定时器并解绑，防止残留定时器污染后续测试。
+    internal static void UnloadPage(FrameworkElement page)
+    {
+        var unloaded = page.GetType().GetMethod("Page_Unloaded", Private);
+        if (unloaded is not null)
+            unloaded.Invoke(page, [page, new RoutedEventArgs()]);
+        else
+            page.RaiseEvent(new RoutedEventArgs(FrameworkElement.UnloadedEvent));
+    }
 
     internal static void Inject(HttpMessageHandler handler)
     {
@@ -156,6 +198,7 @@ internal sealed class FakeBackend(Func<HttpRequestMessage, CancellationToken, Ta
     internal int Requests;
     internal int Writes;
     internal readonly List<string> Paths = [];
+    internal Func<HttpRequestMessage, Task<HttpResponseMessage>>? AggregatedOverride;
 
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
@@ -170,9 +213,13 @@ internal sealed class FakeBackend(Func<HttpRequestMessage, CancellationToken, Ta
         // /resource/accounts 是新版聚合端点：各测试的响应路由都按旧端点
         // 写的，这里统一模拟"旧后端没有该端点"（501），让账号加载走回退路径。
         if (request.RequestUri.AbsolutePath == "/resource/accounts")
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotImplemented));
+            return AggregatedOverride is not null
+                ? AggregatedOverride(request)
+                : Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotImplemented));
         return respond(request, token);
     }
+
+    internal int CountPath(string path) => Paths.Count(p => p == path);
 
     internal static HttpResponseMessage Json(object value) => new(HttpStatusCode.OK)
     {

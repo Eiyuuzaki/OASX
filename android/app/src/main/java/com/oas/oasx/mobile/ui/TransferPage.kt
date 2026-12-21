@@ -50,7 +50,6 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
-import java.nio.file.StandardOpenOption
 
 private const val MaxImportBytes = 10L * 1024 * 1024
 
@@ -385,11 +384,39 @@ private fun saveToDownloads(context: Context, name: String, content: String): St
 
 fun writeExportFile(base: File, name: String, content: String): File {
     val target = exportTargetFile(base, name)
-    Files.newOutputStream(
-        target.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE,
-        StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS,
-    ).bufferedWriter(Charsets.UTF_8).use { it.write(content) }
-    return target
+    // 清理此前崩溃/断电遗留的导出临时文件，避免在导出目录堆积。
+    // 只删超龄 1 小时的：并发导出正在写的临时文件不得误删。
+    base.listFiles()
+        ?.filter {
+            it.name.startsWith(".oasx-export-") && it.name.endsWith(".tmp") &&
+                it.lastModified() < System.currentTimeMillis() - 3_600_000
+        }
+        ?.forEach { runCatching { it.delete() } }
+    // 原子替换：先写同目录临时文件并落盘，再 move 覆盖目标；
+    // 崩溃/断电只会留下临时文件，不会把既有导出截断成半截。
+    // 符号链接语义：move 覆盖的是链接本身（目标为符号链接时链接
+    // 被替换为普通文件、链接目标不受影响），导出目录为应用私有
+    // 目录，此语义可接受。
+    val temp = Files.createTempFile(base.toPath(), ".oasx-export-", ".tmp")
+    try {
+        java.io.FileOutputStream(temp.toFile()).use { output ->
+            output.write(content.toByteArray(Charsets.UTF_8))
+            output.channel.force(true)
+        }
+        try {
+            Files.move(
+                temp, target.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+            Files.move(temp, target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
+        return target
+    } catch (e: Exception) {
+        Files.deleteIfExists(temp)
+        throw e
+    }
 }
 
 private fun readImportText(context: Context, uri: Uri): String {
