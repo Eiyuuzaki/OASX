@@ -35,16 +35,19 @@ jobs:
           python3 tests/priority/android_scheduler_toggle_test.py
           python3 tests/priority/android_http_fail_scan_test.py
 
-      # android_auth_fallback_test.py 的自检已全改 _check 显式
-      # raise（裸 assert 在 python -O 下会被跳过）；此步守住该
-      # 约定：脚本出现裸 assert 即失败，并以 -O 实跑一遍证明
-      # 自检在优化模式下仍生效。assert 检查走 tokenize 精确
-      # 匹配 NAME token（任意位置的 assert 关键字，含一行式
-      # `if x: assert ...`；字符串与注释内的 assert 文本不误
-      # 报，AssertionError 等标识符不误报）。检查先跑负例
+      # android_auth_fallback_test.py 与 android_http_fail_scan_test.py
+      # 的自检与生产断言已全改 _check 显式 raise（裸 assert 在
+      # python -O 下会被跳过）；此步守住该约定：两脚本任一出现
+      # 裸 assert 即失败，并各以 -O 实跑一遍证明自检在优化模式
+      # 下仍生效。assert 检查走 tokenize 精确匹配 NAME token
+      # （任意位置的 assert 关键字，含一行式 `if x: assert ...`；
+      # 字符串与注释内的 assert 文本不误报，AssertionError 等
+      # 标识符不误报），以 tokenize 结果为权威判定，不用 grep
+      # 文本匹配（注释内 assert 文本会造成假命中）。检查先跑负例
       # 自检（注入裸 assert 的样本须被检出、干净样本须放行），
-      # 自检不过则闸门自身失效、直接失败。其余 priority
-      # 脚本仍用 assert，CI 不以 -O 运行它们，故不在此步范围。
+      # 自检不过则闸门自身失效、直接失败。其余 priority 脚本仍
+      # 用 assert 作生产断言，CI 不以 -O 运行它们，故不在此步
+      # 范围。
       - name: Gate script assert-free and -O check
         run: |
           python3 - <<'PY'
@@ -63,11 +66,15 @@ jobs:
           if bare_asserts(clean):
               print("闸门负例自检失败：干净样本被误报", file=sys.stderr)
               sys.exit(1)
-          src = open("tests/priority/android_auth_fallback_test.py", "rb").read()
-          bad = bare_asserts(src)
-          if bad:
-              for t in bad:
-                  print(f"裸 assert 残留 line {t.start[0]}：-O 下会被跳过，须改 _check", file=sys.stderr)
-              sys.exit(1)
+          for path in ("tests/priority/android_auth_fallback_test.py",
+                       "tests/priority/android_http_fail_scan_test.py"):
+              src = open(path, "rb").read()
+              bad = bare_asserts(src)
+              if bad:
+                  for t in bad:
+                      print(f"{path} 裸 assert 残留 line {t.start[0]}：-O 下会被跳过，须改 _check", file=sys.stderr)
+                  sys.exit(1)
+              print(f"{path}：裸 assert NAME token 0 个")
           PY
           python3 -O tests/priority/android_auth_fallback_test.py
+          python3 -O tests/priority/android_http_fail_scan_test.py
