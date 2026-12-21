@@ -30,6 +30,11 @@ public sealed class SchedulerFollower : IDisposable
     private readonly HashSet<string> _running = [];
     private readonly Dictionary<string, string?> _serials = [];
     private IReadOnlyList<string> _conflicts = [];
+    // 订阅方最后一次实际收到的冲突集合。OnState 第一段锁可能已把 _conflicts
+    // 算出为 [] 但通知要等第二段锁复验后才发出；若期间 Rebind 按 _conflicts
+    // 判定，会误以为订阅方已收到清空而漏发 ConflictChanged([])。故统一以
+    // 本字段跟踪已通知态：Rebind/Unbind 清空时据此决定是否需要补发清空通知。
+    private IReadOnlyList<string> _notifiedConflicts = [];
     private string? _sticky;
     private string _canonical = "";
     private string _active = "";
@@ -106,13 +111,14 @@ public sealed class SchedulerFollower : IDisposable
             else
             {
                 Log($"Rebind: {string.Join(",", ordered)} canonical={canonical} (旧 sticky={_sticky})");
-                conflictsCleared = _conflicts.Count > 0;
+                conflictsCleared = _notifiedConflicts.Count > 0;
                 retire = _sockets.Values.ToList();
                 _sockets = [];
                 _bindOrder = ordered;
                 _running.Clear();
                 _serials.Clear();
                 _conflicts = [];
+                _notifiedConflicts = [];
                 _canonical = canonical;
                 _active = "";
                 if (_sticky is not { Length: > 0 } || !ordered.Contains(_sticky)) _sticky = null;
@@ -158,6 +164,7 @@ public sealed class SchedulerFollower : IDisposable
             _running.Clear();
             _serials.Clear();
             _conflicts = [];
+            _notifiedConflicts = [];
             _sticky = null;
             _canonical = "";
             _active = "";
@@ -210,6 +217,7 @@ public sealed class SchedulerFollower : IDisposable
             // 本次捕获的过期 conflicts 不得再推给订阅方；状态未被
             // 改动（仍与捕获值相等）才按当前快照通知。
             notifyConflict = stillCurrent && changed && _conflicts.SequenceEqual(conflicts);
+            if (notifyConflict) _notifiedConflicts = currentConflicts;
         }
         if (forward) StateReceived?.Invoke(config, state.State);
         if (notifyConflict) ConflictChanged?.Invoke(currentConflicts);

@@ -285,7 +285,8 @@ public sealed class GlobalAccountContext
                 .Select(a => new AccountEntry(
                     a.ConfigName, a.RoleKey, a.Role?.Name ?? "", a.Role?.Level ?? 0,
                     a.Role?.ServerName ?? "", a.Role?.ShortId ?? "", a.Dates ?? [],
-                    (a.Dates ?? []).FirstOrDefault() ?? "", a.Configs ?? [])).ToList();
+                    (a.Dates ?? []).FirstOrDefault() ?? "",
+                    a.Configs is { Count: > 0 } ? a.Configs : [a.ConfigName])).ToList();
             var aggregatedFiltered = aggregated.Count - aggregatedAccounts.Count;
             if (aggregatedFiltered > 0)
             {

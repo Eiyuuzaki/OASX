@@ -75,8 +75,21 @@ function Invoke-Sign([bool]$WithTimestamp) {
     if ($WithTimestamp) { $signArgs += @('/tr', 'http://timestamp.digicert.com', '/td', 'SHA256') }
     if ($normalizedThumbprint) { $signArgs += @('/sha1', $normalizedThumbprint) } else { $signArgs += @('/n', $signer) }
     $signArgs += $TargetPath
-    & $tool.FullName @signArgs
-    return $LASTEXITCODE
+    # signtool 成功时也会向 stdout 写 "Done Adding Additional Store /
+    # Successfully signed: ..."；不重定向会让函数返回 [stdout..., 退出码]
+    # 数组，使调用方 $exitCode -ne 0 恒真（-Required true 时误判失败）。
+    # 吞掉全部命令输出，严格只返回单个 [int] 退出码。
+    # Windows PowerShell 5.1 在 $ErrorActionPreference='Stop' 下重定向
+    # 原生 stderr 会抛 NativeCommandError（signtool 失败时必写 stderr），
+    # 故局部降到 Continue 再合并重定向，finally 恢复原设置。
+    $previousErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $tool.FullName @signArgs 2>&1 | Out-Null
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+    return [int]$LASTEXITCODE
 }
 
 $exitCode = Invoke-Sign $true
