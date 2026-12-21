@@ -74,13 +74,15 @@ public partial class LogPage : UserControl
     /// 重置时显式写 0。旧连接迟到事件按此过滤，卸载时置 0 全丢。
     /// UI 线程写、SSE 线程池读，读走 Volatile。</summary>
     private long _streamConnectionId;
-    // volatile：生产读写全在 UI 线程（Page_Unloaded、
-    // StartStreamForSelection 及其 catch→DetachLinesHandlerIfCurrent，
-    // await 续行回 UI 线程），但 DetachLinesHandlerIfCurrent 的
-    // ReferenceEquals 单读是代次守卫的判据——volatile 保证该读
-    // 即使被跨线程调用（回归测试 ⑥ 在后台线程执行迟到摘除）也
-    // 看到最新写，不依赖调用方线程的 happens-before 巧合；事件
-    // +=/-= 本身由编译器生成的 Interlocked 循环保证线程安全。
+    // volatile 只保证可见性、不保证读改写原子性：_linesHandler
+    // 是普通委托字段（非事件），-= 展开为非原子的读-合并-写，
+    // 不能靠原子性论证安全。安全来自线程约束：生产写入全在
+    // UI 线程串行（Page_Unloaded、StartStreamForSelection 及其
+    // catch→DetachLinesHandlerIfCurrent，await 续行回 UI 线程），
+    // 订阅/摘除/赋值不并发；跨线程只有 DetachLinesHandlerIfCurrent
+    // 的 ReferenceEquals 单读比对，volatile 保证该读即使被跨
+    // 线程调用（回归测试 ⑥ 在后台线程执行迟到摘除）也看到
+    // 最新写，不依赖调用方线程的 happens-before 巧合。
     private volatile Action<long, string[]>? _linesHandler;
     private Action<long, string>? _statusHandler;
 

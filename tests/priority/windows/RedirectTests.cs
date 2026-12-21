@@ -531,8 +531,12 @@ internal static class RedirectTests
                 // 挂起后状态未必经历 Running，轮询会偶发超时或在
                 // Wait 尚未开始时假阳性。信号到达时 DisposeAsync
                 // 正处于 Wait(1000) 入口；闸门未释放前 Wait 只能
-                // 以满 1s 超时返回，信号后立即断言未完成不依赖
-                // 墙钟阈值（信号→断言间隔远小于 1s 上限）。
+                // 以满 1s 超时返回。此断言是有界时间依赖而非无
+                // 时间依赖：成立要求信号→断言间隔 <1s（Wait
+                // 上限）——信号由 DisposeAsync 在 Wait 入口同步
+                // Set，测试线程被唤醒后立即断言，间隔为调度
+                // 量级；若 CI 停顿超 1s 断言会假失败，失败时
+                // 先怀疑此有界依赖而非生产代码。
                 Check(disposeWaitEntered.Wait(Limit), "DisposeAsync 已进入回调窗口等待");
                 Check(!disposeTask.IsCompleted, "跨线程 DisposeAsync 等待回调窗口关闭");
 
@@ -565,17 +569,44 @@ internal static class RedirectTests
             // 连接（连接已在监听队列），要么被取消中止（不会再
             // 产生新连接）。循环有界 accept 直到一个 500ms 窗口
             // 内无连接到达为止（排队中可能不止一条，只取一条会
-            // 漏排）：500ms 是「取消前已在途的连接抵达 accept
-            // 队列」的上界假设——loopback 上连接建立为亚毫秒级，
-            // 500ms 对慢 CI 仍留有数量级余量；若 CI 出现排空后
-            // 残留连接的偶发失败，应先怀疑此上界而非生产代码。
+            // 漏排）：终止条件只认 accept 超时（Accepted=false）；
+            // 已接入但被中止的连接（Accepted=true、Request=null）
+            // Dispose 后继续循环——两种 null 混同会在第一条被
+            // 中止连接处提前终止、漏排队列后续连接。500ms 是
+            // 「取消前已在途的连接抵达 accept 队列」的上界假设
+            // ——loopback 上连接建立为亚毫秒级，500ms 对慢 CI
+            // 仍留有数量级余量；若 CI 出现排空后残留连接的偶发
+            // 失败，应先怀疑此上界而非生产代码。
             var drainedCount = 0;
-            while (await server.TryNextAsync(TimeSpan.FromMilliseconds(500)) is { } drained)
+            while (true)
             {
-                drained.Dispose();
+                var (drained, accepted) = await server.TryNextAsync(TimeSpan.FromMilliseconds(500));
+                if (!accepted) break;
+                drained?.Dispose();
                 Check(++drainedCount <= 10, "窗口期用例排空连接数有界");
             }
             Check(!server.Pending, "窗口期用例排空后无残留连接");
+
+            // 多连接排队排空：两条已接入但被中止的连接排队时，
+            // 排空循环不得在第一条被中止连接处终止。A 连接后
+            // 立即关闭不发数据（读 EOF 中止），B 保持打开不发
+            // 数据（读超时中止）；两条都须以中止形态排空，随后
+            // accept 超时终止循环。accept 队列 FIFO 保证顺序。
+            using var abortedA = new TcpClient();
+            await abortedA.ConnectAsync(IPAddress.Loopback, server.Http.Port);
+            using var abortedB = new TcpClient();
+            await abortedB.ConnectAsync(IPAddress.Loopback, server.Http.Port);
+            abortedA.Close();
+            var abortedCount = 0;
+            while (true)
+            {
+                var (drained, accepted) = await server.TryNextAsync(TimeSpan.FromMilliseconds(500));
+                if (!accepted) break;
+                Check(drained is null, "多连接排空场景连接均以中止形态排空");
+                Check(++abortedCount <= 10, "多连接排空连接数有界");
+            }
+            Check(abortedCount == 2, "两条被中止连接后仍排空至 accept 超时");
+            Check(!server.Pending, "多连接排空后无残留连接");
         }
     }
 
@@ -738,25 +769,28 @@ internal static class RedirectTests
             catch { client.Dispose(); throw; }
         }
 
-        // 有界 accept：超时内无连接排队返回 null（连接已被取消
-        // 中止的排空判定用，不做轮询猜测）。已 accept 但读取
-        // 失败只在「客户端取消后中止连接」两类异常下视为已排空
-        // 返回 null：OperationCanceledException（本方法超时令牌
-        // 触发）与 IOException（含 EndOfStreamException——连接
-        // 被中止/未发请求即断开）；其余异常（如响应头解析的
-        // 协议错误）继续抛出，不被排空判定吞掉。真实协议断言
-        // 仍走严格的 NextAsync。
-        internal async Task<LoopbackRequest?> TryNextAsync(TimeSpan timeout)
+        // 有界 accept：返回 (Request, Accepted) 区分两种「无请求」：
+        // Accepted=false 表示超时内无连接排队（排空终止条件）；
+        // Accepted=true 且 Request=null 表示已 accept 但读取失败
+        // ——只在「客户端取消后中止连接」两类异常下归入此形态：
+        // OperationCanceledException（本方法超时令牌触发）与
+        // IOException（含 EndOfStreamException——连接被中止/未发
+        // 请求即断开），连接已 Dispose，排空须继续（把两种 null
+        // 混同会在第一条被中止连接处提前终止排空循环，队列中
+        // 后续连接漏排、残留连接污染后续用例）。其余异常（如
+        // 响应头解析的协议错误）继续抛出，不被排空判定吞掉。
+        // 真实协议断言仍走严格的 NextAsync。
+        internal async Task<(LoopbackRequest? Request, bool Accepted)> TryNextAsync(TimeSpan timeout)
         {
             using var cts = new CancellationTokenSource(timeout);
             TcpClient client;
             try { client = await _listener.AcceptTcpClientAsync(cts.Token); }
-            catch (OperationCanceledException) { return null; }
-            try { return await LoopbackRequest.ReadAsync(client, cts.Token); }
+            catch (OperationCanceledException) { return (null, false); }
+            try { return (await LoopbackRequest.ReadAsync(client, cts.Token), true); }
             catch (Exception ex) when (ex is OperationCanceledException or IOException)
             {
                 client.Dispose();
-                return null;
+                return (null, true);
             }
             catch { client.Dispose(); throw; }
         }
