@@ -8,6 +8,14 @@ import pathlib
 from pathlib import Path
 
 
+def _check(condition, message):
+    # 显式 raise 而非 assert：assert 在 python -O 下会被跳过，
+    # 守门失效会让回归静默通过。全脚本断言统一走 _check，
+    # -O 与常规解释器下一致生效。
+    if not condition:
+        raise AssertionError(message)
+
+
 def main():
     root = pathlib.Path(__file__).resolve().parents[2]
     store = (root / "android/app/src/main/java/com/oas/oasx/mobile/data/AuthStore.kt").read_text(encoding="utf-8")
@@ -16,20 +24,20 @@ def main():
     start = store.index('fun tokenFor(baseUrl: String)')
     body = store[start:store.index('fun saveToken', start)]
 
-    assert 'fun hasToken(baseUrl: String): Boolean = tokenFor(baseUrl) != null' in store
-    assert 'prefs().contains(tokenKey(baseUrl))' not in store
+    _check('fun hasToken(baseUrl: String): Boolean = tokenFor(baseUrl) != null' in store, "hasToken 应走 tokenFor 解密判定")
+    _check('prefs().contains(tokenKey(baseUrl))' not in store, "hasToken 不得只查键存在")
     # tokenFor/pendingToken 共用 readEncrypted：解密失败删坏槽位降级未配对。
-    assert 'readEncrypted(baseUrl, TokenPrefix)' in body
-    assert 'readEncrypted(baseUrl, PendingPrefix)' in store
+    _check('readEncrypted(baseUrl, TokenPrefix)' in body, "tokenFor 应走 readEncrypted")
+    _check('readEncrypted(baseUrl, PendingPrefix)' in store, "pendingToken 应走 readEncrypted")
     for token in [
         'AuthCrypto.decrypt(masterKey(), encoded, canonical)',
         'catch (e: java.security.GeneralSecurityException)',
         'catch (e: java.security.ProviderException)',
         'prefs.edit().remove(newKey).apply()',
     ]:
-        assert token in body, token
-    assert body.count('remove(newKey)') == 2
-    assert body.index('try {') < body.index('AuthCrypto.decrypt(')
+        _check(token in body, token)
+    _check(body.count('remove(newKey)') == 2, "解密失败两处删坏槽位")
+    _check(body.index('try {') < body.index('AuthCrypto.decrypt('), "解密须在 try 内")
 
     # 旧键迁移：旧 AAD 解密、新 AAD 重加密、删旧键；迁移写失败不抛错。
     # migrated 标记与迁移写同一 commit 落盘（MF-1）。
@@ -40,7 +48,7 @@ def main():
         '.putBoolean(migratedMarker, true).remove(oldKey).commit()',
         'prefs.edit().remove(oldKey).apply()',
     ]:
-        assert token in body, token
+        _check(token in body, token)
     # migrated 门控：置位后旧键回退永久关闭，新键损坏/缺失也不回退。
     for token in [
         'auth.migrated.token.',
@@ -48,9 +56,9 @@ def main():
         'auth.migrated.repair.',
         'private fun migratedKey(prefix: String, canonical: String)',
     ]:
-        assert token in store, token
-    assert 'if (prefs.contains(migratedMarker))' in body
-    assert 'putBoolean(migratedKey(RepairPrefix, canonical), true)' in store
+        _check(token in store, token)
+    _check('if (prefs.contains(migratedMarker))' in body, "readEncrypted 须先查 migrated 门控")
+    _check('putBoolean(migratedKey(RepairPrefix, canonical), true)' in store, "repair 槽位须置 migrated 标记")
     # 清除/重写路径新旧键全删，旧键不得复活已撤销凭据。
     clear_start = store.index('fun clearToken(baseUrl: String)')
     clear_body = store[clear_start:store.index('private fun repairKey', clear_start)]
@@ -59,32 +67,32 @@ def main():
         'remove(legacyPendingKey(baseUrl))',
         'remove(legacyRepairKey(baseUrl))',
     ]:
-        assert token in clear_body, token
+        _check(token in clear_body, token)
     save_start = store.index('fun saveToken(baseUrl: String')
     save_body = store[save_start:store.index('fun needsRepair', save_start)]
-    assert 'remove(legacyTokenKey(baseUrl))' in save_body
+    _check('remove(legacyTokenKey(baseUrl))' in save_body, "saveToken 须删旧键防复活")
     # 配对成功三槽位 migrated 全置位，旧键回退永久关闭。
     for token in [
         'putBoolean(migratedKey(TokenPrefix, canonical), true)',
         'putBoolean(migratedKey(PendingPrefix, canonical), true)',
         'putBoolean(migratedKey(RepairPrefix, canonical), true)',
     ]:
-        assert token in save_body, token
+        _check(token in save_body, token)
 
     # 修复态守卫按后端路径精确豁免 pair/revoke 恢复路径，守卫拒绝走 RepairGuardException 类型判定。
-    assert 'fun isAuthRecoveryPath(encodedPath: String, basePath: String): Boolean' in api
-    assert 'encodedPath == "$prefix/auth/pair" || encodedPath == "$prefix/auth/revoke"' in api
+    _check('fun isAuthRecoveryPath(encodedPath: String, basePath: String): Boolean' in api, "恢复路径判定函数缺失")
+    _check('encodedPath == "$prefix/auth/pair" || encodedPath == "$prefix/auth/revoke"' in api, "恢复路径须精确匹配 pair/revoke")
     # 守卫判定抽为 repairGuardBlocks 供 JVM 单测覆盖行为；拦截器经它
     # 判定，判定体内仍以 !isAuthRecoveryPath 精确豁免恢复路径。
-    assert 'fun repairGuardBlocks(' in api
-    assert 'repairNeeded && !isAuthRecoveryPath(encodedPath, basePath) && !isWebSocketRequest' in api
-    assert 'repairGuardBlocks(' in api and 'repairFlagReader(backend.baseUrl)' in api
-    assert 'endsWith("/auth/pair")' not in api
-    assert 'class RepairGuardException(message: String) : java.io.IOException(message)' in api
-    assert 'throw RepairGuardException("凭据身份不一致，请在设置中重新配对")' in api
+    _check('fun repairGuardBlocks(' in api, "守卫判定函数缺失")
+    _check('repairNeeded && !isAuthRecoveryPath(encodedPath, basePath) && !isWebSocketRequest' in api, "守卫判定条件不完整")
+    _check('repairGuardBlocks(' in api and 'repairFlagReader(backend.baseUrl)' in api, "拦截器须经守卫判定")
+    _check('endsWith("/auth/pair")' not in api, "恢复路径不得用后缀匹配（伪装路径可绕过）")
+    _check('class RepairGuardException(message: String) : java.io.IOException(message)' in api, "守卫拒绝须走类型化异常")
+    _check('throw RepairGuardException("凭据身份不一致，请在设置中重新配对")' in api, "守卫拒绝须抛 RepairGuardException")
     settings = (root / "android/app/src/main/java/com/oas/oasx/mobile/ui/SettingsPage.kt").read_text(encoding="utf-8")
-    assert 'catch (e: Api.RepairGuardException)' in settings
-    assert 'if (!AuthStore.needsRepair(base)) throw e' not in settings
+    _check('catch (e: Api.RepairGuardException)' in settings, "设置页须按类型捕获守卫拒绝")
+    _check('if (!AuthStore.needsRepair(base)) throw e' not in settings, "设置页不得以 needsRepair 二次判定守卫拒绝")
 
     # 修复标志只置 true：写 false 入口已删除（markNeedsRepair），
     # 防「先写 false 再读」吞遗留终态的回归靠源级断言守门。
@@ -94,23 +102,21 @@ def main():
     # 方法引用、setNeeds 前缀改名如 setNeedsRepairFlag() 都会被
     # 拦下。局限：不以 setNeeds 命名的写入口（如直接对 repair 键
     # 写 false）不在此守门覆盖内，靠代码审查与行为测试兜底。
-    assert 'fun markNeedsRepair(baseUrl: String)' in store
+    _check('fun markNeedsRepair(baseUrl: String)' in store, "单向置位入口 markNeedsRepair 缺失")
     import re as _re
 
     write_entry = _re.compile(r"(?:\bsetNeeds\w*\s*\(|::\s*setNeeds\w*)")
     offenders = []
     android_root = root / "android"
 
-    def _check(condition, message):
-        # 自检显式 raise：assert 在 python -O 下会被跳过，自检
-        # 失效会让守门谓词/剥离逻辑的回归静默通过。
-        if not condition:
-            raise AssertionError(message)
-
     def _is_module_root(dirpath):
         # Gradle 模块根以 build.gradle(.kts) 标记：只有模块根
         # 下的 build/.gradle 才是构建产物目录；源码包路径段
         # （如 com/oas/build/）的父目录无此标记，不误剪。
+        # 约定：仅支持 build.gradle(.kts) 标记的模块；其他构建
+        # 布局（如自定义脚本名、无构建脚本的子项目）的产物目录
+        # 不会被剪枝而被当作源码扫描——方向是误报（多扫产物内
+        # .kt 生成代码可能假阳性），不会漏检 setNeeds 写入口。
         return any(
             (dirpath / name).is_file()
             for name in ("build.gradle", "build.gradle.kts")
@@ -169,20 +175,20 @@ def main():
         text = path.read_text(encoding="utf-8", errors="replace")
         if write_entry.search(text):
             offenders.append(str(path.relative_to(root)))
-    assert not offenders, f"setNeeds 写 false 入口被重新引入: {offenders}"
-    assert 'markRepairFlag' in api
-    assert 'AuthStore.markNeedsRepair(base)' in api
+    _check(not offenders, f"setNeeds 写 false 入口被重新引入: {offenders}")
+    _check('markRepairFlag' in api, "Api 修复标志接缝缺失")
+    _check('AuthStore.markNeedsRepair(base)' in api, "Api 须经单向入口置修复标志")
     # migrated 惰性补标记走 commit 同步落盘且检查返回值：apply
     # 异步写盘时进程被杀会丢标记，留下新键损坏+其他拼写旧键的
     # 复活窗口；commit 失败须重试/降级，不静默当作已落盘。
-    assert 'private fun commitMarker(prefs: SharedPreferences, key: String): Boolean' in store
-    assert 'commitMarker(prefs, migratedMarker)' in body
-    assert 'commitMarker(prefs, migratedKey(RepairPrefix, canonical))' in store
-    assert 'putBoolean(migratedMarker, true).apply()' not in body
-    assert 'putBoolean(migratedMarker, true).commit()' not in body
+    _check('private fun commitMarker(prefs: SharedPreferences, key: String): Boolean' in store, "commitMarker 缺失")
+    _check('commitMarker(prefs, migratedMarker)' in body, "readEncrypted 补标记须走 commitMarker")
+    _check('commitMarker(prefs, migratedKey(RepairPrefix, canonical))' in store, "repair 补标记须走 commitMarker")
+    _check('putBoolean(migratedMarker, true).apply()' not in body, "补标记不得用 apply 异步写盘")
+    _check('putBoolean(migratedMarker, true).commit()' not in body, "补标记不得绕过 commitMarker 直接 commit")
     # 迁移写同样检查 commit 返回值并重试。
-    assert 'val committed = prefs.edit().putString(newKey, reEncrypted)' in body
-    assert 'val committed = prefs.edit().putBoolean(newKey, value)' in store
+    _check('val committed = prefs.edit().putString(newKey, reEncrypted)' in body, "token 迁移写须检查 commit 返回值")
+    _check('val committed = prefs.edit().putBoolean(newKey, value)' in store, "repair 迁移写须检查 commit 返回值")
     # 重试分支本身须存在（不只写法存在）：两处迁移写各有
     # if (!committed) 重试，commitMarker 内两次 commit（首次+重试）。
     # 计数前词法感知剥离注释（行注释、嵌套块注释、行首 #），
@@ -283,17 +289,17 @@ def main():
     _check(strip_comments('val s = "/*"\nif (!committed) {}').count('if (!committed)') == 1, "strip_comments 字符串自检失败")
 
     store_code = strip_comments(store)
-    assert store_code.count('if (!committed)') >= 2
-    assert store_code.count('putBoolean(key, true).commit()') >= 2
+    _check(store_code.count('if (!committed)') >= 2, "两处迁移写各须有 if (!committed) 重试分支")
+    _check(store_code.count('putBoolean(key, true).commit()') >= 2, "commitMarker 须两次 commit（首次+重试）")
     # needsRepair 新键命中补标记：saveToken/markNeedsRepair/needsRepair
     # 三处写 RepairPrefix migrated 标记。
-    assert store_code.count('putBoolean(migratedKey(RepairPrefix, canonical), true)') >= 3
+    _check(store_code.count('putBoolean(migratedKey(RepairPrefix, canonical), true)') >= 3, "RepairPrefix migrated 标记须三处写入")
     # 显式 Authorization 只在核验端点放行修复守卫：通用放行会让
     # 修复态下任意业务路径凭自带头绕过守卫。
-    assert 'fun isCredentialVerificationPath(encodedPath: String, basePath: String): Boolean' in api
-    assert 'encodedPath == "${basePath.trimEnd(\'/\')}/auth/status"' in api
-    assert 'if (guardBlocks && !explicitVerification)' in api
-    assert 'isCredentialVerificationPath(request.url.encodedPath, basePath)' in api
+    _check('fun isCredentialVerificationPath(encodedPath: String, basePath: String): Boolean' in api, "核验路径判定函数缺失")
+    _check('encodedPath == "${basePath.trimEnd(\'/\')}/auth/status"' in api, "核验路径须精确匹配 /auth/status")
+    _check('if (guardBlocks && !explicitVerification)' in api, "守卫拦截须以核验放行取反为条件")
+    _check('isCredentialVerificationPath(request.url.encodedPath, basePath)' in api, "拦截器须经核验路径判定")
 
     print('PASS: undecryptable token removed/unpaired; legacy-key migration with old-key deletion; migrated marker permanently closes legacy fallback; repair guard exact-exempts pair/revoke with typed rejection')
 

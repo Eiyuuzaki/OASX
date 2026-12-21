@@ -154,8 +154,9 @@ class AuthStoreMigrationTest {
         assertFalse(fake.contains(oldKey))
     }
 
-    // token 槽位迁移写失败路径（「内存已应用」模型假设：commit 失败
-    // 时内存已应用、仅落盘失败）：本次读返回明文（不抛错），
+    // token 槽位迁移写失败路径（基于「内存已应用」模型假设，
+    // 非真实 SharedPreferences 已验证行为：commit 失败时内存
+    // 已应用、仅落盘失败）：本次读返回明文（不抛错），
     // 同进程内存已是迁移后状态（新键在、旧键已删，不再重试
     // 迁移）；落盘状态未变，模拟重启回滚内存后旧键仍在，
     // 重启后下次读取重试迁移成功落盘。
@@ -187,7 +188,8 @@ class AuthStoreMigrationTest {
         assertTrue(fake.contains(migratedKey))
     }
 
-    // commitMarker 写失败路径（「内存已应用」模型假设）：新键命中但
+    // commitMarker 写失败路径（基于「内存已应用」模型假设，
+    // 非真实 SharedPreferences 已验证行为）：新键命中但
     // 标记缺失时补标记 commit 失败（重试一次仍失败）——本次读
     // 明文照常返回；同进程内存已见标记（已应用、不再重试补
     // 标记），但标记未落盘（不静默当作已落盘），模拟重启后
@@ -219,7 +221,8 @@ class AuthStoreMigrationTest {
         assertTrue(fake.contains(marker))
     }
 
-    // repair 槽位迁移写失败路径（「内存已应用」模型假设）：旧 repair
+    // repair 槽位迁移写失败路径（基于「内存已应用」模型假设，
+    // 非真实 SharedPreferences 已验证行为）：旧 repair
     // 键迁移 commit 失败时本次读返回旧值 true；同进程内存已是
     // 迁移后状态（新键与标记在、旧键已删，不再重试迁移）；
     // 落盘未变，模拟重启后旧键仍在、新键与标记未落盘，下次
@@ -453,12 +456,12 @@ class AuthStoreMigrationTest {
     /// 进程被杀时待落盘 apply 丢失——由此能区分生产写标记用
     /// commit 还是 apply。failCommits 时 commit 返回 false；默认
     /// 保守模型两处都不应用。applyMemoryOnCommitFailure 置位时
-    /// 改「内存已应用」模型假设（对真实 SharedPreferences 失败
-    /// 行为的模拟；此为模型假设，真机/Robolectric 未验证）。
-    /// 假设条件明确为：commit 返回 false 时，内存视图已应用
-    /// 本次更新、仅落盘失败——同进程后续读看到新状态、不再
-    /// 重试迁移，simulateCrash 后内存回滚到落盘状态才重试。
-    /// 三处写失败用例在此模式下运行，
+    /// 改「内存已应用」模型假设。此假设是对真实
+    /// SharedPreferences 失败行为的模拟，未经真机或
+    /// Robolectric 验证。假设条件明确为：commit 返回 false
+    /// 时，内存视图已应用本次更新、仅落盘失败——同进程后续
+    /// 读看到新状态、不再重试迁移，simulateCrash 后内存回滚
+    /// 到落盘状态才重试。三处写失败用例基于此模型假设运行，
     /// 真正区分两种模型（保守模型下 simulateCrash 对失败写无
     /// 实际效果，钉不住重启语义）。全量迁移/拦截测试的最终
     /// 回归在 CI 跑（本地无 JDK）。
