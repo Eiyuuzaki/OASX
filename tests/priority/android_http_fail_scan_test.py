@@ -153,11 +153,13 @@ def _find_statement_end(stripped, start):
                 return pos + 1
             # else 分支不属于 if 的受辖语句：深度 0 的 else 处截止，
             # 防 else 内的 fail( 假通过（如 if (...) log() else fail()）。
+            # Kotlin 标识符可含 $ 与 _（x$else、_else），前后字符须
+            # 同查，否则标识符内的 else 会被误判为截止关键字。
             if stripped.startswith("else", pos) and (
-                (pos == 0 or not (stripped[pos - 1].isalnum() or stripped[pos - 1] == "_"))
+                (pos == 0 or not (stripped[pos - 1].isalnum() or stripped[pos - 1] in "_$"))
                 and (
                     pos + 4 >= len(stripped)
-                    or not (stripped[pos + 4].isalnum() or stripped[pos + 4] == "_")
+                    or not (stripped[pos + 4].isalnum() or stripped[pos + 4] in "_$")
                 )
             ):
                 return pos
@@ -260,6 +262,16 @@ def _run_synthetic_tests():
         (
             "xelse 标识符不误判 else 截止",
             "if (!resp.isSuccessful) xelse(fail(resp))\n",
+            True,
+        ),
+        (
+            "x$else 标识符不误判 else 截止",
+            "if (!resp.isSuccessful) x$else(fail(resp))\n",
+            True,
+        ),
+        (
+            "_else 标识符不误判 else 截止",
+            "if (!resp.isSuccessful) _else(fail(resp))\n",
             True,
         ),
     ]

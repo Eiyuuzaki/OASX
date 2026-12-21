@@ -79,6 +79,9 @@ fun SettingsPage(
     var showNotify by remember { mutableStateOf(false) }
     var showDevice by remember { mutableStateOf(false) }
     var showTransfer by remember { mutableStateOf(false) }
+    // remember 非 rememberSaveable：Activity 重建（旋转/进程重建）时
+    // 对话框丢失属可接受——清除只在确认点击时执行，重建后重新点开
+    // 即可，无状态后果，故不做保存。
     var showClearLocalConfirm by remember { mutableStateOf(false) }
     var pairCode by remember { mutableStateOf("") }
     var paired by remember { mutableStateOf(false) }
